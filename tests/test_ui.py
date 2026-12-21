@@ -6,24 +6,6 @@ import guard
 from test_post import C
 
 
-def walk_all(w):
-    yield w
-    for child in w.winfo_children():
-        yield from walk_all(child)
-
-
-def more_button(root):
-    return next(x for x in walk_all(root) if hasattr(x, 'menu_items'))
-
-
-def menu_labels(root):
-    return list(more_button(root).menu_items)
-
-
-def menu_invoke(root, label):
-    button = more_button(root)
-    button.menu_widget.invoke(button.menu_items[label])
-
 class Desktop(unittest.TestCase):
     def test_exit_waits_for_worker(self):
         with tempfile.TemporaryDirectory() as t:
@@ -99,7 +81,7 @@ class Desktop(unittest.TestCase):
                     self.assertIn(needle,' '.join(str(x.cget('text')) for x in walk(popup) if 'text' in x.keys()))
                     popup.destroy()
                 self.assertEqual(desk.load(folder/'settings.json')['key'],C['key'])
-                self.assertIn('退出',menu_labels(root))
+                self.assertIn('退出',labels)
                 self.assertFalse({'校验','历史记录','查看原文','重投失败件'} & labels.keys())
                 self.assertNotIn('检查连接',labels)
                 self.assertIn('收信间隔（秒）',labels)
@@ -120,10 +102,10 @@ class Desktop(unittest.TestCase):
                     for part in ('tab','label'):
                         self.assertLess(top(index,part),top(1-index,part))
                 self.assertEqual(positions[0],positions[1])
-                self.assertIn('诊断中心',menu_labels(root))
+                self.assertIn('诊断中心',labels)
                 labels['保存设置'].invoke()
                 with patch('post.smtp') as smtp, patch('tkinter.messagebox.askyesno',return_value=False) as prompt:
-                    menu_invoke(root,'诊断中心');root.update_idletasks()
+                    labels['诊断中心'].invoke();root.update_idletasks()
                     diag=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
                     actions={str(w.cget('text')):w for w in walk(diag) if isinstance(w,ttk.Button)}
                     self.assertIn('连接检查',actions)
@@ -150,19 +132,33 @@ class Desktop(unittest.TestCase):
                         root.after(650,root.quit);root.tk.mainloop()
                         inbox.assert_called_once();smtp.assert_called_once()
                     actions['关闭'].invoke()
-                    menu_invoke(root,'安全中心');root.update_idletasks()
+                    btn = labels['安全中心']
+                    btn.event_generate('<Enter>')
+                    btn.event_generate('<ButtonPress-1>', x=6, y=6)
+                    root.after(750, root.quit); root.tk.mainloop()
+                    btn.event_generate('<ButtonRelease-1>', x=6, y=6)
+                    root.update_idletasks()
                     sec=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
                     sectext=' '.join(str(x.cget('text')) for x in walk(sec) if 'text' in x.keys())
                     self.assertIn('① 安全策略',sectext)
                     self.assertIn('② 智能体提示词防护',sectext)
                     self.assertIn('③ 发件人限流',sectext)
                     self.assertIn('恢复默认',sectext)
-                    sec.destroy()
+                    self.assertLess(abs(sec.winfo_rootx()+sec.winfo_width()/2-root.winfo_rootx()-root.winfo_width()/2), 30)
+                    self.assertLess(abs(sec.winfo_rooty()+sec.winfo_height()/2-root.winfo_rooty()-root.winfo_height()/2), 45)
+                    self.assertLessEqual(sec.winfo_rooty()+sec.winfo_height(),root.winfo_screenheight())
+                    sections=next(w for w in walk(sec) if isinstance(w,ttk.Notebook))
+                    sections.select(2)
+                    rate=next(w for w in walk(sec) if isinstance(w,ttk.Entry))
+                    rate.delete(0,'end'); rate.insert(0,'99')
+                    next(w for w in walk(sec) if isinstance(w,ttk.Button) and w.cget('text')=='取消').invoke()
+                    labels['保存设置'].invoke()
+                    self.assertEqual(desk.load(folder/'settings.json')['rate_limit_pm'],6)
                 self.assertTrue(labels['停止'].instate(['disabled']))
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.2.0', labels)
+                self.assertIn('  1.2.1', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
@@ -173,6 +169,21 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(box.get(),'');self.assertTrue(labels['******'].place_info())
                 self.assertLess(abs(root.winfo_x()+root.winfo_width()/2-root.winfo_screenwidth()/2),60)
                 print('Window',root.winfo_geometry(),'screen',root.winfo_screenwidth(),root.winfo_screenheight())
+                import post
+                from contextlib import closing
+                from test_post import mail
+                with closing(post.open_db(folder/'queue.db')) as db, db:
+                    post.enqueue(db,mail('retry-test'),desk.load(folder/'settings.json'))
+                    db.execute("UPDATE jobs SET result='答复',delivery='投递失败',state='已有答复'")
+                    number=db.execute('SELECT rowid FROM jobs').fetchone()[0]
+                root.focus_force(); root.update()
+                with patch('tkinter.simpledialog.askinteger',return_value=number), patch('tkinter.messagebox.askyesno',side_effect=[False,True]) as confirm, patch('tkinter.messagebox.showerror') as error:
+                    for expected in ('投递失败','待投递'):
+                        root.event_generate('<Control-Shift-R>');root.update()
+                        with closing(post.open_db(folder/'queue.db')) as db:
+                            self.assertEqual(db.execute('SELECT delivery FROM jobs').fetchone()[0],expected)
+                    self.assertEqual(confirm.call_count,2)
+                    error.assert_not_called()
                 self.assertIn('清屏',labels)
                 before_clear=log.get('1.0','end')
                 self.assertIn('已保存',before_clear)
@@ -191,7 +202,7 @@ class Desktop(unittest.TestCase):
                 self.assertFalse((folder/'stop').exists())
                 tray.events.append('show');root.after(450,root.quit);root.tk.mainloop()
                 self.assertNotEqual(root.state(),'withdrawn')
-                menu_invoke(root,'退出');root.update_idletasks()
+                labels['退出'].invoke();root.update_idletasks()
                 self.assertTrue((folder/'stop').exists())
             tray=Mock();tray.events=[];tray.available=True;tray.secondary=False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True),patch('desk.snapshot',return_value=True):
@@ -226,11 +237,12 @@ class Desktop(unittest.TestCase):
                 labels['保存设置'].invoke()
                 root.update_idletasks()
                 log = next(x for x in items if isinstance(x, tk.Text) and str(x.cget('state')) == 'disabled')
-                controls = [labels[k] for k in ('保存设置', '控制台', '更多 ▾', '启动', '停止')]
-                self.assertEqual(set(menu_labels(root)), {'诊断中心', '安全中心', '从历史版本加载', '失败件重投…', '退出'})
-                self.assertNotIn('失败件列表', labels)
+                controls = [labels[k] for k in ('保存设置','从历史版本加载','控制台','诊断中心','安全中心','启动','停止')]
+                self.assertFalse({'更多 ▾','失败件列表','失败件重投…','打开日志文件'} & labels.keys())
                 self.assertIn('清屏', labels)
-                self.assertEqual(len({str(b.master) for b in controls}), 1)
+                self.assertIs(labels['启动'].master,labels['停止'].master)
+                self.assertIsNot(labels['启动'].master,labels['保存设置'].master)
+                self.assertTrue(all(b.winfo_ismapped() for b in controls))
                 self.assertGreater(log.winfo_rooty(), max(b.winfo_rooty() for b in controls))
                 initial_h = root.winfo_height()
                 for i in range(25):
@@ -287,7 +299,7 @@ class Desktop(unittest.TestCase):
                     root.update_idletasks()
                     items = list(walk(root))
                     labels = {str(x.cget('text')): x for x in items if 'text' in x.keys()}
-                    self.assertIn('从历史版本加载', menu_labels(root))
+                    self.assertIn('从历史版本加载', labels)
                     entries = {x.get() for x in items if isinstance(x, ttk.Entry)}
                     self.assertIn('[NEW]', entries)
                     self.assertIn('bot@example.org', entries)
@@ -298,8 +310,9 @@ class Desktop(unittest.TestCase):
                             if var:
                                 texts.append(str(root.getvar(var)))
                     self.assertIn('已载入上次保存的配置', '\n'.join(texts))
+                    self.assertIn(str(profile / 'settings.json'), '\n'.join(texts))
                     with patch('tkinter.filedialog.askdirectory', return_value=str(old)):
-                        menu_invoke(root,'从历史版本加载')
+                        labels['从历史版本加载'].invoke()
                     root.update_idletasks()
                     entries = {x.get() for x in items if isinstance(x, ttk.Entry)}
                     self.assertIn('[OLD]', entries)
@@ -354,7 +367,7 @@ class Desktop(unittest.TestCase):
                 root.update_idletasks()
                 labels = {str(x.cget('text')): x for x in walk(root) if 'text' in x.keys()}
                 labels['保存设置'].invoke(); root.update_idletasks()
-                menu_invoke(root,'诊断中心'); root.update_idletasks()
+                labels['诊断中心'].invoke(); root.update_idletasks()
                 win = next(x for x in root.winfo_children() if isinstance(x, tk.Toplevel))
                 actions = {str(w.cget('text')): w for w in walk(win) if isinstance(w, ttk.Button)}
                 address = next(w for w in walk(win) if isinstance(w, tk.Listbox))

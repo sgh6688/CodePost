@@ -391,6 +391,12 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             atomic(first, PAGE.replace('@@DATA@@', data))
             return first
 
+        log_file = log_path(files_root.parent)
+        payload['log_url'] = log_file.resolve().as_uri() if log_file.is_file() else ''
+        payload['failed'] = rows("""SELECT j.rowid AS id,j.account,j.owner,j.subject,j.attempt,
+            a.received,j.state FROM jobs j LEFT JOIN archive a ON a.job=j.rowid
+            WHERE j.delivery='投递失败' AND j.result IS NOT NULL ORDER BY j.rowid DESC""") if has_jobs else []
+
         def embed(obj):
             return (json.dumps(obj, ensure_ascii=False).replace('<', r'\u003c')
                     .replace('>', r'\u003e').replace('&', r'\u0026'))

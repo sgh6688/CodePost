@@ -96,6 +96,7 @@ class Console(unittest.TestCase):
             errors = []
             page.on('pageerror', lambda ex: errors.append(str(ex)))
             from unittest.mock import patch
+            audit.log(self.home, '测试', '日志入口')
             with patch.object(audit, 'PAGE_JOBS', 100):
                 page.goto(audit.publish_console(self.home).as_uri())
             page.set_viewport_size({'width': 1280, 'height': 720})
@@ -120,6 +121,14 @@ class Console(unittest.TestCase):
             for tab in ('tasks','stats','flow'):
                 page.click('#t-' + tab)
                 self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'), tab)
+            page.click('#t-diag')
+            expect(page.get_by_text('打开日志文件', exact=True)).to_have_attribute('href',audit.log_path(self.home).resolve().as_uri(), timeout=1200)
+            expect(page.locator('#t-failed')).to_be_visible(timeout=1000)
+            page.click('#t-failed')
+            expect(page.locator('#logs .failure')).to_have_count(1)
+            expect(page.locator('#logs')).to_contain_text('#1')
+            expect(page.locator('#logs')).to_contain_text('Ctrl+Shift+R')
+            page.click('#t-flow')
             page.get_by_role('link', name='更早 →').click(timeout=1500)
             expect(page.get_by_role('link', name='← 较新')).to_be_visible()
             page.locator('#q').fill('needle')

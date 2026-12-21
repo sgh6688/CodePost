@@ -395,7 +395,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.2.0")
+    root.title("CodePost 飞笺    1.2.1")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -430,7 +430,7 @@ def gui():
         if shared.exists():
             try:
                 defaults.update(load(shared))
-                startup_msg = "已载入上次保存的配置（不含密码）；请核对后点「保存设置」。"
+                startup_msg = f"已载入上次保存的配置（不含密码），请核对后保存。来源：{shared}"
             except Exception:
                 messagebox.showwarning(
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
@@ -507,16 +507,17 @@ def gui():
     header.pack(fill='x')
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
+    ttk.Button(header,text='退出',width=0,style='Link.TButton',command=lambda:request_exit()).pack(side='right',padx=(10,0))
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.2.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.2.1',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
     light.pack(side='left')
     detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background='#e1edf6',fg='#153954',wraplength=620)
     detail.pack(side='left',fill='x',expand=True,padx=10)
-    bar = ttk.Frame(base)
-    bar.pack(fill='x', pady=(0, 8))
+    controls = tk.Frame(band,bg='#e1edf6')
+    controls.pack(side='right',before=detail)
     tabs = ttk.Notebook(base)
     # Clam supplies a selected-state padding map which overrides configure().
     style.configure('TNotebook',tabmargins=(0,'2p',0,0))
@@ -527,6 +528,8 @@ def gui():
               expand=[('selected',(0,'2p',0,0))],
               padding=[('selected',(16,'4p',16,'6p'))])
     tabs.pack(fill='x')
+    bar = ttk.Frame(base)
+    bar.pack(fill='x', pady=(10, 6))
     main = ttk.Frame(tabs,padding=9)
     tabs.add(main,text='邮箱与授权')
     main.columnconfigure(1,weight=1);main.columnconfigure(3,weight=1)
@@ -1000,6 +1003,7 @@ def gui():
             security_window.lift()
             return
         win = security_window = tk.Toplevel(root)
+        win.withdraw()
         win.title('CodePost 飞笺 · 安全中心')
         win.transient(root)
         frame = ttk.Frame(win, padding=18)
@@ -1008,8 +1012,10 @@ def gui():
         ttk.Label(frame, text='本地安全管控集中设置。硬拦截规则由 CodePost 强制启用，邮件任务无法修改；保存前需停止后台。',
                   wraplength=680, justify='left').pack(anchor='w', pady=(2, 8))
 
-        policy = ttk.LabelFrame(frame, text='① 安全策略（本机强制拦截，不可关闭）', padding=10)
-        policy.pack(fill='x', pady=6)
+        sections = ttk.Notebook(frame)
+        sections.pack(fill='both', expand=True, pady=6)
+        policy = ttk.LabelFrame(sections, text='① 安全策略（本机强制拦截，不可关闭）', padding=10)
+        sections.add(policy, text='安全策略')
         for code, label in [
             ('S1', '删除与清理：拦截文件、目录、数据库、备份、仓库、磁盘等资源与数据删除；清理缓存/临时文件/构建产物和代码内删除放行'),
             ('S2', '凭据与资金：拦截获取明文密码、口令、密钥、钱包 key 等凭据与实际支付、转账、购买；人员信息、代码审计和支付接口开发放行'),
@@ -1024,8 +1030,8 @@ def gui():
         words.pack(fill='x')
         words.insert('1.0', v['guard_words'].get())
 
-        prompt_box = ttk.LabelFrame(frame, text='② 智能体提示词防护（软约束，可编辑）', padding=10)
-        prompt_box.pack(fill='x', pady=6)
+        prompt_box = ttk.LabelFrame(sections, text='② 智能体提示词防护（软约束，可编辑）', padding=10)
+        sections.add(prompt_box, text='提示词防护')
         ttk.Label(prompt_box, text='追加到提交给 OpenCode 的任务文本末尾；硬拦截仍然生效。留空表示本段提示不加入。').pack(anchor='w')
         prompt_text = tk.Text(prompt_box, width=76, height=12, font=normal, wrap='word', relief='flat', padx=5, pady=3,
                               highlightthickness=1, highlightbackground='#c8d6e4', background='white', foreground='#14324b')
@@ -1048,12 +1054,13 @@ def gui():
         count.pack(side='right')
         refresh_count()
 
-        limit_box = ttk.LabelFrame(frame, text='③ 发件人限流', padding=10)
-        limit_box.pack(fill='x', pady=6)
+        limit_box = ttk.LabelFrame(sections, text='③ 发件人限流', padding=10)
+        sections.add(limit_box, text='发件人限流')
+        draft_rate = tk.StringVar(win,value=v['rate_limit_pm'].get())
         row = ttk.Frame(limit_box)
         row.pack(anchor='w')
         ttk.Label(row, text='同一发件人每分钟最多').pack(side='left')
-        ttk.Entry(row, textvariable=v['rate_limit_pm'], width=6).pack(side='left', padx=6)
+        ttk.Entry(row, textvariable=draft_rate, width=6).pack(side='left', padx=6)
         ttk.Label(row, text='封（1–120）；超出时同一窗口只回一封提醒。').pack(side='left')
 
         foot = ttk.Frame(frame)
@@ -1065,14 +1072,18 @@ def gui():
             win.destroy()
 
         def do_save():
+            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm')}
+            v['rate_limit_pm'].set(draft_rate.get())
             v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))
             v['guard_prompt'].set(prompt_text.get('1.0', 'end-1c'))
             try:
                 save_settings()
             except ValueError as e:
+                for k,value in prior.items(): v[k].set(value)
                 status.config(text='未保存 · ' + str(e))
                 messagebox.showwarning('安全中心', str(e), parent=win)
             except Exception as e:
+                for k,value in prior.items(): v[k].set(value)
                 status.config(text='保存失败 · ' + checks.reason(e))
             else:
                 status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
@@ -1081,16 +1092,20 @@ def gui():
         ttk.Button(foot, text='保存', style='Start.TButton', command=do_save).pack(side='right')
         win.protocol('WM_DELETE_WINDOW', do_cancel)
         win.bind('<Escape>', lambda e: do_cancel())
+        win.update_idletasks()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        width, height = min(win.winfo_reqwidth(),sw-40), min(win.winfo_reqheight(),sh-90)
+        x = root.winfo_rootx() + (root.winfo_width()-width)//2
+        y = root.winfo_rooty() + (root.winfo_height()-height)//2
+        win.geometry(f'{width}x{height}+{max(0,min(x,sw-width-12))}+{max(0,min(y,sh-height-65))}')
+        win.deiconify()
+        win.grab_set()
 
     def action(cmd):
         nonlocal busy, child, launched, failure
         if closing_app:
             return
         try:
-            if cmd == '查看日志':
-                record('设置','打开日志')
-                subprocess.Popen(['notepad.exe',str(audit.log_path(home))])
-                return
             if cmd == '历史':
                 from_history()
                 return
@@ -1195,75 +1210,52 @@ def gui():
     style.map('Link.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
     buttons = {}
-    buttons['保存设置'] = ttk.Button(bar, text='保存设置', command=lambda: action('保存'))
-    buttons['保存设置'].pack(side='left')
-    console_button = ttk.Button(bar, text='控制台', command=lambda: action('管理平台'))
-    console_button.pack(side='left', padx=(8, 0))
-    more = ttk.Menubutton(bar, text='更多 ▾')
-    more.pack(side='left', padx=(8, 0))
-    more_menu = tk.Menu(more, tearoff=False, font=normal)
-    more_items = {}
-    def add_more(label, command):
-        index = more_menu.index('end')
-        index = 0 if index is None else index + 1
-        more_menu.add_command(label=label, command=command)
-        more_items[label] = index
-    add_more('诊断中心', lambda: action('诊断中心'))
-    add_more('安全中心', lambda: action('安全中心'))
-    more_menu.add_separator()
-    add_more('从历史版本加载', lambda: action('历史'))
-    add_more('失败件重投…', lambda: failed_list())
-    more_menu.add_separator()
-    add_more('退出', lambda: request_exit())
-    more.configure(menu=more_menu)
-    more.menu_widget = more_menu
-    more.menu_items = more_items
-    buttons['停止'] = ttk.Button(bar, text='停止', width=8, command=lambda: action('停止'))
+    console_button = ttk.Button(header, text='控制台', width=0, command=lambda: action('管理平台'))
+    console_button.pack(side='left', padx=(18,0))
+    for key,label in [('诊断中心','诊断中心'), ('安全中心','安全中心'), ('保存','保存设置'), ('历史','从历史版本加载')]:
+        button = buttons[key] = ttk.Button(bar, text=label, width=0, command=lambda k=key: action(k),
+                                          style='Link.TButton' if key=='历史' else 'TButton')
+        button.pack(side='right' if key in ('保存','历史') else 'left', padx=5)
+    buttons['停止'] = ttk.Button(controls, text='停止', width=8, command=lambda: action('停止'))
     buttons['停止'].pack(side='right')
-    buttons['启动'] = ttk.Button(bar, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
+    buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
     buttons['启动'].pack(side='right', padx=(0, 8))
     note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground='#315674')
     note.pack(fill='x',pady=(1,6))
 
-    def failed_list():
+    def confirm_retry(event=None):
         from contextlib import closing
+        from tkinter import simpledialog
+        if closing_app or busy or root.grab_current() is not None:
+            return
+        n = simpledialog.askinteger('确认重投', '请输入控制台「失败件」中的任务编号（不含 #）',
+                                    parent=root, minvalue=1, maxvalue=9223372036854775807)
+        if not n:
+            return
         try:
-            config=load(cfg)
-            with closing(sqlite3.connect((home/'queue.db').resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as db:
-                rows=db.execute("SELECT j.rowid,j.owner,j.subject,a.received FROM jobs j LEFT JOIN archive a ON a.job=j.rowid WHERE j.account=? AND j.delivery='投递失败' AND j.result IS NOT NULL ORDER BY j.rowid DESC",(config['account'],)).fetchall()
-        except (ValueError,OSError,sqlite3.Error):
-            msg.set('暂无可用的失败件列表，请先保存设置并启动。')
-            return
-        if not rows:
-            msg.set('没有需要重投的失败件。状态未知的邮件不能重投。')
-            return
-        win=tk.Toplevel(root)
-        win.title('失败件列表 · 只重投原答复')
-        tree=ttk.Treeview(win,columns=('time','owner','subject'),show='headings',selectmode='browse')
-        for key,title,width in [('time','收件时间',170),('owner','收件人',210),('subject','主题',320)]:
-            tree.heading(key,text=title);tree.column(key,width=width)
-        for n,owner,subject,stamp in rows:
-            tree.insert('','end',iid=str(n),values=(stamp,owner,subject))
-        tree.pack(fill='both',expand=True,padx=10,pady=10)
-        def retry_selected():
-            if not tree.selection():
-                return
-            n=int(tree.selection()[0]);_,owner,subject,stamp=next(r for r in rows if r[0]==n)
-            if not messagebox.askyesno('确认重新投递',f'将原答复重新发给 {owner}？\n收件时间：{stamp}\n主题：{subject}\n不重新调用模型。',parent=win,default='no'):
-                return
-            try:
-                c=load(cfg)
-                if c!=config or owner not in c['allow'] or c['key'] not in subject:
+            config = load(cfg)
+            uri = (home/'queue.db').resolve().as_uri()+'?mode=rw'
+            with closing(sqlite3.connect(uri, uri=True, timeout=.5)) as db:
+                sql = """SELECT j.owner,j.subject,a.received,j.mid FROM jobs j
+                         LEFT JOIN archive a ON a.job=j.rowid WHERE j.rowid=? AND j.account=?
+                         AND j.delivery='投递失败' AND j.result IS NOT NULL"""
+                args = (n,config['account'])
+                row = db.execute(sql,args).fetchone()
+                if not row or row[0] not in config['allow'] or config['key'] not in (row[1] or ''):
                     raise ValueError()
-                with closing(sqlite3.connect(home/'queue.db',timeout=.5)) as db:
-                    if not p.retry(db,c,n):
-                        raise ValueError()
-                record('重投',f'#{n} 已排队')
-                msg.set('已排队，后台运行时重新投递原答复。')
-                win.destroy()
-            except (OSError,sqlite3.Error,ValueError):
-                messagebox.showerror('未重投','请核对授权、任务状态与数据库是否可用。',parent=win)
-        ttk.Button(win,text='重投选中邮件',command=retry_selected).pack(pady=8)
+                owner,subject,stamp,_ = row
+                if not messagebox.askyesno('确认重新投递',
+                        f'任务 #{n} · 将原答复重新发给 {owner}？\n收件时间：{stamp}\n主题：{subject}\n不重新调用模型。',
+                        parent=root, default='no'):
+                    return
+                db.execute('BEGIN IMMEDIATE')
+                if load(cfg)!=config or db.execute(sql,args).fetchone()!=row or not p.retry(db,config,n):
+                    raise ValueError()
+            record('重投',f'#{n} 已排队')
+            msg.set('已排队，后台运行时重新投递原答复。')
+        except (OSError,sqlite3.Error,ValueError,OverflowError):
+            messagebox.showerror('未重投','请核对任务编号、授权、投递状态与数据库。',parent=root)
+    root.bind('<Control-Shift-R>',confirm_retry)
     from tkinter.scrolledtext import ScrolledText
 
     def restore():
@@ -1322,7 +1314,6 @@ def gui():
     row=ttk.Frame(base);row.pack(fill='x',pady=(8,2))
     ttk.Label(row,text='运行日志',font=(face,10,'bold'),foreground='#31506b').pack(side='left')
     ttk.Label(row,text='· 只读，可选中复制',foreground='#6a8299').pack(side='left',padx=(6,0))
-    ttk.Button(row,text='打开日志文件',style='Link.TButton',command=lambda:action('查看日志')).pack(side='left',padx=(12,0))
     ttk.Button(row,text='清屏',style='Link.TButton',command=lambda:clear_log()).pack(side='left',padx=(2,0))
     ttk.Label(row,textvariable=usage,foreground='#6a8299').pack(side='right')
     history = ScrolledText(base,height=7,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
@@ -1464,8 +1455,6 @@ def gui():
         for key,button in buttons.items():
             enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
             button.state(['!disabled'] if enabled else ['disabled'])
-        for item in ('诊断中心','安全中心','从历史版本加载'):
-            more_menu.entryconfigure(more_items[item], state='disabled' if locked else 'normal')
         buttons['启动'].configure(text=label)
         bad = '失败' in raw or '暂停' in raw or '异常' in raw
         title = '正在检查' if busy else ('未运行' if label=='启动' else '启动失败' if label=='重新启动' else label)

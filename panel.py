@@ -129,7 +129,7 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 @media(max-width:1000px){#grid{grid-template-columns:1fr}aside.list{max-height:320px}.stats-cards{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.shell{padding:18px}.topbar{padding:14px 18px}.tabs{padding:10px 18px}}
 </style></head><body>
 <header class="topbar"><div class="brand"><img width="36" height="36" alt="信使燕" src="data:image/png;base64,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"><b>CodePost 飞笺</b><span class="slogan">很惭愧，只做了一点微小的工作</span></div><span class="stamp" id="stamp"></span></header>
-<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button></nav></div>
+<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-failed">失败件</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button></nav></div>
 <main class="shell">
 <div class="pagehead"><div><h1 id="pageTitle">收件流水</h1><div id="scope" class="sub"></div></div></div>
 <section id="homeStats" class="kpi-strip" hidden></section>
@@ -157,8 +157,8 @@ const DATA=JSON.parse($('data').textContent);
 const {full,page_kind,stats,ops,changes,stamp,more,older,newer}=DATA;
 const intakes=DATA.intakes||[],jobs=DATA.jobs||[],events=DATA.events||[],ievents=DATA.intake_events||[];
 $('stamp').textContent='快照更新 '+stamp;
-const TABS=['flow','tasks','stats','diag','config'];
-const TITLES={flow:'收件流水',tasks:'会话任务',stats:'统计分析',diag:'运行与诊断',config:'配置变更'};
+const TABS=['flow','tasks','failed','stats','diag','config'];
+const TITLES={flow:'收件流水',tasks:'会话任务',failed:'失败件',stats:'统计分析',diag:'运行与诊断',config:'配置变更'};
 const SCOPE={today:'今日','7d':'近 7 天','30d':'近 30 天',all:'全部'};
 const SCOPE_ORDER=['today','7d','30d','all'];
 let scope='all';
@@ -238,6 +238,10 @@ function switchTab(next){
   // Short views must not collapse the viewport below the sticky navigation.
   document.body.style.minHeight=`${innerHeight+y}px`;
   shell.style.marginTop=Math.max(0,y-document.querySelector('.topbar').offsetHeight)+'px';
+  if(next==='failed'||mode==='failed'){
+    for(const k of ['disp','sender','q','start','end'])$(k).value='';
+    bad=false;
+  }
   mode=next;
   if(mode==='diag'||mode==='config')bad=false;
   try{history.replaceState(null,'','#'+mode)}catch(e){}
@@ -344,7 +348,7 @@ function renderTaskDetail(parent,j,group){
     el(s,'span','正文','label');el(s,'pre',m.question||'未提取或未留存正文');
     el(s,'span','回复详情 · '+(m.subject||''),'label');el(s,'pre',m.answer||'暂无可显示的回复','answer');
     attachmentsSection(s,'附件',m.attachments);
-    if(m.retryable)el(s,'div','此任务可重投：请在桌面端「更多 → 失败件重投」核对后操作，重投不会重新调用模型。','note-warn');
+    if(m.retryable)el(s,'div','此任务可在「失败件」页查看重投说明。','note-warn');
     const d=el(s,'details');el(d,'summary','查看处理轨迹与邮件标识');
     eventList(d,'',events.filter(e=>e.job===m.id).slice().reverse());
     el(d,'div',`来信 ${m.mid} ｜ 回信 ${m.rid||'—'} ｜ 上一封 ${m.parent||'无'}`,'empty-small');
@@ -358,22 +362,29 @@ function renderScope(){
   let text;
   if(mode==='flow')text=`本页 ${n} 条收件流水`;
   else if(mode==='tasks')text=`本页 ${n} 条任务记录（按会话归并）`;
+  else if(mode==='failed')text=`全部流水中有 ${DATA.failed.length} 封明确投递失败且保留原答复的邮件，投递未知不列入。`;
   else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
   else if(mode==='config')text='最近 100 条配置变更（只读）';
   else text='统计基于完整快照，可切换时间范围';
   el(s,'span',text);
+  if(mode==='diag'&&DATA.log_url){
+    const link=el(s,'a','打开日志文件','pager-link');link.href=DATA.log_url;link.target='_blank';link.rel='noopener';
+  }
+  if(mode!=='tasks'&&mode!=='flow')return;
   for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.href=url+(mode==='flow'?'':'#'+mode)}
 }
 function activeTab(){
   for(const k of TABS)$('t-'+k).className='tab'+(k===mode?' active':'');
-  const fullMode=['flow','tasks','stats','diag','config'].includes(mode);
+  const fullMode=['flow','tasks','failed','stats','diag','config'].includes(mode);
   $('grid').hidden=!['flow','tasks'].includes(mode);
-  $('logs').hidden=!['diag','config'].includes(mode);
+  $('logs').hidden=!['failed','diag','config'].includes(mode);
   $('statsView').hidden=mode!=='stats';
   $('homeStats').hidden=!(full&&mode==='flow');
   $('filters').hidden=!(full&&mode!=='stats');
   $('f-disp').hidden=mode!=='flow';
   $('f-sender').hidden=!['flow','tasks'].includes(mode);
+  $('bad').hidden=mode==='failed'||mode==='config';
+  $('q').placeholder=mode==='failed'?'搜索任务编号、主题、邮箱':mode==='diag'||mode==='config'?'搜索记录':'搜索主题、发件人、正文、附件名、规则编号或 #编号';
   $('bad').textContent=bad?'仅看异常 ✓':'仅看异常';
   $('bad').className='btn ghost'+(bad?' active':'');
   $('pageTitle').textContent=TITLES[mode];
@@ -398,6 +409,19 @@ function render(){
   activeTab();if(!full)return;
   renderScope();
   if(mode==='stats'){renderStats($('statsView'));return}
+  if(mode==='failed'){
+    const logs=$('logs');logs.replaceChildren();
+    const found=DATA.failed.filter(f=>dateOk(f.received)&&[f.owner,f.account,f.subject,'#'+f.id].some(v=>matches(v,query)));
+    if(!found.length){el(logs,'div',DATA.failed.length?'当前筛选无匹配的失败件':'暂无投递失败的邮件','empty');return}
+    el(logs,'div','重投原答复：复制任务编号，回到飞笺主窗口按 Ctrl+Shift+R，输入编号并核对收件人和主题。不会重新调用模型。','note-warn');
+    for(const f of found){
+      const box=el(logs,'section','','failure detail');
+      el(box,'b',`#${f.id} · ${f.subject||'（无主题）'}`);
+      metaGrid(box,[['收件时间',f.received],['原发件人',f.owner],['通道邮箱',f.account],['处理结果',f.state],['投递失败次数',f.attempt]]);
+      const copy=el(box,'button','复制任务编号','btn small');copy.onclick=()=>copyText(copy,String(f.id));
+    }
+    return;
+  }
   if(mode==='diag'){renderLogs(ops,e=>`${e.level}  ${e.area} · ${e.detail}`);return}
   if(mode==='config'){renderLogs(changes,e=>e.detail);return}
   const list=$('list'),view=$('detail');list.replaceChildren();
