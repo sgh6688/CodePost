@@ -90,7 +90,7 @@ def atomic(path, content):
         tmp.unlink(missing_ok=True)
 
 
-# Background refreshes only project recent previews. Build full pages on demand.
+# The worker publishes previews; the desktop publisher maintains full pages.
 PAGE_JOBS = 2000
 PAGE_CHARS = 4_000_000
 

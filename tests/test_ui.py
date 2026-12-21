@@ -7,6 +7,55 @@ from test_post import C
 
 
 class Desktop(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST') and os.environ.get('CODEPOST_BROWSER_TEST'), 'requires Tk and Chromium')
+    def test_refresh_open_tab_in_tray(self):
+        import tkinter as tk
+        from contextlib import closing
+        from playwright.sync_api import sync_playwright, expect
+        from test_post import mail
+        import post
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+            folder = Path(tmp)/'data'
+            folder.mkdir()
+            browser = pw.chromium.launch(executable_path=os.environ['CODEPOST_CHROMIUM'])
+            page = browser.new_page(offline=True)
+            tray = Mock(events=[], available=True, secondary=False)
+            def inspect(root):
+                root.update()
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+                button = next(w for w in widgets(root) if 'text' in w.keys() and w.cget('text')=='控制台')
+                button.invoke()
+                deadline = time.monotonic()+4
+                while not opened.called and time.monotonic()<deadline:
+                    root.update(); time.sleep(.05)
+                opened.assert_called_once()
+                path = Path(opened.call_args.args[0])
+                page.goto(path.as_uri())
+                expect(page.locator('aside button')).to_have_count(0)
+                root.tk.call(root.protocol('WM_DELETE_WINDOW'))
+                def refresh_until(text):
+                    deadline = time.monotonic()+5
+                    while time.monotonic()<deadline:
+                        root.update();time.sleep(.1)
+                        if text in path.read_text(encoding='utf8'):
+                            break
+                    page.reload()
+                    expect(page.locator('#detail')).to_contain_text(text,timeout=1000)
+                    opened.assert_called_once()
+                with closing(post.open_db(folder/'queue.db')) as db:
+                    post.enqueue(db, mail('refresh',text='新增来信测试'), C)
+                    refresh_until('新增来信测试')
+                    page.click('#t-tasks')
+                    post.step(db,C,lambda:'ses_refresh',lambda *_:'刷新后已答复',lambda _:None)
+                    refresh_until('刷新后已答复')
+                    self.assertTrue(page.url.endswith('#tasks'))
+                browser.close()
+            with patch.dict(os.environ,{'CODEPOST_PROFILE_DIR':str(Path(tmp)/'profile')}), patch.object(desk,'home',folder), patch('tray.Tray',return_value=tray), patch.object(os,'startfile',create=True) as opened, patch.object(tk.Tk,'mainloop',inspect):
+                desk.gui()
+
     def test_exit_waits_for_worker(self):
         with tempfile.TemporaryDirectory() as t:
             stop=Path(t)/'stop'
@@ -81,7 +130,9 @@ class Desktop(unittest.TestCase):
                     self.assertIn(needle,' '.join(str(x.cget('text')) for x in walk(popup) if 'text' in x.keys()))
                     popup.destroy()
                 self.assertEqual(desk.load(folder/'settings.json')['key'],C['key'])
-                self.assertIn('退出',labels)
+                self.assertNotIn('退出',labels)
+                self.assertIs(labels['控制台'].master,labels['安全中心'].master)
+                self.assertGreater(labels['控制台'].winfo_rootx(),labels['安全中心'].winfo_rootx())
                 self.assertFalse({'校验','历史记录','查看原文','重投失败件'} & labels.keys())
                 self.assertNotIn('检查连接',labels)
                 self.assertIn('收信间隔（秒）',labels)
@@ -158,7 +209,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.2.1', labels)
+                self.assertIn('  1.2.2', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
@@ -202,7 +253,9 @@ class Desktop(unittest.TestCase):
                 self.assertFalse((folder/'stop').exists())
                 tray.events.append('show');root.after(450,root.quit);root.tk.mainloop()
                 self.assertNotEqual(root.state(),'withdrawn')
-                labels['退出'].invoke();root.update_idletasks()
+                menu=next(w for w in root.winfo_children() if isinstance(w,tk.Menu))
+                self.assertEqual(menu.entrycget('end','label'),'退出（停止后台）')
+                menu.invoke('end');root.update_idletasks()
                 self.assertTrue((folder/'stop').exists())
             tray=Mock();tray.events=[];tray.available=True;tray.secondary=False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True),patch('desk.snapshot',return_value=True):

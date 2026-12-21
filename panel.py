@@ -468,7 +468,7 @@ $('reset').onclick=()=>{for(const k of ['disp','sender','q','start','end'])$(k).
 if(!full){
   $('nav').parentElement.hidden=true;$('filters').hidden=true;$('grid').hidden=true;$('homeStats').hidden=true;$('statsView').hidden=false;
   $('pageTitle').textContent='统计分析';
-  $('scope').textContent='后台摘要 · 只读快照（重新打开控制台获取最新完整记录）';
+  $('scope').textContent='后台摘要 · 只读快照（完整控制台已打开时，按 F5 更新）';
   renderStats($('statsView'));
   const logs=$('logs');logs.hidden=false;logs.replaceChildren();el(logs,'h3','最近收件预览');
   const box=el(logs,'div','','');

@@ -395,7 +395,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.2.1")
+    root.title("CodePost 飞笺    1.2.2")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -507,9 +507,8 @@ def gui():
     header.pack(fill='x')
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
-    ttk.Button(header,text='退出',width=0,style='Link.TButton',command=lambda:request_exit()).pack(side='right',padx=(10,0))
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.2.1',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.2.2',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -651,6 +650,62 @@ def gui():
         )
 
     results = Queue()
+    console_requests = Queue()
+
+    def console_worker():
+        # One publisher for explicit opens and changes, even with the window hidden.
+        from queue import Empty
+        db = None
+        entry = audit.console_dir(home) / 'records.html'
+        enabled = entry.is_file()
+        published = None
+        warned = False
+        try:
+            while True:
+                try:
+                    command = console_requests.get(timeout=1 if enabled else None)
+                except Empty:
+                    command = 'refresh'
+                opening = command == 'open'
+                if not enabled and not opening:
+                    return
+                try:
+                    if db is None:
+                        path = home / 'queue.db'
+                        if not path.exists() and not opening:
+                            if command == 'stop': return
+                            continue
+                        db = sqlite3.connect(path, timeout=.5)
+                    # Read before backup: a concurrent commit triggers another pass.
+                    version = db.execute('PRAGMA data_version').fetchone()[0]
+                    if opening or version != published:
+                        page = audit.publish_console(home)
+                        published = version
+                        enabled = True
+                        if warned:
+                            results.put('控制台快照已恢复更新。')
+                            warned = False
+                        if opening:
+                            os.startfile(str(page))
+                            results.put('控制台已打开 · 数据变化后，按 F5 查看最新快照。')
+                except Exception as exc:
+                    if opening or not warned:
+                        reason = ('控制台打开失败' if opening else '控制台快照更新失败，将自动重试') + ' · ' + checks.reason(exc)
+                        results.put(reason)
+                        warned = True
+                    if db is not None:
+                        db.close()
+                        db = None
+                    published = None
+                finally:
+                    if opening:
+                        results.put(('console',))
+                if command == 'stop':
+                    return
+        finally:
+            if db is not None:
+                db.close()
+
 
     busy = False
     diag_window = None
@@ -1116,17 +1171,7 @@ def gui():
                 record('设置','打开控制台')
                 console_button.state(['disabled'])
                 msg.set('正在生成离线控制台…')
-                def publish_console():
-                    try:
-                        os.startfile(str(audit.publish_console(home)))
-                        results.put('控制台已打开 · 如需更新，请重新打开控制台。')
-                    except Exception as exc:
-                        reason = '控制台打开失败 · ' + checks.reason(exc)
-                        record('控制台',reason,'ERROR')
-                        results.put(reason)
-                    finally:
-                        results.put(('console',))
-                Thread(target=publish_console,daemon=False).start()
+                console_requests.put('open')
                 return
             if cmd == "停止":
                 record("后台", "请求停止")
@@ -1210,12 +1255,12 @@ def gui():
     style.map('Link.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
     buttons = {}
-    console_button = ttk.Button(header, text='控制台', width=0, command=lambda: action('管理平台'))
-    console_button.pack(side='left', padx=(18,0))
+    console_button = ttk.Button(bar, text='控制台', width=0, command=lambda: action('管理平台'))
     for key,label in [('诊断中心','诊断中心'), ('安全中心','安全中心'), ('保存','保存设置'), ('历史','从历史版本加载')]:
         button = buttons[key] = ttk.Button(bar, text=label, width=0, command=lambda k=key: action(k),
                                           style='Link.TButton' if key=='历史' else 'TButton')
         button.pack(side='right' if key in ('保存','历史') else 'left', padx=5)
+    console_button.pack(side='left', padx=5)
     buttons['停止'] = ttk.Button(controls, text='停止', width=8, command=lambda: action('停止'))
     buttons['停止'].pack(side='right')
     buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
@@ -1294,7 +1339,8 @@ def gui():
             if tray.available:
                 root.withdraw()
             else:
-                root.iconify()
+                if messagebox.askyesno('托盘不可用','是否停止后台并退出飞笺？',parent=root,default='no'):
+                    request_exit()
     root.protocol('WM_DELETE_WINDOW',hide)
     menu = tk.Menu(root,tearoff=False,font=normal)
     menu.add_command(label='打开 CodePost 飞笺',command=restore)
@@ -1506,9 +1552,13 @@ def gui():
     refresh()
     root.deiconify()
     bind_window_icon(root,icon)
+    publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
+    publisher.start()
     try:
         root.mainloop()
     finally:
+        console_requests.put('stop')
+        publisher.join()
         tray.close()
         root.destroy()
 
