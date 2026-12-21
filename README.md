@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="CodePost.png" alt="CodePost 飞笺图标" width="96">
+  <img src="CodePost-256.png" alt="CodePost 飞笺图标" width="96" height="96">
 </p>
 
 <h1 align="center">CodePost 飞笺</h1>
