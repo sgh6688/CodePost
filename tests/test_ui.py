@@ -27,6 +27,7 @@ class Desktop(unittest.TestCase):
                         yield child
                         yield from widgets(child)
                 button = next(w for w in widgets(root) if 'text' in w.keys() and w.cget('text')=='控制台')
+                started = time.monotonic()
                 button.invoke()
                 deadline = time.monotonic()+4
                 while not opened.called and time.monotonic()<deadline:
@@ -37,7 +38,7 @@ class Desktop(unittest.TestCase):
                 expect(page.locator('aside button')).to_have_count(0)
                 root.tk.call(root.protocol('WM_DELETE_WINDOW'))
                 def refresh_until(text):
-                    deadline = time.monotonic()+5
+                    deadline = time.monotonic()+10
                     while time.monotonic()<deadline:
                         root.update();time.sleep(.1)
                         if text in path.read_text(encoding='utf8'):
@@ -48,6 +49,7 @@ class Desktop(unittest.TestCase):
                 with closing(post.open_db(folder/'queue.db')) as db:
                     post.enqueue(db, mail('refresh',text='新增来信测试'), C)
                     refresh_until('新增来信测试')
+                    self.assertGreaterEqual(time.monotonic()-started, 4.0)
                     page.click('#t-tasks')
                     post.step(db,C,lambda:'ses_refresh',lambda *_:'刷新后已答复',lambda _:None)
                     refresh_until('刷新后已答复')
@@ -209,7 +211,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.2.2', labels)
+                self.assertIn('  1.2.3', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
