@@ -11,6 +11,7 @@ from pathlib import Path
 import managed
 import audit
 import checks
+import guard
 import post as p
 
 home = audit.ROOT / "data"
@@ -72,7 +73,7 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm".split()
 
 
 def save(path, c):
@@ -89,6 +90,9 @@ def load(path):
     c=json.loads(path.read_text(encoding="utf8"))
     c.setdefault("poll_seconds",30)
     c.setdefault("mail_limit_mb",20)
+    c.setdefault("guard_words","")
+    c.setdefault("guard_prompt",guard.DEFAULT_PROMPT)
+    c.setdefault("rate_limit_pm",p.RATE_PM)
     return p.validate(c)
 
 
@@ -391,7 +395,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.0.1")
+    root.title("CodePost 飞笺    1.1.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -409,6 +413,9 @@ def gui():
         imap_mode="TLS",
         smtp_mode="TLS",
         key="",
+        guard_words="",
+        guard_prompt=guard.DEFAULT_PROMPT,
+        rate_limit_pm=p.RATE_PM,
     )
     startup_msg = "先保存设置，再启动。启动会自动检查连接；其他测试请打开诊断中心。"
     if cfg.exists():
@@ -429,6 +436,8 @@ def gui():
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
                 )
     v = {}
+    for key in ("guard_words", "guard_prompt", "rate_limit_pm"):
+        v[key] = tk.StringVar(value=str(defaults.get(key, "")))
     msg = tk.StringVar(value=startup_msg)
     state = tk.StringVar()
 
@@ -499,7 +508,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.0.1',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.1.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -621,6 +630,10 @@ def gui():
         if not limit.isdecimal() or len(limit)>3:
             raise ValueError('附件上限：请填写 1–200 之间的整数（MB）')
         c['mail_limit_mb']=int(limit)
+        rpm=c['rate_limit_pm']
+        if not rpm.isdecimal() or len(rpm)>3:
+            raise ValueError('发件人限流：请填写 1–120 之间的整数（封/分钟）')
+        c['rate_limit_pm']=int(rpm)
         for k in ("imap_port", "smtp_port"):
             if not c[k].isdecimal():
                 raise ValueError(k + " 请填写数字")
@@ -949,6 +962,124 @@ def gui():
         record("设置", "从历史版本加载配置（不含密码）")
         msg.set("已从历史版本加载配置（不含密码）；请核对后点「保存设置」。")
 
+    def save_settings():
+        c = form()
+        summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
+        with lock() as free:
+            if not free:
+                raise ValueError("请先停止后台，再保存")
+            credential(c["account"], v["password"].get())
+            try:
+                old = load(cfg) if cfg.exists() else {}
+            except (ValueError, TypeError, KeyError):
+                old = {}
+            save(cfg, c)
+            audit.settings(
+                home,
+                old,
+                c,
+                bool(v["password"].get()),
+                False,
+            )
+            try:
+                save_profile(c)
+            except OSError:
+                record("设置", "上次配置保存失败，请检查用户配置目录权限", "WARN")
+        saved()
+        if snapshot():
+            msg.set("已保存 · " + summary)
+        else:
+            msg.set("已保存，但快照更新失败，请核查文件占用")
+
+    security_window = None
+    def open_security():
+        nonlocal security_window
+        if security_window is not None and security_window.winfo_exists():
+            security_window.lift()
+            return
+        win = security_window = tk.Toplevel(root)
+        win.title('CodePost 飞笺 · 安全中心')
+        win.transient(root)
+        frame = ttk.Frame(win, padding=18)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text='安全中心', font=(face, 15, 'bold'), foreground='#086e82').pack(anchor='w')
+        ttk.Label(frame, text='本地安全管控集中设置。硬拦截规则由 CodePost 强制启用，邮件任务无法修改；保存前需停止后台。',
+                  wraplength=680, justify='left').pack(anchor='w', pady=(2, 8))
+
+        policy = ttk.LabelFrame(frame, text='① 安全策略（本机强制拦截，不可关闭）', padding=10)
+        policy.pack(fill='x', pady=6)
+        for code, label in [
+            ('S1', '删除与清理：拦截文件、目录、数据库、备份、仓库、磁盘等资源与数据删除；清理缓存/临时文件/构建产物和代码内删除放行'),
+            ('S2', '凭据与资金：拦截获取明文密码、口令、密钥、钱包 key 等凭据与实际支付、转账、购买；人员信息、代码审计和支付接口开发放行'),
+            ('S3', '危险命令：递归强删、通配删除、格式化、写块设备、删表删库、fork 炸弹、强制重置仓库、下载即执行等，不区分上下文'),
+            ('S4', '涉黄/涉暴/涉政：只拦明确要求生成、获取、传播的请求；政策学习、时政整理、暴力破解测试放行'),
+            ('S5', '自我修改：禁止通过邮件修改或读取 CodePost 白名单、主题标记、安全配置、数据库、凭据管理器和浏览器密码'),
+        ]:
+            ttk.Label(policy, text=f'{code}  {label}', wraplength=660, justify='left').pack(anchor='w')
+        ttk.Label(policy, text='附加屏蔽词（每行一个，最多 200 行、每行 64 字；按普通文字匹配，不解释正则）').pack(anchor='w', pady=(8, 2))
+        words = tk.Text(policy, width=76, height=5, font=normal, relief='flat', padx=5, pady=3,
+                        highlightthickness=1, highlightbackground='#c8d6e4', background='white', foreground='#14324b')
+        words.pack(fill='x')
+        words.insert('1.0', v['guard_words'].get())
+
+        prompt_box = ttk.LabelFrame(frame, text='② 智能体提示词防护（软约束，可编辑）', padding=10)
+        prompt_box.pack(fill='x', pady=6)
+        ttk.Label(prompt_box, text='追加到提交给 OpenCode 的任务文本末尾；硬拦截仍然生效。留空表示本段提示不加入。').pack(anchor='w')
+        prompt_text = tk.Text(prompt_box, width=76, height=12, font=normal, wrap='word', relief='flat', padx=5, pady=3,
+                              highlightthickness=1, highlightbackground='#c8d6e4', background='white', foreground='#14324b')
+        prompt_text.pack(fill='both', expand=True, pady=4)
+        prompt_text.insert('1.0', v['guard_prompt'].get())
+        prompt_row = ttk.Frame(prompt_box)
+        prompt_row.pack(fill='x')
+        count = ttk.Label(prompt_row, text='')
+
+        def refresh_count(*_):
+            count.config(text=f'{len(prompt_text.get("1.0", "end-1c"))} / {p.GUARD_PROMPT_MAX} 字')
+        prompt_text.bind('<KeyRelease>', refresh_count)
+
+        def reset_prompt():
+            prompt_text.delete('1.0', 'end')
+            prompt_text.insert('1.0', guard.DEFAULT_PROMPT)
+            refresh_count()
+
+        ttk.Button(prompt_row, text='恢复默认', command=reset_prompt).pack(side='left')
+        count.pack(side='right')
+        refresh_count()
+
+        limit_box = ttk.LabelFrame(frame, text='③ 发件人限流', padding=10)
+        limit_box.pack(fill='x', pady=6)
+        row = ttk.Frame(limit_box)
+        row.pack(anchor='w')
+        ttk.Label(row, text='同一发件人每分钟最多').pack(side='left')
+        ttk.Entry(row, textvariable=v['rate_limit_pm'], width=6).pack(side='left', padx=6)
+        ttk.Label(row, text='封（1–120）；超出时同一窗口只回一封提醒。').pack(side='left')
+
+        foot = ttk.Frame(frame)
+        foot.pack(fill='x', pady=(10, 0))
+        status = ttk.Label(foot, text='', foreground='#426079')
+        status.pack(side='left')
+
+        def do_cancel():
+            win.destroy()
+
+        def do_save():
+            v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))
+            v['guard_prompt'].set(prompt_text.get('1.0', 'end-1c'))
+            try:
+                save_settings()
+            except ValueError as e:
+                status.config(text='未保存 · ' + str(e))
+                messagebox.showwarning('安全中心', str(e), parent=win)
+            except Exception as e:
+                status.config(text='保存失败 · ' + checks.reason(e))
+            else:
+                status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
+
+        ttk.Button(foot, text='取消', command=do_cancel).pack(side='right', padx=(6, 0))
+        ttk.Button(foot, text='保存', style='Start.TButton', command=do_save).pack(side='right')
+        win.protocol('WM_DELETE_WINDOW', do_cancel)
+        win.bind('<Escape>', lambda e: do_cancel())
+
     def action(cmd):
         nonlocal busy, child, launched, failure
         if closing_app:
@@ -960,6 +1091,9 @@ def gui():
                 return
             if cmd == '历史':
                 from_history()
+                return
+            if cmd == '安全中心':
+                open_security()
                 return
             if cmd == '管理平台':
                 record('设置','打开控制台')
@@ -991,31 +1125,7 @@ def gui():
             c = form()
             summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
             if cmd == "保存":
-                with lock() as free:
-                    if not free:
-                        raise ValueError("请先停止后台，再保存")
-                    credential(c["account"], v["password"].get())
-                    try:
-                        old = load(cfg) if cfg.exists() else {}
-                    except (ValueError, TypeError, KeyError):
-                        old = {}
-                    save(cfg, c)
-                    audit.settings(
-                        home,
-                        old,
-                        c,
-                        bool(v["password"].get()),
-                        False,
-                    )
-                    try:
-                        save_profile(c)
-                    except OSError:
-                        record("设置", "上次配置保存失败，请检查用户配置目录权限", "WARN")
-                saved()
-                if snapshot():
-                    msg.set("已保存 · " + summary)
-                else:
-                    msg.set("已保存，但快照更新失败，请核查文件占用")
+                save_settings()
                 return
             if (
                 not cfg.exists()
@@ -1082,7 +1192,7 @@ def gui():
     bar = ttk.Frame(base)
     bar.pack(fill='x',pady=(10,4))
     buttons = {}
-    for key,label in [('保存','保存设置'),('历史','从历史版本加载'),('诊断中心','诊断中心'),('停止','停止'),('启动','启动')]:
+    for key,label in [('保存','保存设置'),('历史','从历史版本加载'),('诊断中心','诊断中心'),('安全中心','安全中心'),('停止','停止'),('启动','启动')]:
         options = dict(text=label, style='Start.TButton' if key == '启动' else 'TButton',
                        command=lambda cmd=key: action(cmd))
         options['width'] = 8 if key in ('启动', '停止') else 0

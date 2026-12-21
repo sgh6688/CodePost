@@ -2,6 +2,7 @@ import os, tempfile, time, threading, unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
 import desk, audit
+import guard
 from test_post import C
 
 class Desktop(unittest.TestCase):
@@ -38,7 +39,7 @@ class Desktop(unittest.TestCase):
             profile = base / 'profile'
             old = base / 'CodePost-0.7.0'
             (old / 'data').mkdir(parents=True)
-            cfg = dict(C, workspace=str(base / 'work'), poll_seconds=47, mail_limit_mb=20)
+            cfg = dict(C, workspace=str(base / 'work'), poll_seconds=47, mail_limit_mb=20, guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6)
             old_cfg = dict(cfg, account='old@example.org', allow=['old@example.org'], key='[OLD]')
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
                 path = desk.save_profile(cfg)
@@ -130,11 +131,19 @@ class Desktop(unittest.TestCase):
                         root.after(650,root.quit);root.tk.mainloop()
                         inbox.assert_called_once();smtp.assert_called_once()
                     actions['关闭'].invoke()
+                    labels['安全中心'].invoke();root.update_idletasks()
+                    sec=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
+                    sectext=' '.join(str(x.cget('text')) for x in walk(sec) if 'text' in x.keys())
+                    self.assertIn('① 安全策略',sectext)
+                    self.assertIn('② 智能体提示词防护',sectext)
+                    self.assertIn('③ 发件人限流',sectext)
+                    self.assertIn('恢复默认',sectext)
+                    sec.destroy()
                 self.assertTrue(labels['停止'].instate(['disabled']))
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.0.1', labels)
+                self.assertIn('  1.1.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
@@ -278,7 +287,7 @@ class Desktop(unittest.TestCase):
                         for x in items if 'textvariable' in x.keys() and str(x.cget('textvariable'))))
                     pw = next(x for x in items if isinstance(x, ttk.Entry) and str(x.cget('show')) == '*')
                     self.assertEqual(pw.get(), '')
-                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), old_cfg)
+                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), dict(old_cfg, guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6))
                     labels['保存设置'].invoke()
                     root.update_idletasks()
                     saved = desk.load(folder / 'settings.json')

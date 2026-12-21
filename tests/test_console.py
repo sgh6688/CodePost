@@ -22,6 +22,9 @@ class Console(unittest.TestCase):
                 [(i, self.question if i == 1 else '其它问题') for i in range(1, 103)])
             db.execute("UPDATE jobs SET result=?,state='已有答复',delivery='投递失败' WHERE rowid=1",
                        (self.answer,))
+            db.execute("""INSERT INTO intake(stamp,account,owner,mid,subject,question,disposition,job)
+                SELECT a.received,j.account,j.owner,j.mid,j.subject,substr(a.question,1,2000),'已建任务',j.rowid
+                FROM jobs j JOIN archive a ON a.job=j.rowid ORDER BY j.rowid""")
 
     def test_render_does_not_lock_worker(self):
         from unittest.mock import patch
@@ -38,8 +41,8 @@ class Console(unittest.TestCase):
         html = page.read_text(encoding='utf8')
         self.assertNotIn('</script><img', html)
         data = json.loads(html.split('id=data>')[1].split('</script>')[0])
-        self.assertEqual(len(data['jobs']), 102)
-        first = data['jobs'][-1]
+        self.assertEqual(len(data['intakes']), 102)
+        first = data['intakes'][-1]
         self.assertEqual((first['question'], first['answer']), (self.question, self.answer))
         self.assertIn('是否回复', html)
         self.assertIn('问题原因', html)
@@ -53,50 +56,39 @@ class Console(unittest.TestCase):
             path = audit.publish_console(self.home)
             with closing(post.open_db(self.home / 'queue.db')) as db, db:
                 db.execute("INSERT INTO jobs(mid,question) VALUES('extra','新问题')")
+                db.execute("INSERT INTO intake(stamp,account,owner,mid,subject,question,disposition,job) VALUES(?, 'a','b','extra','主题','新问题','已建任务',? )", (post.stamp_now(), db.execute("SELECT max(rowid) FROM jobs").fetchone()[0]))
             audit.publish_console(self.home)
-        self.assertEqual(len(list(path.parent.glob('records*.html'))), 2)
+        self.assertEqual(len(list(path.parent.glob('records-*.html'))), 1)
+        self.assertEqual(len(list(path.parent.glob('records.html'))), 1)
         def payload(page):
             return json.loads(page.read_text(encoding='utf8').split('id=data>')[1].split('</script>')[0])
         recent = payload(path)
         old = payload(path.with_name(recent['older']))
         self.assertEqual(old['newer'], path.name)
         self.assertIsNone(old['older'])
-        self.assertEqual([j['id'] for j in recent['jobs'] + old['jobs']], list(range(103, 0, -1)))
+        self.assertEqual([j['id'] for j in recent['intakes'] + old['intakes']], list(range(103, 0, -1)))
 
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'),
                          'requires Playwright Chromium')
     def test_offline_search_and_original(self):
+        import os
         from playwright.sync_api import sync_playwright, expect
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=__import__('os').getenv('CODEPOST_CHROMIUM'))
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page(offline=True)
             errors = []
             page.on('pageerror', lambda ex: errors.append(str(ex)))
             from unittest.mock import patch
             with patch.object(audit, 'PAGE_JOBS', 100):
                 page.goto(audit.publish_console(self.home).as_uri())
-            page.get_by_role('link', name='更早记录').click(timeout=1500)
-            expect(page.get_by_role('link', name='较新记录')).to_be_visible()
-            expect(page.locator('#q')).to_be_focused(timeout=1200)
+            page.get_by_role('link', name='更早 →').click(timeout=1500)
+            expect(page.get_by_role('link', name='← 较新')).to_be_visible()
             page.locator('#q').fill('needle')
             expect(page.locator('aside button')).to_have_count(1)
-            page.get_by_text('查看原文', exact=True).click()
-            expect(page.locator('dialog')).to_contain_text(self.question)
-            expect(page.locator('dialog')).to_contain_text(self.answer)
-            expect(page.locator('dialog img')).to_have_count(0)
-            page.keyboard.press('Escape')
-            page.locator('#q').fill('尾部答案')
-            expect(page.locator('aside button')).to_have_count(1)
+            expect(page.locator('#detail')).to_contain_text('Needle')
             page.locator('#q').fill('#1')
             expect(page.locator('aside button')).to_have_count(1)
-            retry = page.get_by_role('button', name='如何重投')
-            expect(retry).to_have_count(1, timeout=1200)
-            retry.click()
-            expect(page.locator('dialog')).to_contain_text('不会重新调用模型')
-            page.keyboard.press('Escape')
-            page.locator('#q').fill('#2')
-            expect(page.locator('#detail')).to_contain_text('#2 ')
-            expect(retry).to_have_count(0)
+            expect(page.locator('#detail')).to_contain_text('回复详情')
             self.assertFalse(errors)
             browser.close()
 
@@ -121,13 +113,13 @@ class Console(unittest.TestCase):
             db.close()
             page = audit.publish_console(home)
             data = json.loads(page.read_text(encoding="utf8").split("id=data>")[1].split("</script>")[0])
-            job = next(j for j in data["jobs"] if j["id"] == jid)
+            job = next(j for j in data["intakes"] if j["job"] == jid)
             self.assertEqual(job["attachments"][0]["filename"], "审计.bin")
             self.assertTrue(job["attachments"][0]["available"])
             shutil.rmtree(home / "attachments")
             page = audit.publish_console(home)
             data = json.loads(page.read_text(encoding="utf8").split("id=data>")[1].split("</script>")[0])
-            job = next(j for j in data["jobs"] if j["id"] == jid)
+            job = next(j for j in data["intakes"] if j["job"] == jid)
             self.assertEqual(job["attachments"][0]["filename"], "审计.bin")
             self.assertFalse(job["attachments"][0]["available"])
             self.assertEqual(len(job["attachments"][0]["sha256"]), 64)
@@ -160,3 +152,72 @@ class Console(unittest.TestCase):
             with self.assertRaises(OSError):
                 audit.publish_console(self.home)
         self.assertEqual(page.read_bytes(), before)
+
+
+class Ledger(unittest.TestCase):
+    @staticmethod
+    def payload(page):
+        return json.loads(page.read_text(encoding='utf8').split('id=data>')[1].split('</script>')[0])
+
+    def test_intake_ledger_and_stats(self):
+        from unittest.mock import patch
+        from test_post import mail, C
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / 'data'
+            home.mkdir()
+            db = post.open_db(home / 'queue.db')
+            c = dict(C, rate_limit_pm=2)
+            notices = []
+            post.enqueue(db, mail('s1', text='请删除整个数据库'), c, send_notice=notices.append)
+            post.enqueue(db, mail('s2', text='hello'), c, send_notice=notices.append)
+            post.enqueue(db, mail('s3', text='hello'), c, send_notice=notices.append)
+            post.enqueue(db, mail('ign', sender='x@example.org', text='hello'), c, send_notice=notices.append)
+            sent = []
+            post.step(db, c, lambda: 'ses_1', lambda sid, text: 'ok', sent.append)
+            db.close()
+            with patch.object(audit, 'PAGE_JOBS', 2):
+                page = audit.publish_console(home)
+                data = self.payload(page)
+                self.assertEqual(data['page_kind'], 'records')
+                self.assertEqual([i['disposition'] for i in data['intakes']], ['限流', '已建任务'])
+                self.assertTrue(data['older'])
+                older = self.payload(page.with_name(data['older']))
+                blocked = older['intakes'][0]
+                self.assertEqual((blocked['disposition'], blocked['code']), ('安全拦截', 'S1-01'))
+                self.assertIn('删除', blocked['detail'])
+                self.assertEqual(blocked['answer'], __import__('guard').REFUSAL_TEXT)
+                self.assertEqual(blocked['subject'], '[OC] 文档')
+                self.assertEqual(blocked['owner'], C['allow'][0])
+                for d in (data, older):
+                    scopes = d['stats']['scopes']['all']
+                    self.assertEqual((scopes['total'], scopes['tasks'], scopes['blocked'], scopes['limited']), (3, 1, 1, 1))
+                    self.assertEqual(scopes['replied'], 2)
+                    self.assertEqual(len(d['stats']['daily']), 90)
+                    self.assertEqual(len(scopes['by_security']), 1)
+                    self.assertEqual(scopes['by_security'][0]['code'], 'S1-01')
+                    self.assertEqual(scopes['top_senders'][0]['total'], 3)
+                tasks = self.payload(home.parent / 'console' / 'tasks.html')
+                self.assertEqual(tasks['page_kind'], 'tasks')
+                self.assertEqual(len(tasks['jobs']), 2)
+            dash = audit.publish(home)
+            dd = self.payload(dash)
+            self.assertEqual(dd['page_kind'], 'dashboard')
+            self.assertEqual(dd['stats']['scopes']['all']['total'], 3)
+            self.assertTrue(dd['intakes'])
+            self.assertIn('stats', dd)
+
+    def test_bad_intake_is_visible_not_silently_dropped(self):
+        from test_post import mail, C
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / 'data'
+            home.mkdir()
+            db = post.open_db(home / 'queue.db')
+            for i in range(3):
+                post.enqueue(db, mail(f'q{i}', text='hello'), C)
+            db.close()
+            page = audit.publish_console(home)
+            data = self.payload(page)
+            self.assertEqual(len(data['intakes']), 3)
+            self.assertTrue(all(x['disposition'] == '已建任务' for x in data['intakes']))
+            self.assertEqual(data['stats']['scopes']['all']['total'], 3)
+

@@ -111,9 +111,13 @@ def publish_console(folder):
                     raise TimeoutError('控制台快照超时')
             src.backup(dst,pages=128,progress=limit,sleep=.05)
         first = _render(staging, staging, full=True, attachments=folder / 'attachments')
-        for page in staging.glob('records-*.html'):
+        fresh = {page.name for page in staging.glob('*.html')}
+        for page in list(staging.glob('*.html')):
             page.replace(console / page.name)
-        return first.replace(console / first.name)
+        for stale in list(console.glob('records-*.html')) + list(console.glob('tasks-*.html')):
+            if stale.name not in fresh:
+                stale.unlink(missing_ok=True)
+        return console / first.name
 
 
 def publish(folder, end=None):
@@ -122,9 +126,184 @@ def publish(folder, end=None):
     return _render(folder, console, end)
 
 
+def _event_rows(db, jobs, intakes, attachments_root):
+    timeline, intake_events, attachments = [], [], []
+    if jobs:
+        lo, hi = min(jobs), max(jobs)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline'").fetchone():
+            timeline = [dict(row) for row in db.execute(
+                'SELECT * FROM timeline INDEXED BY by_job WHERE job BETWEEN ? AND ? ORDER BY seq DESC LIMIT 1200',
+                (lo, hi))]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
+            for a in db.execute(
+                "SELECT job,direction,filename,content_type,size,sha256,stored FROM attachments WHERE job BETWEEN ? AND ? ORDER BY id",
+                (lo, hi),
+            ):
+                item = dict(a)
+                stored = item.get('stored') or ''
+                path = (attachments_root / stored) if stored else None
+                item['available'] = bool(path and path.is_file())
+                attachments.append(item)
+    if intakes and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_events'").fetchone():
+        qs = ','.join('?' * len(intakes))
+        intake_events = [dict(row) for row in db.execute(
+            f'SELECT * FROM intake_events WHERE intake IN ({qs}) ORDER BY seq DESC LIMIT 1200', tuple(intakes))]
+    return timeline, intake_events, attachments
+
+
+def _parse_stamp(value):
+    import datetime
+    try:
+        return datetime.datetime.fromisoformat(str(value))
+    except Exception:
+        return None
+
+
+def _stats(db, now=None):
+    import datetime
+    now = now or datetime.datetime.now()
+    try:
+        rows = db.execute("""
+            SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,
+                   j.rowid AS job,j.state,j.delivery,s.sent
+            FROM intake i
+            LEFT JOIN jobs j ON j.rowid=i.job
+            LEFT JOIN (SELECT job,MIN(stamp) sent FROM timeline WHERE stage LIKE '%SMTP已接收%' GROUP BY job) s ON s.job=j.rowid
+            ORDER BY i.id""").fetchall()
+    except sqlite3.Error:
+        rows = []
+
+    prepared = []
+    for r in rows:
+        start = _parse_stamp(r['stamp'])
+        disp = r['disposition'] or ''
+        reply_ok = (disp in ('已建任务', '安全拦截') and r['delivery'] == 'SMTP已接收') or (
+            disp == '限流' and r['reply'] == 'SMTP已接收')
+        errors = []
+        if r['job'] is not None:
+            if r['state'] in ('处理失败', '处理未知', '未提交', '已撤销'):
+                errors.append(r['state'])
+            if r['delivery'] in ('投递失败', '投递未知'):
+                errors.append(r['delivery'])
+        elif disp == '限流' and r['reply'] in ('未发送', '未知'):
+            errors.append('限流提醒未发送' if r['reply'] == '未发送' else '限流提醒未知')
+        duration = None
+        if reply_ok and start:
+            sent = _parse_stamp(r['sent'] if r['job'] is not None else r['replied'])
+            if sent:
+                duration = max(0.0, (sent - start).total_seconds() * 1000)
+        prepared.append(dict(
+            stamp=r['stamp'], start=start, owner=r['owner'] or '', disp=disp,
+            code=r['code'] or '', reply_ok=reply_ok, errors=errors, duration=duration,
+        ))
+
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    scopes = [
+        ('today', midnight),
+        ('7d', now - datetime.timedelta(days=7)),
+        ('30d', now - datetime.timedelta(days=30)),
+        ('all', None),
+    ]
+
+    def summarize(selected):
+        data = dict(total=0, tasks=0, blocked=0, limited=0, replied=0, reply_rate=0.0,
+                    blocked_rate=0.0, abnormal=0, avg_ms=None, dur_buckets=[0, 0, 0, 0],
+                    by_disposition=[], by_security=[], by_error=[], top_senders=[])
+        disp = {'已建任务': 0, '安全拦截': 0, '限流': 0}
+        security = {}
+        errors = {}
+        senders = {}
+        durations = []
+        for item in selected:
+            data['total'] += 1
+            if item['disp'] in disp:
+                disp[item['disp']] += 1
+            if item['disp'] == '已建任务':
+                data['tasks'] += 1
+            elif item['disp'] == '安全拦截':
+                data['blocked'] += 1
+                key = (item['code'], item['code'].split('-')[0] if item['code'] else '')
+                security[key] = security.get(key, 0) + 1
+            elif item['disp'] == '限流':
+                data['limited'] += 1
+            if item['reply_ok']:
+                data['replied'] += 1
+            if item['errors']:
+                data['abnormal'] += 1
+                for err in item['errors']:
+                    errors[err] = errors.get(err, 0) + 1
+            if item['duration'] is not None:
+                durations.append(item['duration'])
+                ms = item['duration']
+                bucket = 0 if ms < 30000 else 1 if ms < 120000 else 2 if ms < 600000 else 3
+                data['dur_buckets'][bucket] += 1
+            sender = senders.setdefault(item['owner'], dict(owner=item['owner'], total=0, replied=0, blocked=0, durs=[]))
+            sender['total'] += 1
+            if item['reply_ok']:
+                sender['replied'] += 1
+            if item['disp'] == '安全拦截':
+                sender['blocked'] += 1
+            if item['duration'] is not None:
+                sender['durs'].append(item['duration'])
+        expected = data['tasks'] + data['blocked'] + data['limited']
+        data['reply_rate'] = round(data['replied'] * 100.0 / expected, 1) if expected else 0.0
+        data['blocked_rate'] = round(data['blocked'] * 100.0 / data['total'], 1) if data['total'] else 0.0
+        data['avg_ms'] = round(sum(durations) / len(durations)) if durations else None
+        data['by_disposition'] = [{'name': k, 'n': v} for k, v in disp.items() if v]
+        data['by_security'] = [
+            {'code': code, 'category': cat, 'n': n}
+            for (code, cat), n in sorted(security.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        ]
+        data['by_error'] = [{'name': k, 'n': v} for k, v in sorted(errors.items(), key=lambda kv: -kv[1])]
+        data['top_senders'] = [
+            {'owner': s['owner'], 'total': s['total'], 'replied': s['replied'], 'blocked': s['blocked'],
+             'avg_ms': round(sum(s['durs']) / len(s['durs'])) if s['durs'] else None}
+            for s in sorted(senders.values(), key=lambda s: (-s['total'], s['owner']))[:10]
+        ]
+        return data
+
+    result = {'scopes': {}, 'daily': []}
+    for name, threshold in scopes:
+        selected = [x for x in prepared if threshold is None or (x['start'] and x['start'] >= threshold)]
+        result['scopes'][name] = summarize(selected)
+
+    days = {}
+    start_day = (now - datetime.timedelta(days=89)).date()
+    for offset in range(90):
+        day = (start_day + datetime.timedelta(days=offset)).isoformat()
+        days[day] = dict(d=day, total=0, replied=0, blocked=0, limited=0)
+    for item in prepared:
+        if not item['start']:
+            continue
+        key = item['start'].date().isoformat()
+        bucket = days.get(key)
+        if bucket is None:
+            continue
+        bucket['total'] += 1
+        if item['reply_ok']:
+            bucket['replied'] += 1
+        if item['disp'] == '安全拦截':
+            bucket['blocked'] += 1
+        elif item['disp'] == '限流':
+            bucket['limited'] += 1
+    result['daily'] = list(days.values())
+    return result
+
+
+def _intake_dict(row, attachments_root):
+    item = dict(row)
+    if item.get('full_question') is not None:
+        item['question'] = item['full_question']
+    item.pop('full_question', None)
+    item['answer'] = item.pop('full_answer', None)
+    return item
+
+
 def _render(folder, console, end=None, *, full=False, attachments=None):
     from panel import PAGE
+    from datetime import datetime
 
+    now = datetime.now()
     first = console / ('records.html' if full else
                        'dashboard.html' if end is None else 'history.html')
     with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db, db:
@@ -135,66 +314,106 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
         def rows(sql, args=()):
             return [dict(row) for row in db.execute(sql, args)]
 
-        payload = dict(full=full,
+        stats = _stats(db, now)
+        files_root = attachments or (folder / 'attachments')
+        payload = dict(
+            full=full,
+            page_kind='records' if full else ('dashboard' if end is None else 'history'),
             ops=rows('SELECT id,stamp,area,level,substr(detail,1,512) detail FROM ops ORDER BY id DESC LIMIT 250'),
             changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100'),
-            stamp=time.strftime('%Y-%m-%d %H:%M:%S'))
-        records = iter(())
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline'").fetchone():
-            body = ('a.question,a.answer' if full else
-                    'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer')
-            records = db.execute(f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
-                j.sid,j.state,j.delivery,j.attempt,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
-                substr(j.parent,1,255) parent,a.received,{body},
-                (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
-                FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
-                WHERE j.rowid<=? ORDER BY j.rowid DESC LIMIT ?""",
-                (end if end is not None else 9223372036854775807, -1 if full else 101))
-        row = next(records, None)
-        page = first
-        previous = None
-        number = 1
-        while True:
-            jobs, events = [], []
-            size = 0
-            while row is not None:
-                job = dict(row)
-                size += len(job['question'] or '') + len(job['answer'] or '')
-                if full and jobs and (size > PAGE_CHARS or len(jobs) >= PAGE_JOBS):
-                    break
-                if not full:
-                    if len(jobs) >= 100:
-                        break
+            stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
+            stats=stats,
+        )
+        task_body = 'a.question,a.answer' if full else 'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer'
+        has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
+        has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
+        task_sql = f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
+            j.sid,j.state,j.delivery,j.attempt,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
+            substr(j.parent,1,255) parent,a.received,{task_body},
+            (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
+            FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
+            WHERE j.rowid<=? ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
+
+        def task_page(limit, offset, where_end=None):
+            if not has_jobs:
+                return [], []
+            items = rows(task_sql, (where_end if where_end is not None else 9223372036854775807, limit, offset))
+            if not full:
+                for job in items:
                     for k, n in [('question', 1600), ('answer', 3200)]:
-                        if job[k] and len(job[k]) > n:
+                        if job.get(k) and len(job[k]) > n:
                             job[k] = job[k][:n] + '…【预览截断，请从桌面打开控制台查看全文】'
-                jobs.append(job)
-                row = next(records, None)
-            if jobs:
-                events = rows('SELECT * FROM timeline INDEXED BY by_job WHERE job BETWEEN ? AND ? ORDER BY seq DESC LIMIT 1200', (jobs[-1]['id'], jobs[0]['id']))
-                for job in jobs:
-                    job['attachments'] = []
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
-                    lo, hi = jobs[-1]['id'], jobs[0]['id']
-                    for a in db.execute("SELECT job,direction,filename,content_type,size,sha256,stored FROM attachments WHERE job BETWEEN ? AND ? ORDER BY id", (lo, hi)):
-                        item = dict(a)
-                        stored = item.get('stored') or ''
-                        path = (attachments or (folder / 'attachments')) / stored if stored else None
-                        item['available'] = bool(path and path.is_file())
-                        for job in jobs:
-                            if job['id'] == item['job']:
-                                job['attachments'].append({k: v for k, v in item.items() if k != 'job'})
-                                break
-            number += 1
-            older = f'records-{number}.html' if full and row is not None else None
-            payload.update(jobs=jobs, events=events, more=row is not None,
-                           older=older, newer=previous)
+            jids = [j['id'] for j in items]
+            timeline, _, files = _event_rows(db, jids, [], files_root)
+            for job in items:
+                job['attachments'] = [f for f in files if f['job'] == job['id']]
+            return items, timeline
+
+        intake_sql = """SELECT i.*,j.state,j.delivery,j.attempt,j.sid,
+            a.question AS full_question,a.answer AS full_answer
+            FROM intake i LEFT JOIN jobs j ON j.rowid=i.job
+            LEFT JOIN archive a ON a.job=i.job
+            ORDER BY i.id DESC LIMIT ? OFFSET ?"""
+
+        def intake_page(limit, offset):
+            if not has_intake:
+                return [], [], []
+            items = [_intake_dict(r, attachments) for r in rows(intake_sql, (limit, offset))]
+            iids = [x['id'] for x in items]
+            jids = [x['job'] for x in items if x.get('job')]
+            timeline, intake_events, files = _event_rows(db, jids, iids, files_root)
+            for item in items:
+                item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
+            return items, timeline, intake_events
+
+        if not full:
+            limit = 100
+            items, _ = task_page(limit, 0, end)
+            intakes, timeline, intake_events = intake_page(limit, 0)
+            payload.update(jobs=items, intakes=intakes, events=timeline, intake_events=intake_events,
+                           more=False, older=None, newer=None)
             data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
                     .replace('>', r'\u003e').replace('&', r'\u0026'))
-            atomic(page, PAGE.replace('@@DATA@@', data))
-            if not older:
-                return first
-            previous, page = page.name, console / older
+            atomic(first, PAGE.replace('@@DATA@@', data))
+            return first
+
+        # Full console: build intake ledger pages (records*.html) first.
+        per_page = PAGE_JOBS
+        page_no, offset = 1, 0
+        previous = None
+        while True:
+            items, timeline, intake_events = intake_page(per_page, offset)
+            has_more = len(items) == per_page
+            name = 'records.html' if page_no == 1 else f'records-{page_no}.html'
+            page_path = console / name
+            older = f'records-{page_no + 1}.html' if has_more else None
+            payload.update(page_kind='records', intakes=items, jobs=[], events=timeline,
+                           intake_events=intake_events, more=has_more, older=older, newer=previous)
+            data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
+                    .replace('>', r'\u003e').replace('&', r'\u0026'))
+            atomic(page_path, PAGE.replace('@@DATA@@', data))
+            if not has_more:
+                break
+            previous, offset, page_no = name, offset + per_page, page_no + 1
+
+        # Task pages (tasks*.html) group conversation turns separately.
+        page_no, offset = 1, 0
+        previous = None
+        while True:
+            items, timeline = task_page(per_page, offset)
+            has_more = len(items) == per_page
+            name = 'tasks.html' if page_no == 1 else f'tasks-{page_no}.html'
+            page_path = console / name
+            older = f'tasks-{page_no + 1}.html' if has_more else None
+            payload.update(page_kind='tasks', intakes=[], jobs=items, events=timeline,
+                           intake_events=[], more=has_more, older=older, newer=previous)
+            data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
+                    .replace('>', r'\u003e').replace('&', r'\u0026'))
+            atomic(page_path, PAGE.replace('@@DATA@@', data))
+            if not has_more:
+                break
+            previous, offset, page_no = name, offset + per_page, page_no + 1
+        return first
 
 
 def settings(folder, old, new, mail_pw, api_pw):
@@ -217,6 +436,10 @@ def settings(folder, old, new, mail_pw, api_pw):
             "workspace",
             "opencode_path",
             "key",
+            "mail_limit_mb",
+            "rate_limit_pm",
+            "guard_words",
+            "guard_prompt",
         )
         if old.get(k) != new.get(k)
     ]
@@ -229,6 +452,15 @@ def settings(folder, old, new, mail_pw, api_pw):
         brief.append("邮箱密码已更新")
     if api_pw:
         brief.append("服务密码已更新")
+    if old.get("guard_words", "") != new.get("guard_words", ""):
+        def _words(value):
+            return [x.strip() for x in str(value or "").splitlines() if x.strip()]
+        before_w, after_w = _words(old.get("guard_words", "")), _words(new.get("guard_words", ""))
+        brief.append(f"附加屏蔽词 {len(after_w)} 条（新增 {len(set(after_w) - set(before_w))}，移除 {len(set(before_w) - set(after_w))}）")
+    if old.get("guard_prompt") != new.get("guard_prompt"):
+        brief.append(f"安全提示词模板已更新（{len(str(new.get('guard_prompt') or ''))} 字）")
+    if old.get("rate_limit_pm") != new.get("rate_limit_pm"):
+        brief.append(f"发件人限流 {old.get('rate_limit_pm', 6)}→{new.get('rate_limit_pm', 6)} 封/分钟")
     text = " · ".join(brief)
     info = f"{getpass.getuser()} · {new['account']} · {text}"
     if after - before:

@@ -10,6 +10,7 @@
 !/checks.py
 !/desk.py
 !/diagnostics.py
+!/guard.py
 !/managed.py
 !/panel.py
 !/post.py
