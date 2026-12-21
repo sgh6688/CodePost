@@ -115,7 +115,8 @@ class Console(unittest.TestCase):
                         btn.click()
                         expect(page.locator('.card-stat')).to_have_count(6)
             page.evaluate('scrollTo(0,0)')
-            page.wait_for_timeout(100)
+            # Wait for the passive scroll handler, not an arbitrary 100 ms.
+            expect(page.locator('.shell')).to_have_css('margin-top', '0px', timeout=2000)
             self.assertEqual(page.evaluate("document.querySelector('.shell').offsetTop-document.querySelector('.tabbar').getBoundingClientRect().bottom"), 0)
             page.set_viewport_size({'width': 390, 'height': 800})
             for tab in ('tasks','stats','flow'):
