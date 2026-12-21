@@ -132,7 +132,7 @@ def _event_rows(db, jobs, intakes, attachments_root):
         lo, hi = min(jobs), max(jobs)
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='timeline'").fetchone():
             timeline = [dict(row) for row in db.execute(
-                'SELECT * FROM timeline INDEXED BY by_job WHERE job BETWEEN ? AND ? ORDER BY seq DESC LIMIT 1200',
+                'SELECT * FROM timeline INDEXED BY by_job WHERE job BETWEEN ? AND ? ORDER BY seq DESC',
                 (lo, hi))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
             for a in db.execute(
@@ -158,7 +158,7 @@ def _event_rows(db, jobs, intakes, attachments_root):
     if intakes and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_events'").fetchone():
         qs = ','.join('?' * len(intakes))
         intake_events = [dict(row) for row in db.execute(
-            f'SELECT * FROM intake_events WHERE intake IN ({qs}) ORDER BY seq DESC LIMIT 1200', tuple(intakes))]
+            f'SELECT * FROM intake_events WHERE intake IN ({qs}) ORDER BY seq DESC', tuple(intakes))]
     return timeline, intake_events, attachments
 
 
@@ -343,7 +343,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             substr(j.parent,1,255) parent,a.received,{task_body},
             (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
             FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
-            WHERE j.rowid<=? ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
+            WHERE j.rowid<=? AND j.state IS NOT '安全拦截' ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
 
         def task_page(limit, offset, where_end=None):
             if not has_jobs:
@@ -373,7 +373,10 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             iids = [x['id'] for x in items]
             jids = [x['job'] for x in items if x.get('job')]
             timeline, intake_events, files = _event_rows(db, jids, iids, files_root)
+            sent = {e['job']: e['stamp'] for e in timeline if 'SMTP已接收' in (e['stage'] or '')}
             for item in items:
+                if item.get('job') in sent:
+                    item['replied'] = sent[item['job']]
                 item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
             return items, timeline, intake_events
 
@@ -394,13 +397,30 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
 
         # Unified console pages: each page carries both ledgers so tab
         # switches stay in-page (no reload, no scroll jump).
-        per_page = PAGE_JOBS
-        page_no, offset = 1, 0
+        # Size both columns before loading full bodies. Never split one row.
+        from itertools import zip_longest
+        intake_sizes = db.execute("""SELECT length(coalesce(a.question,i.question,'')) +
+            length(coalesce(a.answer,'')) FROM intake i LEFT JOIN archive a ON a.job=i.job
+            ORDER BY i.id DESC""") if has_intake else ()
+        task_sizes = db.execute("""SELECT length(coalesce(a.question,'')) + length(coalesce(a.answer,''))
+            FROM jobs j JOIN archive a ON a.job=j.rowid WHERE j.state IS NOT '安全拦截'
+            ORDER BY j.rowid DESC""") if has_jobs else ()
+        sizes = []
+        count = chars = 0
+        for left, right in zip_longest(intake_sizes, task_sizes):
+            size = (left[0] if left else 0) + (right[0] if right else 0)
+            if count and (count >= PAGE_JOBS or chars + size > PAGE_CHARS):
+                sizes.append(count)
+                count = chars = 0
+            count += 1
+            chars += size
+        sizes.append(count)
+        offset = 0
         previous = None
-        while True:
+        for page_no, per_page in enumerate(sizes, 1):
             intakes, intake_timeline, intake_events = intake_page(per_page, offset)
             items, job_timeline = task_page(per_page, offset)
-            has_more = len(intakes) == per_page or len(items) == per_page
+            has_more = page_no < len(sizes)
             name = 'records.html' if page_no == 1 else f'records-{page_no}.html'
             page_path = console / name
             older = f'records-{page_no + 1}.html' if has_more else None
@@ -415,7 +435,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
                        PAGE.replace('@@DATA@@', embed(dict(payload, page_kind='tasks'))))
             if not has_more:
                 break
-            previous, offset, page_no = name, offset + per_page, page_no + 1
+            previous, offset = name, offset + per_page
         return first
 
 

@@ -2,7 +2,7 @@ PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta n
 <style>
 :root{--bg:#f3f6fb;--card:#fff;--line:#e3eaf2;--ink:#152d47;--muted:#647d95;--brand:#0f5fbf;--soft:#f0f6fd;--shadow:0 1px 2px rgba(15,45,80,.05),0 10px 28px rgba(15,45,80,.05)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.75 'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif;-webkit-font-smoothing:antialiased}
+body{overflow-anchor:none;margin:0;background:var(--bg);color:var(--ink);font:14px/1.75 'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif;-webkit-font-smoothing:antialiased}
 a{color:#0b5ec2}
 .topbar{background:linear-gradient(120deg,#0e2c4b,#174b80);color:#fff;display:flex;align-items:center;gap:16px;padding:18px 36px}
 .topbar .brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -121,6 +121,8 @@ tr:last-child td{border-bottom:0}
 .empty{padding:34px 10px;text-align:center;color:var(--muted);font-size:13px}
 .empty-small{padding:8px 0;color:var(--muted);font-size:13px}
 [hidden]{display:none!important}
+.item-meta,.charts>*{min-width:0;overflow-wrap:anywhere}
+@media(max-width:640px){.topbar,.detail-head,.item-head{flex-wrap:wrap}.tabs{flex-wrap:nowrap;overflow:auto;padding:8px}.tab{white-space:nowrap;padding:7px 10px}.shell{padding:12px}#detail,#logs,.panel{padding:16px}.event,.log-row,.preview-row{grid-template-columns:1fr;gap:4px}.bar{grid-template-columns:100px 1fr 34px}.charts .panel{overflow:auto}.search-wrap,.filter-field,.stamp{min-width:0}.kpi{margin-block:6px}.stamp{margin-left:0}}
 footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 .preview-row{display:grid;grid-template-columns:160px 1fr;gap:12px;padding:8px 0;border-bottom:1px dashed #e8eef5;font-size:13px}
 .preview-row time{color:var(--muted);font-variant-numeric:tabular-nums}
@@ -134,7 +136,7 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 <section id="statsView" hidden></section>
 <section id="filters" class="filter-card">
   <div class="filter-row">
-    <div class="search-wrap"><span>搜索</span><input type="search" autocomplete="off" id="q" placeholder="搜索主题、发件人、正文、规则编号或 #编号"></div>
+    <div class="search-wrap"><span>搜索</span><input type="search" autocomplete="off" id="q" placeholder="搜索主题、发件人、正文、附件名、规则编号或 #编号"></div>
     <div class="filter-actions"><button id="bad" class="btn ghost">仅看异常</button><button id="reset" class="btn ghost">重置筛选</button></div>
   </div>
   <div class="filter-row">
@@ -170,7 +172,7 @@ const msText=ms=>ms==null?'—':ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/10
 const svgEl=(tag,attrs={})=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n};
 function copyText(btn,text){
   const done=()=>{const old=btn.textContent;btn.textContent='已复制';setTimeout(()=>{btn.textContent=old},1200)};
-  const fallback=()=>{const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();try{document.execCommand('copy')}catch(e){}t.remove();done()};
+  const fallback=()=>{const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();if(ok)done();else{btn.textContent='复制失败，请手动复制';setTimeout(()=>btn.textContent='复制路径',1800)}};
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,fallback)}else fallback();
 }
 function bytesText(n){n=Number(n||0);return n<1024?n+' 字节':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB'}
@@ -223,12 +225,31 @@ function renderStats(container){
     for(const r of tops){const tr=el(table,'tr');for(const v of [r.owner,r.total,r.replied,r.blocked,msText(r.avg_ms)])el(tr,'td',String(v))}
   }
 }
+window.addEventListener('scroll',()=>{
+  const shell=document.querySelector('.shell');
+  const gap=parseFloat(shell.style.marginTop)||0;
+  if(gap) shell.style.marginTop=Math.min(gap,Math.max(0,scrollY-document.querySelector('.topbar').offsetHeight))+'px';
+  if(document.body.style.minHeight && scrollY+innerHeight<parseFloat(document.body.style.minHeight))
+    document.body.style.minHeight=(scrollY+innerHeight)+'px';
+},{passive:true});
+function switchTab(next){
+  if(next===mode)return;
+  const y=window.scrollY, shell=document.querySelector('.shell');
+  // Short views must not collapse the viewport below the sticky navigation.
+  document.body.style.minHeight=`${innerHeight+y}px`;
+  shell.style.marginTop=Math.max(0,y-document.querySelector('.topbar').offsetHeight)+'px';
+  mode=next;
+  if(mode==='diag'||mode==='config')bad=false;
+  try{history.replaceState(null,'','#'+mode)}catch(e){}
+  render();
+  window.scrollTo(0,y);
+}
 function renderHomeStats(){
   const box=$('homeStats');box.replaceChildren();
   const s=(stats.scopes||{}).all||{};
   const items=[['收件总数',s.total??0,''],['已建任务',s.tasks??0,''],['已回复',s.replied??0,'成功率 '+(s.reply_rate??0)+'%'],['安全拦截',s.blocked??0,''],['限流',s.limited??0,'']];
   for(const [label,val,sub] of items){const d=el(box,'div','','kpi');el(d,'span',label,'k');el(d,'b',String(val));if(sub)el(d,'span',sub,'s')}
-  const go=el(box,'button','查看完整统计 →','link-btn');go.onclick=()=>{mode='stats';try{history.replaceState(null,'','#stats')}catch(e){}render()};
+  const go=el(box,'button','查看完整统计 →','link-btn');go.onclick=()=>switchTab('stats');
 }
 function repliedIntake(i){return (i.disposition==='限流'&&i.reply==='SMTP已接收')||(i.disposition!=='限流'&&i.delivery==='SMTP已接收')}
 function intakeBad(i){
@@ -382,21 +403,21 @@ function render(){
   const list=$('list'),view=$('detail');list.replaceChildren();
   if(mode==='flow'){
     renderHomeStats();
-    const items=intakes.filter(i=>dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.subject,i.owner,i.question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid].some(v=>matches(v,query))));
+    const items=intakes.filter(i=>dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.subject,i.owner,i.question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
     if(!items.length){view.replaceChildren();el(view,'div','本页暂无匹配的收件流水。请更换筛选或重置。','empty');return}
     if(!items.some(i=>String(i.id)===focusFlow))focusFlow=String(items[0].id);
     for(const i of items){
       const b=el(list,'button','',String(i.id)===focusFlow?'item pick':'item');
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
       const t=el(h,'span',i.disposition||'处理中','tag '+(i.disposition==='安全拦截'?'blocked':i.disposition==='限流'?'limited':'task'));
-      const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');
+      const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.delivery||i.reply||'未回复');
       b.onclick=()=>{focusFlow=String(i.id);render()};
     }
     const pick=items.find(x=>String(x.id)===focusFlow)||items[0];renderIntakeDetail(view,pick);
     return;
   }
   if(mode==='tasks'){
-    const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||['处理失败','处理未知'].includes(j.state)||['投递失败','投递未知'].includes(j.delivery)||(j.delivery==='待投递'&&j.attempt>0))&&(!query||[j.subject,j.owner,j.question,j.answer,j.sid,j.mid,j.rid,String(j.id)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
+    const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||['处理失败','处理未知'].includes(j.state)||['投递失败','投递未知'].includes(j.delivery)||(j.delivery==='待投递'&&j.attempt>0))&&(!query||[j.subject,j.owner,j.question,j.answer,j.sid,j.mid,j.rid,String(j.id),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
     const groups=new Map();for(const j of allowed){const key=JSON.stringify([j.account,j.owner,j.sid||j.id]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(j)}
     if(!groups.size){view.replaceChildren();el(view,'div','本页暂无匹配的会话任务。请更换筛选或重置。','empty');return}
     if(!groups.has(focusTasks))focusTasks=groups.keys().next().value||'';
@@ -416,11 +437,7 @@ function bindFilters(){
   const people=[...new Set(intakes.concat(jobs).map(j=>j.owner).filter(Boolean))].sort();
   for(const p of people)sender.add(new Option(p,p));
 }
-$('t-flow').onclick=()=>{mode='flow';try{history.replaceState(null,'','#flow')}catch(e){}render()};
-$('t-tasks').onclick=()=>{mode='tasks';try{history.replaceState(null,'','#tasks')}catch(e){}render()};
-$('t-stats').onclick=()=>{mode='stats';try{history.replaceState(null,'','#stats')}catch(e){}render()};
-$('t-diag').onclick=()=>{mode='diag';bad=false;try{history.replaceState(null,'','#diag')}catch(e){}render()};
-$('t-config').onclick=()=>{mode='config';bad=false;try{history.replaceState(null,'','#config')}catch(e){}render()};
+for(const tab of TABS)$('t-'+tab).onclick=()=>switchTab(tab);
 let timer;for(const k of ['disp','sender','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(render,150)});
 $('bad').onclick=()=>{bad=!bad;render()};
 $('reset').onclick=()=>{for(const k of ['disp','sender','q','start','end'])$(k).value='';bad=false;render()};

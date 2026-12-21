@@ -50,6 +50,23 @@ class Console(unittest.TestCase):
         self.assertNotEqual(audit.publish(self.home), page)
         self.assertEqual(page.read_text(encoding='utf8'), html)
 
+    def test_page_limits(self):
+        from unittest.mock import patch
+        with patch.object(audit, 'PAGE_JOBS', 102):
+            self.assertFalse(Ledger.payload(audit.publish_console(self.home))['older'])
+        with patch.object(audit, 'PAGE_CHARS', 200):
+            path = audit.publish_console(self.home)
+            pages = []
+            while True:
+                data = Ledger.payload(path)
+                pages.append(data)
+                if not data['older']:
+                    break
+                path = path.with_name(data['older'])
+            self.assertGreater(len(pages), 1)
+            for key in ('jobs', 'intakes'):
+                self.assertEqual([x['id'] for d in pages for x in d[key]], list(range(102, 0, -1)))
+
     def test_pages_reused_after_new_arrivals(self):
         from unittest.mock import patch
         with patch.object(audit, 'PAGE_JOBS', 100):
@@ -81,6 +98,28 @@ class Console(unittest.TestCase):
             from unittest.mock import patch
             with patch.object(audit, 'PAGE_JOBS', 100):
                 page.goto(audit.publish_console(self.home).as_uri())
+            page.set_viewport_size({'width': 1280, 'height': 720})
+            expect(page.locator('#homeStats .kpi')).to_have_count(5)
+            expect(page.locator('#statsView')).to_be_hidden()
+            page.evaluate('window.marker=1;scrollTo(0,135)')
+            y = page.evaluate('scrollY')
+            self.assertGreater(y, 0)
+            for tab in ('tasks', 'stats', 'diag', 'config', 'flow'):
+                page.click('#t-' + tab)
+                self.assertEqual(page.evaluate('window.marker'), 1)
+                self.assertTrue(page.url.endswith('#'+tab))
+                self.assertEqual(page.evaluate('scrollY'), y, tab)
+                if tab == 'stats':
+                    for btn in page.locator('.scope-switch button').all():
+                        btn.click()
+                        expect(page.locator('.card-stat')).to_have_count(6)
+            page.evaluate('scrollTo(0,0)')
+            page.wait_for_timeout(100)
+            self.assertEqual(page.evaluate("document.querySelector('.shell').offsetTop-document.querySelector('.tabbar').getBoundingClientRect().bottom"), 0)
+            page.set_viewport_size({'width': 390, 'height': 800})
+            for tab in ('tasks','stats','flow'):
+                page.click('#t-' + tab)
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'), tab)
             page.get_by_role('link', name='更早 →').click(timeout=1500)
             expect(page.get_by_role('link', name='← 较新')).to_be_visible()
             page.locator('#q').fill('needle')
@@ -90,6 +129,35 @@ class Console(unittest.TestCase):
             expect(page.locator('aside button')).to_have_count(1)
             expect(page.locator('#detail')).to_contain_text('回复详情')
             self.assertFalse(errors)
+            browser.close()
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Playwright Chromium')
+    def test_folder_navigation(self):
+        import os
+        from playwright.sync_api import sync_playwright, expect
+        from test_post import mail, C
+        with closing(post.open_db(self.home / 'queue.db')) as db:
+            m = mail('folder')
+            m.add_attachment(b'abc', maintype='text', subtype='plain', filename='会议 记录.txt')
+            post.enqueue(db, m, C)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page = browser.new_page(offline=True)
+            page.goto(audit.publish_console(self.home).as_uri())
+            for tab in ('flow', 'tasks'):
+                page.click('#t-' + tab)
+                page.fill('#q', '会议 记录.txt')
+                expect(page.locator('aside button')).to_have_count(1, timeout=1200)
+                path = Path(page.locator('.att-path').inner_text())
+                self.assertTrue(path.is_file())
+                with page.expect_popup(timeout=3000) as opened:
+                    page.get_by_text('打开所在文件夹', exact=True).click()
+                opened.value.wait_for_load_state()
+                self.assertEqual(opened.value.url.rstrip('/'), path.parent.as_uri())
+                opened.value.close()
+                page.evaluate("Object.defineProperty(navigator,'clipboard',{value:null});document.execCommand=()=>false")
+                page.get_by_text('复制路径', exact=True).click()
+                self.assertNotIn('已复制', page.locator('.attachment').inner_text())
             browser.close()
 
     def test_attachment_audit_survives_removal(self):
@@ -204,8 +272,9 @@ class Ledger(unittest.TestCase):
                     self.assertEqual(scopes['top_senders'][0]['total'], 3)
                 tasks = self.payload(home.parent / 'console' / 'tasks.html')
                 self.assertEqual(tasks['page_kind'], 'tasks')
-                self.assertEqual(len(tasks['jobs']), 2)
-                self.assertEqual(len(data['jobs']), 2)
+                self.assertEqual(tasks['jobs'], data['jobs'])
+                self.assertEqual([j['id'] for j in data['jobs']], [2])
+                self.assertTrue(blocked['replied'])
             dash = audit.publish(home)
             dd = self.payload(dash)
             self.assertEqual(dd['page_kind'], 'dashboard')
