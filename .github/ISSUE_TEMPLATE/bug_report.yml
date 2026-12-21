@@ -1,0 +1,56 @@
+name: 缺陷报告
+description: 报告可复现的问题（请先脱敏）
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请勿粘贴密码、授权码、Token、真实邮箱、主机名、真实业务正文或完整运行数据库。
+  - type: input
+    id: version
+    attributes:
+      label: CodePost 版本
+      placeholder: 例如 1.0.1
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本、Python 版本、OpenCode 版本或模式（2.x CLI / 1.x 服务）
+      placeholder: 例如 Windows 11、Python 3.11、OpenCode 2.4.2 CLI
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 使用脱敏后的示例账号和邮件内容
+      placeholder: |
+        1. 配置 ...
+        2. 发送主题为 ... 的邮件
+        3. 看到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 请提供脱敏后的日志片段或控制台描述，不要附完整数据库或附件
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已删除密码、密钥、真实邮箱、网络地址、真实业务内容和运行数据
+          required: true
+        - label: 我已搜索现有 Issue，确认不是重复问题
+          required: true

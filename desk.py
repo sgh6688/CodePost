@@ -1,0 +1,1400 @@
+import ctypes as ct
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import managed
+import audit
+import checks
+import post as p
+
+home = audit.ROOT / "data"
+
+
+def profile_folder():
+    override = os.environ.get("CODEPOST_PROFILE_DIR")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "CodePost"
+
+
+def profile_path():
+    return profile_folder() / "settings.json"
+
+
+def save_profile(c):
+    path = profile_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save(path, c)
+    return path
+
+
+def history_settings(folder):
+    folder = Path(folder)
+    if folder.is_file() and folder.name == "settings.json":
+        return folder
+    for path in (folder / "data" / "settings.json", folder / "settings.json"):
+        if path.is_file():
+            return path
+    raise FileNotFoundError("未找到历史版本配置 data/settings.json")
+
+
+def record(area, text, level="INFO"):
+    try:
+        audit.log(home, area, text, level)
+    except (sqlite3.Error, OSError) as exc:
+        try:
+            audit.append_log(home, time.strftime('%Y-%m-%d %H:%M:%S') +
+                f' {level} {area} | {text[:1024]} · 日志库异常 {type(exc).__name__}\n')
+        except OSError:
+            pass
+
+
+def snapshot():
+    try:
+        audit.publish(home)
+        return True
+    except (OSError, sqlite3.Error) as e:
+        record(
+            "快照",
+            "写入失败，检查目录权限、空间或文件占用 " + type(e).__name__,
+            "ERROR",
+        )
+        return False
+
+
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port".split()
+
+
+def save(path, c):
+    p.validate(c)
+    tmp = path.with_suffix(".new")
+    tmp.write_text(
+        json.dumps({k: c[k] for k in fields if k in c}, ensure_ascii=False, indent=2),
+        encoding="utf8",
+    )
+    tmp.replace(path)
+
+
+def load(path):
+    c=json.loads(path.read_text(encoding="utf8"))
+    c.setdefault("poll_seconds",30)
+    c.setdefault("mail_limit_mb",20)
+    return p.validate(c)
+
+
+def lock_open():
+    f = (home / "worker.lock").open("a+b")
+    try:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def lock_close(f):
+    try:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        f.close()
+
+
+@contextmanager
+def lock():
+    f = lock_open()
+    try:
+        yield f is not None
+    finally:
+        if f is not None:
+            lock_close(f)
+
+
+def credential(name, value=""):
+    from ctypes.wintypes import DWORD, FILETIME, LPWSTR
+
+    class Cred(ct.Structure):
+        _fields_ = [
+            ("flags", DWORD),
+            ("kind", DWORD),
+            ("target", LPWSTR),
+            ("comment", LPWSTR),
+            ("written", FILETIME),
+            ("size", DWORD),
+            ("blob", ct.c_void_p),
+            ("persist", DWORD),
+            ("count", DWORD),
+            ("attrs", ct.c_void_p),
+            ("alias", LPWSTR),
+            ("user", LPWSTR),
+        ]
+
+    lib = ct.WinDLL("Advapi32", use_last_error=True)
+    target = "CodePost/" + name
+    if value:
+        raw = value.encode("utf-16-le")
+        buf = ct.create_string_buffer(raw)
+        item = Cred(
+            kind=1,
+            target=target,
+            size=len(raw),
+            blob=ct.addressof(buf),
+            persist=2,
+            user=name,
+        )
+        if not lib.CredWriteW(ct.byref(item), 0):
+            raise OSError("凭据写入失败")
+        return value
+    ptr = ct.POINTER(Cred)()
+    if not lib.CredReadW(ct.c_wchar_p(target), 1, 0, ct.byref(ptr)):
+        raise ValueError("请输入密码：" + name)
+    try:
+        return ct.string_at(ptr.contents.blob, ptr.contents.size).decode("utf-16-le")
+    finally:
+        lib.CredFree(ptr)
+
+
+def service(c, emit):
+    folder = c.get('workspace') or str(Path.home() / 'CodePostWorkspace')
+    from adapter import Channel
+    return Channel(folder, emit, executable=c.get("opencode_path", ""))
+
+
+def start_label(active, starting, stopping, status):
+    if stopping and (active or starting):
+        return '停止中'
+    if starting or (active and ('正在检查' in status or '首次收信' in status)):
+        return '启动中'
+    if active:
+        if '暂停收信' in status or '容量阈值' in status:
+            return '收信暂停'
+        return '重试中' if '失败' in status else '运行中'
+    return '重新启动' if '失败' in status or '暂停' in status else '启动'
+
+
+def worker(preflight=False):
+    with lock() as acquired:
+        if not acquired:
+            return
+        status = home / "status.txt"
+        stop = home / "stop"
+        cfg = home / "settings.json"
+
+        def report(text):
+            text = f"PID {os.getpid()} · " + text
+            if not status.exists() or status.read_text(encoding="utf8") != text:
+                tmp = status.with_suffix('.new')
+                tmp.write_text(text, encoding='utf8')
+                tmp.replace(status)
+                record(
+                    "后台",
+                    text,
+                    "ERROR" if "失败" in text or "暂停" in text else "INFO",
+                )
+                snapshot()
+
+        api = db = None
+        try:
+            c = load(cfg)
+            pw = credential(c["account"])
+            api = service(c, record)
+            db = p.open_db(home / "queue.db")
+            if preflight:
+                report('正在检查 IMAP、SMTP 和 OpenCode · 尚未开始收信')
+                errors = []
+                passed = set()
+                def observe(area, text, level):
+                    record(area, text, level)
+                    if level == 'ERROR':
+                        errors.append(area + ' · ' + text)
+                    if level == 'INFO' and text.startswith('通过'):
+                        passed.add(area)
+                checks.run(c, pw, api, observe)
+                if stop.exists():
+                    report('已停止')
+                    return
+                missing = sorted({'IMAP','SMTP','OpenCode'} - passed)
+                if errors or missing:
+                    report('启动失败 · ' + ('；'.join(errors) or '未通过：'+'、'.join(missing)))
+                    return
+            report('首次收信 · 正在建立收件进度')
+            delay = c['poll_seconds']
+            due = 0
+            def task_event(area, text, level):
+                record(area, text, level)
+                if area in ('OpenCode', 'SMTP') and text.startswith('#'):
+                    report(f'{area} · {text} · 当前任务结束后继续收信')
+            while not stop.exists():
+                api.tick()
+                last_version = db.execute("pragma data_version").fetchone()[0]
+                if load(cfg) != c:
+                    report("配置已变，请重启")
+                    return
+                if time.monotonic() >= due:
+                    try:
+                        status_in = audit.capacity(home) or p.poll(db, c, pw, record)
+                        delay = c['poll_seconds']
+                        if '暂停' in status_in:
+                            report(status_in)
+                        else:
+                            report('收信：' + status_in + f' · 空闲时约每 {delay} 秒检查一次')
+                    except Exception as e:
+                        status_in = "收信失败 · " + checks.reason(e)
+                        delay = min(900, delay * 2)
+                        report(status_in + f' · {delay} 秒后重试')
+                    due = time.monotonic() + delay
+                if stop.exists():
+                    break
+                if p.step(
+                    db, c, api.create, api.ask, lambda m: p.smtp(c, pw, m), task_event
+                ):
+                    report('收信：' + status_in + ' · 正在检查任务队列')
+                    snapshot()
+                else:
+                    if db.execute("pragma data_version").fetchone()[0] != last_version:
+                        snapshot()
+                    time.sleep(3)
+            api.close()
+            report("已停止")
+        except Exception as e:
+            report('后台失败 · ' + (str(e) if type(e) is ValueError else checks.reason(e)))
+        finally:
+            if db is not None:
+                db.close()
+            if api:
+                api.close()
+
+
+def log_text(folder):
+    dbfile = folder / 'queue.db'
+    if not dbfile.exists():
+        return ''
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(dbfile.resolve().as_uri()+'?mode=ro', uri=True,timeout=.15)) as db:
+            rows = db.execute('SELECT stamp,level,area,detail FROM ops ORDER BY id DESC LIMIT 120').fetchall()
+        return '\n'.join(f'{t[11:19]}  {level}  {area} | {detail}' for t,level,area,detail in reversed(rows))
+    except sqlite3.Error:
+        return ''
+
+
+def after_clear(cleared, full):
+    if not cleared:
+        return full
+    if full == cleared:
+        return ''
+    if full.startswith(cleared):
+        return full[len(cleared):].lstrip('\n')
+    old, new = cleared.splitlines(), full.splitlines()
+    for k in range(len(old)):
+        overlap = old[k:]
+        if overlap and new[:len(overlap)] == overlap:
+            return '\n'.join(new[len(overlap):])
+    return full
+
+
+def exit_ready(stop, free, busy):
+    if not stop.exists():
+        stop.touch()
+    return free and not busy
+
+
+HELP = {
+    'account': ('邮箱账号', '这是CodePost用来收取任务、发送答复的通道邮箱。\n\n例如：codepost@example.org。发送任务时，收件人栏只填这个地址。如需自己发任务，可将它加入允许通信的邮箱。'),
+    'password': ('邮箱密码', '用于登录 IMAP 和 SMTP。请按邮件服务要求填写邮箱密码或邮件客户端授权码，不是模型密钥。\n\n保存后，凭据由当前 Windows 用户的凭据管理器保管。****** 只表示已保存，不是实际密码。留空沿用，输入新值并保存即可更新。'),
+    'login': ('登录名（选填）', '这是连接邮件服务器时使用的用户名。默认留空，程序会使用完整邮箱地址。\n\n只有在邮件服务器要求用工号、短用户名等方式登录时才填写。它不会改变收发邮件的地址。'),
+    'key': ('主题标记 Key', ''),
+    'allow': ('允许通信的邮箱', '只有这里列出的发件人才能通过邮件向 OpenCode 提交任务。请只授权可信人员。\n\n每行一个完整邮箱地址，按实际发件地址填写，区分大小写。例如：\ndev@example.org\nreview@example.org\n\n可填写通道邮箱本身，仅限能验证发件身份的可信邮件系统。不要填显示名或通配符。即使在名单中，邮件主题也必须包含 Key。移除地址并保存后，该地址不能通过回复旧邮件继续使用。'),
+    'imap': ('IMAP 收信设置', 'CodePost通过 IMAP 只读检查收件箱，不主动把邮件标记为已读。\n\n填写收信服务器主机名，不要加 https://。TLS 常用 993，STARTTLS 常用 143，以邮件服务提供方提供的参数为准。首次启动建立起点后才处理新信。'),
+    'smtp': ('SMTP 发信设置', 'CodePost通过 SMTP 把答复发回获准的原发件人。\n\n填写发信服务器主机名。TLS 常用 465，STARTTLS 常用 587，以邮件服务提供方提供的参数为准。「连接检查」只验证登录，不发信；「诊断中心」内的「自发自收测试」经确认会给通道邮箱自己发信。'),
+    'mail_limit_mb': ('附件上限（MB）', '单个附件解码后的大小上限，默认 20 MB，可填 1–200 的整数。\n\n读取整封邮件时会为 Base64 编码和邮件头开销自动放宽约 1/3 加 2 MB；超过上限的来信不会交给模型，会回复失败说明。回信附件也按此上限检查。'),
+    'workspace': ('OpenCode 工程目录', '选择希望 OpenCode 处理的项目根目录，相当于先进入该目录再启动 OpenCode。\n\n建议使用独立工作副本，避免与手动开发互相覆盖。不要选择CodePost安装目录及其上、下级。工程目录不是权限沙箱，请在 OpenCode 中另行限制文件和工具权限。'),
+    'opencode_path': ('OpenCode 程序路径', '这里填命令行程序的完整路径，不是工程文件夹。留空自动查找，也可点「选择程序」。\n\n桌面版请选安装目录 resources 下的 opencode-cli.exe。标准 ai.opencode.desktop 目录中的 OpenCode.exe 会自动定位同一安装内的 CLI。\n\n独立版可用 where.exe opencode 查找 opencode.exe 或 opencode.cmd。不要附加 serve 等命令参数。'),
+}
+
+
+def help_text(key, marker=''):
+    if key != 'key':
+        return HELP[key][1]
+    tag = marker.strip() or '[OC]'
+    return ('Key 用来区分任务邮件和普通邮件，不是密码，也不是 API Key。标记不能为空。\n\n'
+            f'邮件主题示例：{tag} 测试查询接口\n\n'
+            '标记可以出现在主题的任意位置，区分大小写。只写在正文里无效。回复追问时也要保留标记。\n\n'
+            '只有发件人在允许名单内、收件人栏仅填写通道邮箱时，带标记的邮件才可能被受理。')
+
+
+def gui():
+    import tkinter as tk
+    from queue import Queue
+    from threading import Thread, Event
+    from tkinter import messagebox, ttk
+
+    from tkinter import font
+    from tray import Tray, enable_dpi_awareness, bind_window_icon
+    enable_dpi_awareness()
+    icon = Path(__file__).resolve().with_name('CodePost.ico')
+    if os.name == 'nt':
+        ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID('CodePost.Desktop')
+    root = tk.Tk()
+    root.withdraw()
+    tray = Tray(icon)
+    if tray.secondary:
+        root.destroy()
+        return
+    face = 'Microsoft YaHei' if os.name=='nt' else 'PingFang SC'
+    normal = (face,10 if os.name=='nt' else 13)
+    for name in font.names(root):
+        if name.startswith('Tk'):
+            font.Font(root=root,name=name,exists=True).configure(family=face)
+    root.option_add('*Font', normal)
+    root.option_add('*TCombobox*Listbox.font',normal)
+    style = ttk.Style(root)
+    style.theme_use('clam')
+    style.configure('.',background='#f1f5f9',foreground='#14324b',font=normal)
+    style.configure('TLabelframe',background='#f1f5f9',bordercolor='#cedbe5',relief='solid')
+    style.configure('TButton',background='#ffffff',bordercolor='#c8d6e4',padding=(9,5))
+    style.configure('Start.TButton',background='#086e82',foreground='white',bordercolor='#086e82')
+    style.map('Start.TButton',background=[('active','#125775')])
+    style.configure('TEntry',fieldbackground='#ffffff',bordercolor='#c8d6e4',padding=4)
+    for kind in ('TLabel','TEntry','TButton','TCombobox','TLabelframe.Label'):
+        style.configure(kind,font=normal)
+    logo = tk.PhotoImage(file=str(icon.with_suffix('.png')))
+    if os.name=='nt':
+        root.iconbitmap(default=str(icon))
+        root.iconbitmap(str(icon))
+    else:
+        root.iconphoto(True,logo)
+    root.title("CodePost 飞笺    1.0.1")
+    closing_app = False
+    child = None
+    root.resizable(True, True)
+    base = ttk.Frame(root, padding=16)
+    base.pack(fill="both", expand=True)
+    cfg = home / "settings.json"
+    stop = home / "stop"
+    status = home / "status.txt"
+    defaults = dict(
+        poll_seconds=30,
+        mail_limit_mb=20,
+        imap_port=993,
+        smtp_port=465,
+        workspace=str(Path.home() / "CodePostWorkspace"),
+        imap_mode="TLS",
+        smtp_mode="TLS",
+        key="",
+    )
+    startup_msg = "先保存设置，再启动。启动会自动检查连接；其他测试请打开诊断中心。"
+    if cfg.exists():
+        try:
+            defaults.update(load(cfg))
+        except Exception:
+            messagebox.showwarning(
+                "配置不可用", "原配置无法读取，通道关闭。请核对 settings.json。"
+            )
+    else:
+        shared = profile_path()
+        if shared.exists():
+            try:
+                defaults.update(load(shared))
+                startup_msg = "已载入上次保存的配置（不含密码）；请核对后点「保存设置」。"
+            except Exception:
+                messagebox.showwarning(
+                    "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
+                )
+    v = {}
+    msg = tk.StringVar(value=startup_msg)
+    state = tk.StringVar()
+
+
+    help_win = None
+    style.configure('Hint.TButton',font=(face,10,'bold'),padding=(2,0),width=2,
+                    foreground='#07677c',background='#e3f2f5',bordercolor='#bddbe2')
+    def show_help(key):
+        nonlocal help_win
+        if help_win is not None and help_win.winfo_exists():
+            help_win.destroy()
+        win = help_win = tk.Toplevel(root)
+        win.withdraw()
+        win.transient(root)
+        win.title('CodePost 飞笺 · 配置说明')
+        win.resizable(False, False)
+        frame=ttk.Frame(win,padding=22)
+        frame.pack(fill='both',expand=True)
+        ttk.Label(frame,text=HELP[key][0],font=(face,14,'bold'),foreground='#086e82').pack(anchor='w')
+        text=help_text(key,v['key'].get())
+        ttk.Label(frame,text=text,wraplength=min(440,root.winfo_screenwidth()-90),justify='left',font=normal).pack(anchor='w',pady=16)
+        close=ttk.Button(frame,text='知道了',style='Start.TButton',command=win.destroy)
+        close.pack(anchor='e')
+        win.bind('<Escape>',lambda e:win.destroy())
+        win.bind('<Return>',lambda e:win.destroy())
+        win.update_idletasks()
+        x=root.winfo_rootx()+(root.winfo_width()-win.winfo_reqwidth())//2
+        y=root.winfo_rooty()+(root.winfo_height()-win.winfo_reqheight())//2
+        win.geometry(f'+{max(0,x)}+{max(0,y)}')
+        win.deiconify()
+        close.focus_set()
+
+    def caption(box,row,col,key,label):
+        group=ttk.Frame(box)
+        group.grid(row=row,column=col,sticky='ew',padx=5,pady=4)
+        ttk.Label(group,text=label).pack(side='left')
+        if key in HELP:
+            button=ttk.Button(group,text='?',style='Hint.TButton',width=2,command=lambda:show_help(key))
+            button.help_key=key
+            button.pack(side='right',padx=(5,0))
+
+    inputs = []
+    def field(box, row, col, key, label):
+        caption(box,row,col,key,label)
+        var = v[key] = tk.StringVar(value=defaults.get(key, ""))
+        if key.endswith("_mode"):
+            e = ttk.Combobox(
+                box,
+                textvariable=var,
+                values=("TLS", "STARTTLS"),
+                state="readonly",
+                width=10,
+            )
+        else:
+            e = ttk.Entry(
+                box,
+                textvariable=var,
+                width=8 if key.endswith("_port") else 23,
+                show="*" if "password" in key else "",
+            )
+        inputs.append((e, "readonly" if key.endswith("_mode") else "normal"))
+        e.grid(row=row, column=col + 1, sticky="ew", padx=5)
+
+        return e
+
+    header = ttk.Frame(base)
+    header.pack(fill='x')
+    ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
+    ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
+    ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
+    ttk.Label(header,text='  1.0.1',foreground='#597489').pack(side='left')
+    band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
+    band.pack(fill='x',pady=(10,10))
+    light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
+    light.pack(side='left')
+    detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background='#e1edf6',fg='#153954',wraplength=620)
+    detail.pack(side='left',fill='x',expand=True,padx=10)
+    tabs = ttk.Notebook(base)
+    # Clam supplies a selected-state padding map which overrides configure().
+    style.configure('TNotebook',tabmargins=(0,'2p',0,0))
+    style.configure('TNotebook.Tab',padding=(16,'5p',16,'5p'),foreground='#486176',background='#e2eaf1')
+    style.map('TNotebook.Tab',foreground=[('selected','#075d70')],
+              background=[('selected','#ffffff'),('active','#d4e7ef')],
+              font=[('selected',(face,normal[1],'bold'))],
+              expand=[('selected',(0,'2p',0,0))],
+              padding=[('selected',(16,'4p',16,'6p'))])
+    tabs.pack(fill='x')
+    main = ttk.Frame(tabs,padding=9)
+    tabs.add(main,text='邮箱与授权')
+    main.columnconfigure(1,weight=1);main.columnconfigure(3,weight=1)
+    field(main, 0, 0, "account", "邮箱账号")
+    password = field(main, 0, 2, "password", "邮箱密码")
+    # The visual marker is never part of the password variable.
+    mask = ttk.Label(password, text='******',font=(face,11),background='white',foreground='#365169')
+    saved_for = ''
+    def display_mask(*_):
+        if saved_for and saved_for == v['account'].get().strip() and not v['password'].get() and root.focus_get() != password:
+            mask.place(x=4,rely=.5,anchor='w')
+        else:
+            mask.place_forget()
+    def saved():
+        nonlocal saved_for
+        saved_for = v['account'].get().strip()
+        v['password'].set('')
+        root.focus_set()
+        display_mask()
+    def account_edit(*_):
+        v['password'].set('')
+    v['account'].trace_add('write',account_edit)
+    v['password'].trace_add('write',display_mask)
+    mask.bind('<Button-1>',lambda e:password.focus_set())
+    password.bind('<FocusIn>',lambda e:mask.place_forget())
+    password.bind('<FocusOut>',lambda e:root.after_idle(display_mask))
+    if defaults.get('account'):
+        try:
+            if credential(defaults['account']):
+                saved_for = defaults['account']
+                display_mask()
+        except (AttributeError,ValueError,OSError):
+            pass
+    field(main, 1, 0, "login", "登录名（选填）")
+    field(main, 1, 2, "key", "主题标记 Key（必填）")
+    caption(main,2,0,"allow","允许通信的邮箱\n每行一个")
+    users = tk.Text(main,width=55,height=3,font=normal,relief="flat",padx=5,pady=3,highlightthickness=1,highlightbackground="#c8d6e4",background="white",foreground="#14324b")
+    users.grid(row=2, column=1, columnspan=3, sticky="ew", padx=5, pady=4)
+    users.insert("1.0", "\n".join(defaults.get("allow", [])))
+    inputs.append((users,'normal'))
+
+    def fill(c):
+        nonlocal saved_for
+        values = dict(defaults)
+        values.update(c)
+        for key, var in v.items():
+            if key != "password":
+                var.set(str(values.get(key, "")))
+        users.delete("1.0", "end")
+        users.insert("1.0", "\n".join(values.get("allow", [])))
+        saved_for = ""
+        v["password"].set("")
+        if values.get("account"):
+            try:
+                if credential(values["account"]):
+                    saved_for = values["account"]
+            except (AttributeError, ValueError, OSError):
+                pass
+        display_mask()
+
+    srv = ttk.Frame(tabs,padding=9)
+    tabs.add(srv,text='服务器与 OpenCode')
+    srv.columnconfigure(1,weight=1)
+    for i, k in enumerate(("imap", "smtp")):
+        field(srv, i, 0, k, k.upper() + " 服务器")
+        field(srv, i, 2, k + "_port", "端口")
+        field(srv, i, 4, k + "_mode", "加密")
+    field(srv, 2, 0, "workspace", "OpenCode 工程目录")
+    from tkinter import filedialog
+    def browse():
+        folder = filedialog.askdirectory(title="选择 OpenCode 执行邮件任务的工程目录")
+        if folder:
+            v["workspace"].set(folder)
+    ttk.Button(srv, text="选择目录", command=browse).grid(row=2,column=2)
+    ttk.Label(srv, text="用于执行邮件任务的工作目录").grid(row=2,column=3,columnspan=3)
+
+    field(srv, 3, 0, "opencode_path", "OpenCode 程序路径")
+    def choose_cli():
+        filename = filedialog.askopenfilename(title="选择可信的 OpenCode 命令行程序", filetypes=[("OpenCode CLI", "*.exe *.cmd *.bat")])
+        if filename:
+            v["opencode_path"].set(filename)
+    ttk.Button(srv, text="选择程序", command=choose_cli).grid(row=3,column=2)
+    ttk.Label(srv, text="桌面版：resources 下的 opencode-cli.exe").grid(row=3,column=3,columnspan=3)
+
+    field(srv, 4, 0, 'poll_seconds', '收信间隔（秒）')
+    ttk.Label(srv,text='默认 30，范围 10–900；任务结束后继续收信。').grid(row=4,column=2,columnspan=4)
+    field(srv, 5, 0, 'mail_limit_mb', '附件上限（MB）')
+    ttk.Label(srv,text='默认 20，范围 1–200；超限会回复失败说明。').grid(row=5,column=2,columnspan=4)
+    for btn in srv.winfo_children():
+        if isinstance(btn,ttk.Button):
+            inputs.append((btn,'normal'))
+
+    def form():
+        c = {k: x.get().strip() for k, x in v.items() if k in fields}
+        c['opencode_path'] = c.get('opencode_path','').strip(chr(34))
+        if not c.get('opencode_path'):
+            c.pop('opencode_path', None)
+        interval=c['poll_seconds']
+        if not interval.isdecimal() or len(interval)>3:
+            raise ValueError('收信间隔：请填写 10–900 之间的整数（秒）')
+        c['poll_seconds']=int(interval)
+        limit=c['mail_limit_mb']
+        if not limit.isdecimal() or len(limit)>3:
+            raise ValueError('附件上限：请填写 1–200 之间的整数（MB）')
+        c['mail_limit_mb']=int(limit)
+        for k in ("imap_port", "smtp_port"):
+            if not c[k].isdecimal():
+                raise ValueError(k + " 请填写数字")
+            c[k] = int(c[k])
+        return p.validate(
+            dict(
+                c,
+                allow=[x.strip() for x in users.get("1.0", "end-1c").splitlines()],
+            )
+        )
+
+    results = Queue()
+
+    busy = False
+    diag_window = None
+    jobs = {}
+    job_seq = 0
+    diag_lock = None
+    lane_of = {
+        '检查连接': 'conn',
+        '连接检查': 'conn',
+        '自发自收测试': 'mail',
+        '通信测试': 'mail',
+        '校验回复': 'mail',
+        '全链路测试': 'full',
+    }
+
+    def lane_jobs(lane):
+        return [job for job in jobs.values() if job['lane'] == lane]
+
+    def release_diag_lock():
+        nonlocal diag_lock, busy
+        if not jobs:
+            if diag_lock is not None:
+                lock_close(diag_lock)
+                diag_lock = None
+            busy = False
+
+    def check(job_id, c, pw, mode, targets, cancelled):
+        errors = []
+        pending = []
+
+        def emit(area, text, level):
+            safe_text = text
+            if area == '通信':
+                for i, address in enumerate(targets, 1):
+                    if text.startswith(address + ' · '):
+                        safe_text = f'收件人 {i}' + text[len(address):]
+                        break
+            record(area, safe_text, level)
+            if level == 'ERROR':
+                errors.append(area + '：' + text)
+            elif level == 'WARN':
+                pending.append(area + '：' + text)
+            results.put((job_id, 'log', area + ' · ' + text))
+
+        try:
+            emit('设置', '配置校验与凭据读取通过', 'INFO')
+            if mode == '自发自收测试':
+                checks.loopback(c, pw, emit)
+            elif mode in ('通信测试', '校验回复', '全链路测试'):
+                import diagnostics
+                if mode == '校验回复':
+                    diagnostics.verify(c, pw, targets, emit, cancelled, home / 'diagnostics.db')
+                else:
+                    diagnostics.run(c, pw, targets, mode == '全链路测试', service, emit,
+                                    cancelled, store=home / 'diagnostics.db')
+            else:
+                with service(c, emit) as api:
+                    checks.run(c, pw, api, emit)
+        except Exception as e:
+            emit('诊断', checks.reason(e), 'ERROR')
+        finally:
+            if errors:
+                result = '失败 · ' + errors[0]
+            elif cancelled.is_set():
+                result = '已请求取消，请核对已发邮件'
+            elif pending:
+                result = '请核实 · ' + pending[-1]
+            elif mode in ('通信测试', '校验回复', '全链路测试'):
+                result = '诊断结束，请核对各项结果'
+            else:
+                result = '检查结束 · 全部通过'
+            results.put((job_id, 'log', result))
+            results.put((job_id, 'done', result, bool(errors), cancelled.is_set()))
+
+    def begin_check(c, pw, mode, targets=()):
+        nonlocal busy, job_seq, diag_lock
+        if closing_app or lane_jobs(lane_of[mode]):
+            return None
+        if not jobs:
+            handle = lock_open()
+            if handle is None:
+                raise p.ChannelError('后台正在运行，请先停止再诊断')
+            diag_lock = handle
+        job_id = job_seq = job_seq + 1
+        cancelled = Event()
+        jobs[job_id] = {'mode': mode, 'lane': lane_of[mode], 'cancel': cancelled}
+        busy = True
+        sync()
+        msg.set('诊断中 · ' + mode)
+        update_log()
+        try:
+            Thread(target=check, args=(job_id, c, pw, mode, targets, cancelled), daemon=False).start()
+        except Exception:
+            jobs.pop(job_id, None)
+            if not jobs:
+                release_diag_lock()
+            sync()
+            raise
+        return job_id
+
+    def open_diagnostics(c):
+        nonlocal diag_window
+        if diag_window is not None and diag_window.winfo_exists():
+            diag_window.lift()
+            return
+        win = diag_window = tk.Toplevel(root)
+        win.title('CodePost 飞笺 · 诊断中心')
+        win.transient(root)
+        pane = ttk.Frame(win, padding=16)
+        pane.pack(fill='both', expand=True)
+        ttk.Label(pane, text='诊断中心', font=(face, normal[1] + 3, 'bold')).pack(anchor='w')
+        ttk.Label(pane, text='通道邮箱：' + c['account'], foreground='#315674').pack(anchor='w', pady=(4, 8))
+        lane_status = {}
+
+        def section(title, tip):
+            ttk.Label(pane, text=title, font=(face, normal[1] + 1, 'bold'),
+                      foreground='#086e82').pack(anchor='w', pady=(10, 2))
+            ttk.Label(pane, text=tip, foreground='#315674', wraplength=720,
+                      justify='left').pack(anchor='w')
+
+        def status_chip(parent, lane):
+            var = lane_status[lane] = tk.StringVar(value='待命')
+            ttk.Label(parent, textvariable=var, foreground='#426079').pack(side='right', padx=(8, 0))
+
+        section('① 连接检查 · 独立进行，不发信、不调用模型',
+                '只验证 IMAP、SMTP 和 OpenCode 程序/接口是否可用。可与下方测试同时运行。')
+        tools = ttk.Frame(pane)
+        tools.pack(fill='x', pady=(6, 2))
+
+        section('② 邮箱通信测试 · 独立进行，只发测试信，不调用模型',
+                '先选中地址，再点「通信测试」；其他邮箱发完即返回，7 天内可点「校验回复」。')
+        box = ttk.Frame(pane)
+        box.pack(fill='x', pady=(6, 0))
+        recipients = tk.Listbox(box, selectmode='multiple', exportselection=False,
+            height=min(6, max(2, len(c['allow']))), font=normal,
+            foreground='#14324b', background='white', selectbackground='#086e82',
+            selectforeground='white', relief='flat')
+        for address in c['allow']:
+            recipients.insert('end', address + ('   （通道自身，自动验证）' if address == c['account'] else ''))
+        scroll = ttk.Scrollbar(box, command=recipients.yview)
+        scroll.pack(side='right', fill='y')
+        recipients.configure(yscrollcommand=scroll.set)
+        recipients.pack(fill='x', expand=True)
+        row = ttk.Frame(pane)
+        row.pack(fill='x', pady=(6, 2))
+
+        section('③ 全链路测试 · 独立进行，向自己发信并调用真实模型',
+                '仅向通道邮箱自己发信，走完整收信、模型问答和回信；需在允许名单中。')
+        fullrow = ttk.Frame(pane)
+        fullrow.pack(fill='x', pady=(6, 2))
+        allowed = c['account'] in c['allow']
+
+        outbar = ttk.Frame(pane)
+        outbar.pack(fill='x', pady=(8, 2))
+        ttk.Label(outbar, text='诊断输出（只清显示，不影响日志文件）').pack(side='left')
+        clear_button = ttk.Button(outbar, text='清屏')
+        clear_button.pack(side='right')
+        output = ScrolledText(pane, width=72, height=8, font=normal, wrap='word',
+                              state='disabled', foreground='#203b52')
+        output.pack(fill='both', expand=True)
+
+        def display(text):
+            output.configure(state='normal')
+            output.insert('end', text + '\n')
+            output.see('end')
+            output.configure(state='disabled')
+
+        def clear_output():
+            output.configure(state='normal')
+            output.delete('1.0', 'end')
+            output.configure(state='disabled')
+        clear_button.configure(command=clear_output)
+        win.display = display
+        win.lane_status = lane_status
+
+        foot = ttk.Frame(pane)
+        foot.pack(fill='x', pady=(10, 0))
+        commands = {}
+        aborts = {}
+
+        def dismiss():
+            nonlocal diag_window
+            if jobs:
+                display('诊断进行中，请等待结束或取消等待。')
+                return
+            win.grab_release()
+            win.destroy()
+            diag_window = None
+
+        def stop_lane(lane, message):
+            for job in lane_jobs(lane):
+                job['cancel'].set()
+            display(message)
+            enable()
+
+        pending = set()
+
+        def enable():
+            import diagnostics
+            pending.clear()
+            try:
+                pending.update(diagnostics.pending_targets(c, home / 'diagnostics.db'))
+            except Exception:
+                display('无法读取待校验记录，请检查 data 目录权限和数据库。')
+            selected = recipients.curselection()
+            recipients.configure(state='normal')
+            recipients.delete(0, 'end')
+            for address in c['allow']:
+                suffix = '   （通道自身，自动验证）' if address == c['account'] else '   （待校验）' if address in pending else ''
+                recipients.insert('end', address + suffix)
+            for i in selected:
+                recipients.selection_set(i)
+            for name, btn in list(commands.items()):
+                disabled = (bool(lane_jobs(lane_of[name]))
+                            or (name == '校验回复' and not pending)
+                            or (name == '全链路测试' and not allowed))
+                btn.state(['disabled'] if disabled else ['!disabled'])
+            recipients.configure(state='disabled' if lane_jobs('mail') else 'normal')
+            for lane, btn in aborts.items():
+                active = any(not job['cancel'].is_set() for job in lane_jobs(lane))
+                btn.state(['!disabled'] if active else ['disabled'])
+            close.state(['disabled'] if jobs else ['!disabled'])
+
+        def launch(mode):
+            lane = lane_of[mode]
+            if closing_app or lane_jobs(lane):
+                return
+            selected = (tuple(c['allow'][i] for i in recipients.curselection())
+                        if mode in ('通信测试', '校验回复') else (c['account'],))
+            if mode == '校验回复':
+                selected = tuple(t for t in selected if t in pending)
+                if not selected:
+                    display('请选中标有「待校验」的邮箱。')
+                    return
+            if not selected:
+                display('请先选中至少一个授权地址。')
+                return
+            if mode == '全链路测试' and not allowed:
+                return
+            if mode not in ('检查连接', '校验回复'):
+                note = ('将发送测试邮件并调用当前工程配置的真实模型，可能消耗模型额度及调用时间。请求发出后不能立即取消；关闭窗口也会等待当前请求结束。仅在已获授权且确认可用时继续。'
+                        if mode == '全链路测试' else '将向以下地址分别发送测试邮件，不调用模型。')
+                if mode == '通信测试' and pending.intersection(selected):
+                    note += '\n同一地址仅校验最近一次成功提交的测试信，重发将替换旧编号。'
+                if not messagebox.askyesno(mode, note + '\n\n' + '\n'.join(selected) + '\n\n确认执行？', default='no', parent=win):
+                    return
+            try:
+                if load(cfg) != c or form() != c or v['password'].get():
+                    display('设置已变化，请关闭后重新保存。')
+                    return
+                pw = credential(c['account'])
+                display('开始 · ' + mode)
+                begin_check(c, pw, mode, selected)
+                lane_status[lane].set('执行中 · ' + mode + '…')
+                enable()
+            except Exception as exc:
+                lane_status[lane].set('未开始')
+                enable()
+                display('无法开始 · ' + checks.reason(exc))
+
+        conn_btn = ttk.Button(tools, text='连接检查', command=lambda: launch('连接检查'))
+        conn_btn.pack(side='left', padx=(0, 6))
+        commands['连接检查'] = conn_btn
+        status_chip(tools, 'conn')
+
+        for mode in ('通信测试', '校验回复', '自发自收测试'):
+            btn = ttk.Button(row, text=mode, command=lambda name=mode: launch(name))
+            btn.pack(side='left', padx=(0, 6))
+            commands[mode] = btn
+        mail_abort = ttk.Button(row, text='取消等待（邮箱）',
+                                command=lambda: stop_lane('mail', '邮箱测试 · 已请求取消，不撤回已发邮件；等待当前操作结束。'))
+        mail_abort.pack(side='left', padx=(0, 6))
+        aborts['mail'] = mail_abort
+        status_chip(row, 'mail')
+
+        full_btn = ttk.Button(fullrow, text='全链路测试', command=lambda: launch('全链路测试'))
+        full_btn.pack(side='left', padx=(0, 6))
+        commands['全链路测试'] = full_btn
+        full_abort = ttk.Button(fullrow, text='取消等待（全链路）',
+                                command=lambda: stop_lane('full', '全链路 · 已请求取消，不撤回已发邮件；等待当前操作结束。'))
+        full_abort.pack(side='left', padx=(0, 6))
+        aborts['full'] = full_abort
+        status_chip(fullrow, 'full')
+
+        close = ttk.Button(foot, text='关闭', command=dismiss)
+        close.pack(side='right')
+        win.enable = enable
+        enable()
+        win.protocol('WM_DELETE_WINDOW', dismiss)
+        win.bind('<Escape>', lambda e: dismiss())
+        win.update_idletasks()
+        win.geometry('+%d+%d' % (
+            max(0, root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2),
+            max(0, root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 2)))
+        win.grab_set()
+
+
+    def from_history():
+        initial = Path(audit.ROOT).resolve().parent
+        folder = filedialog.askdirectory(
+            title="选择历史版本文件夹（如 CodePost-0.7.0）", initialdir=str(initial)
+        )
+        if not folder:
+            return
+        try:
+            c = load(history_settings(folder))
+        except Exception:
+            record("设置", "从历史版本加载失败", "WARN")
+            messagebox.showwarning(
+                "从历史版本加载", "所选文件夹中没有可用的历史版本配置。", parent=root
+            )
+            return
+        fill(c)
+        record("设置", "从历史版本加载配置（不含密码）")
+        msg.set("已从历史版本加载配置（不含密码）；请核对后点「保存设置」。")
+
+    def action(cmd):
+        nonlocal busy, child, launched, failure
+        if closing_app:
+            return
+        try:
+            if cmd == '查看日志':
+                record('设置','打开日志')
+                subprocess.Popen(['notepad.exe',str(audit.log_path(home))])
+                return
+            if cmd == '历史':
+                from_history()
+                return
+            if cmd == '管理平台':
+                record('设置','打开控制台')
+                console_button.state(['disabled'])
+                msg.set('正在生成离线控制台…')
+                def publish_console():
+                    try:
+                        os.startfile(str(audit.publish_console(home)))
+                        results.put('控制台已打开 · 如需更新，请重新打开控制台。')
+                    except Exception as exc:
+                        reason = '控制台打开失败 · ' + checks.reason(exc)
+                        record('控制台',reason,'ERROR')
+                        results.put(reason)
+                    finally:
+                        results.put(('console',))
+                Thread(target=publish_console,daemon=False).start()
+                return
+            if cmd == "停止":
+                record("后台", "请求停止")
+                snapshot()
+                stop.touch()
+                sync()
+                msg.set("正在停止，等待当前操作结束")
+                return
+            if busy:
+                raise ValueError("检查正在进行，请稍候")
+            if child and child.poll() is None:
+                raise ValueError("后台尚未停止，请勿重复操作")
+            c = form()
+            summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
+            if cmd == "保存":
+                with lock() as free:
+                    if not free:
+                        raise ValueError("请先停止后台，再保存")
+                    credential(c["account"], v["password"].get())
+                    try:
+                        old = load(cfg) if cfg.exists() else {}
+                    except (ValueError, TypeError, KeyError):
+                        old = {}
+                    save(cfg, c)
+                    audit.settings(
+                        home,
+                        old,
+                        c,
+                        bool(v["password"].get()),
+                        False,
+                    )
+                    try:
+                        save_profile(c)
+                    except OSError:
+                        record("设置", "上次配置保存失败，请检查用户配置目录权限", "WARN")
+                saved()
+                if snapshot():
+                    msg.set("已保存 · " + summary)
+                else:
+                    msg.set("已保存，但快照更新失败，请核查文件占用")
+                return
+            if (
+                not cfg.exists()
+                or load(cfg) != c
+                or v["password"].get()
+            ):
+                raise ValueError("请先保存设置")
+            if cmd == '诊断中心':
+                open_diagnostics(c)
+                return
+            pw = credential(c['account'])
+            with lock() as free:
+                if not free:
+                    raise ValueError("后台已运行")
+                stop.unlink(missing_ok=True)
+            if cmd != "启动":
+                raise ValueError("未知操作")
+            record("后台", "请求启动 · 正在检查连接，不发测试信")
+            snapshot()
+            windowless = Path(sys.executable).with_name('pythonw.exe')
+            child = subprocess.Popen(
+                [
+                    str(windowless if windowless.is_file() else sys.executable),
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    "worker",
+                ],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            launched = time.monotonic()
+            failure = ""
+            sync()
+            msg.set("正在检查连接，首次收信成功后显示运行中。")
+        except ValueError as e:
+            record(
+                "设置",
+                cmd
+                + " · "
+                + (str(e)[:90] if type(e) is ValueError else type(e).__name__),
+                "WARN",
+            )
+            snapshot()
+            msg.set("未完成 · " + str(e)[:180])
+            focus_error(str(e))
+        except Exception as e:
+            record("设置", cmd + " · " + checks.reason(e), "ERROR")
+            snapshot()
+            msg.set("操作失败 · " + checks.reason(e))
+
+    launched = None
+    failure = ''
+    def focus_error(text):
+        server = any(k in text.lower() for k in ('imap','smtp','opencode','目录','路径','端口','服务器','收信间隔','附件上限'))
+        tabs.select(srv if server else main)
+        for key, label in [('poll_seconds','收信间隔'),('mail_limit_mb','附件上限'),('account','邮箱账号'),('password','密码'),('key','主题标记'),('workspace','目录'),('opencode_path','程序路径'),('imap_port','imap 端口'),('smtp_port','smtp 端口'),('imap','imap'),('smtp','smtp')]:
+            if label in text.lower():
+                for widget,_ in inputs:
+                    if 'textvariable' in widget.keys() and str(widget.cget('textvariable'))==str(v[key]):
+                        widget.focus_set()
+                        return
+        if '允许通信' in text:
+            users.focus_set()
+
+    bar = ttk.Frame(base)
+    bar.pack(fill='x',pady=(10,4))
+    buttons = {}
+    for key,label in [('保存','保存设置'),('历史','从历史版本加载'),('诊断中心','诊断中心'),('停止','停止'),('启动','启动')]:
+        options = dict(text=label, style='Start.TButton' if key == '启动' else 'TButton',
+                       command=lambda cmd=key: action(cmd))
+        options['width'] = 8 if key in ('启动', '停止') else 0
+        button = buttons[key] = ttk.Button(bar, **options)
+        button.pack(side='right' if key in ('启动','停止') else 'left',padx=3)
+    style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
+    console_button=ttk.Button(bar,text='控制台',width=0,command=lambda:action('管理平台'))
+    console_button.pack(side='left',padx=3)
+    ttk.Button(bar,text='查看日志',width=0,command=lambda:action('查看日志')).pack(side='left',padx=3)
+    ttk.Button(bar,text='清屏',width=0,command=lambda:clear_log()).pack(side='left',padx=3)
+    note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground='#315674')
+    note.pack(fill='x',pady=(1,6))
+
+    def failed_list():
+        from contextlib import closing
+        try:
+            config=load(cfg)
+            with closing(sqlite3.connect((home/'queue.db').resolve().as_uri()+'?mode=ro',uri=True,timeout=.3)) as db:
+                rows=db.execute("SELECT j.rowid,j.owner,j.subject,a.received FROM jobs j LEFT JOIN archive a ON a.job=j.rowid WHERE j.account=? AND j.delivery='投递失败' AND j.result IS NOT NULL ORDER BY j.rowid DESC",(config['account'],)).fetchall()
+        except (ValueError,OSError,sqlite3.Error):
+            msg.set('暂无可用的失败件列表，请先保存设置并启动。')
+            return
+        if not rows:
+            msg.set('没有需要重投的失败件。状态未知的邮件不能重投。')
+            return
+        win=tk.Toplevel(root)
+        win.title('失败件列表 · 只重投原答复')
+        tree=ttk.Treeview(win,columns=('time','owner','subject'),show='headings',selectmode='browse')
+        for key,title,width in [('time','收件时间',170),('owner','收件人',210),('subject','主题',320)]:
+            tree.heading(key,text=title);tree.column(key,width=width)
+        for n,owner,subject,stamp in rows:
+            tree.insert('','end',iid=str(n),values=(stamp,owner,subject))
+        tree.pack(fill='both',expand=True,padx=10,pady=10)
+        def retry_selected():
+            if not tree.selection():
+                return
+            n=int(tree.selection()[0]);_,owner,subject,stamp=next(r for r in rows if r[0]==n)
+            if not messagebox.askyesno('确认重新投递',f'将原答复重新发给 {owner}？\n收件时间：{stamp}\n主题：{subject}\n不重新调用模型。',parent=win,default='no'):
+                return
+            try:
+                c=load(cfg)
+                if c!=config or owner not in c['allow'] or c['key'] not in subject:
+                    raise ValueError()
+                with closing(sqlite3.connect(home/'queue.db',timeout=.5)) as db:
+                    if not p.retry(db,c,n):
+                        raise ValueError()
+                record('重投',f'#{n} 已排队')
+                msg.set('已排队，后台运行时重新投递原答复。')
+                win.destroy()
+            except (OSError,sqlite3.Error,ValueError):
+                messagebox.showerror('未重投','请核对授权、任务状态与数据库是否可用。',parent=win)
+        ttk.Button(win,text='重投选中邮件',command=retry_selected).pack(pady=8)
+    ttk.Button(bar,text='失败件列表',width=0,command=failed_list).pack(side='left',padx=3)
+    from tkinter.scrolledtext import ScrolledText
+
+    def restore():
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def finish():
+        nonlocal closing_app
+        closing_app = True
+        for job in list(jobs.values()):
+            job['cancel'].set()
+        try:
+            with lock() as free:
+                ready = exit_ready(stop, free, busy or (child is not None and child.poll() is None))
+        except OSError:
+            closing_app = False
+            restore()
+            msg.set('无法写入停止标记，请检查目录权限。')
+            return
+        if ready:
+            root.after_idle(root.quit)
+        else:
+            restore()
+            msg.set('正在退出，等待当前操作完成，请勿强制关机。')
+            root.after(500,finish)
+
+    def request_exit():
+        if not closing_app:
+            finish()
+
+    def hide():
+        if help_win is not None and help_win.winfo_exists():
+            help_win.destroy()
+        if not closing_app:
+            if tray.available:
+                root.withdraw()
+            else:
+                root.iconify()
+    root.protocol('WM_DELETE_WINDOW',hide)
+    menu = tk.Menu(root,tearoff=False,font=normal)
+    menu.add_command(label='打开 CodePost 飞笺',command=restore)
+    menu.add_separator()
+    menu.add_command(label='退出（停止后台）',command=request_exit)
+    def events():
+        while tray.events:
+            command = tray.events.pop(0)
+            if command == 'show':
+                restore()
+            elif command == 'menu':
+                x,y = root.winfo_pointerxy()
+                menu.tk_popup(x,y)
+        root.after(150,events)
+    events()
+    ttk.Button(bar,text='退出',width=0,command=request_exit).pack(side='right',padx=3)
+    usage=tk.StringVar()
+    row=ttk.Frame(base);row.pack(fill='x',pady=(6,0))
+    ttk.Label(row,text='运行日志  ·  只读，可选中复制',foreground='#426079').pack(side='left')
+    ttk.Label(row,textvariable=usage,foreground='#426079').pack(side='right')
+    history = ScrolledText(base,height=7,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
+    history.pack(fill='both',expand=True,pady=4)
+
+    last_log = None
+    cleared_prefix = ''
+    log_lines = 7
+    log_line_h = 20
+    log_max_lines = 7
+    log_max_h = 0
+
+    def fit_log_height():
+        nonlocal log_lines
+        history.update_idletasks()
+        count = history.count('1.0', 'end-1c', 'displaylines')
+        total = int(count[0]) if count else 0
+        want = max(7, min(log_max_lines, total + 1))
+        if want <= log_lines:
+            return
+        delta = (want - log_lines) * log_line_h
+        current_h = max(root.winfo_height(), 1)
+        new_h = min(log_max_h, current_h + delta)
+        if new_h > current_h:
+            history.configure(height=want)
+            root.geometry(f'{root.winfo_width()}x{new_h}')
+        log_lines = want
+
+    def clear_log():
+        nonlocal cleared_prefix, last_log
+        cleared_prefix = log_text(home)
+        last_log = cleared_prefix
+        history.configure(state='normal')
+        history.delete('1.0', 'end')
+        history.insert('end', '已清屏 · 新日志会继续显示；历史仍保存在 log/CodePost.log')
+        history.configure(state='disabled')
+
+    def update_log():
+        nonlocal last_log
+        full = log_text(home)
+        if full == last_log or (not full and last_log):
+            return
+        text = full
+        if cleared_prefix:
+            if full == cleared_prefix:
+                return
+            text = after_clear(cleared_prefix, full)
+            if not text:
+                return
+        follow = last_log is None or history.yview()[1] >= .995
+        pos = history.yview()[0]
+        history.configure(state='normal')
+        try:
+            history.delete('1.0','end')
+            history.tag_config('ERROR',foreground='#ad2921',background='#fff1ee')
+            history.tag_config('WARN',foreground='#95510b',background='#fff7db')
+            for n,line in enumerate((text or '暂无运行记录').splitlines()):
+                if n: history.insert('end','\n')
+                history.insert('end',line,('ERROR' if ' ERROR ' in line else 'WARN' if ' WARN ' in line else 'INFO',))
+            if follow:
+                history.see('end')
+            else:
+                history.yview_moveto(pos)
+            last_log = full
+            fit_log_height()
+        finally:
+            history.configure(state='disabled')
+
+    def drain():
+        nonlocal busy
+        while not results.empty():
+            x = results.get()
+            if x == ('console',):
+                console_button.state(['!disabled'])
+                continue
+            if isinstance(x, tuple) and len(x) >= 3 and isinstance(x[0], int):
+                job_id, kind = x[0], x[1]
+                if kind == 'log':
+                    text = x[2]
+                    if diag_window is not None and diag_window.winfo_exists():
+                        diag_window.display(text)
+                    update_log()
+                    msg.set(text)
+                elif kind == 'done':
+                    result, failed, was_cancelled = x[2], x[3], x[4]
+                    job = jobs.pop(job_id, None)
+                    if job and diag_window is not None and diag_window.winfo_exists():
+                        var = diag_window.lane_status.get(job['lane'])
+                        if var is not None:
+                            if failed:
+                                var.set('失败 · 详见下方日志')
+                            elif was_cancelled:
+                                var.set('已取消')
+                            elif '待确认' in result or '请核实' in result:
+                                var.set('待确认 · 详见下方日志')
+                            else:
+                                var.set('已完成 · 详见下方日志')
+                    if not jobs:
+                        release_diag_lock()
+                    if diag_window is not None and diag_window.winfo_exists():
+                        diag_window.enable()
+                    sync()
+                continue
+            update_log()
+            msg.set(x)
+        root.after(300, drain)
+
+    drain()
+
+    def sync():
+        nonlocal launched, failure, child
+        with lock() as free:
+            active = not free and not busy
+        raw = status.read_text(encoding='utf8') if status.exists() else ''
+        starting = False
+        if child is not None:
+            code = child.poll()
+            own = raw.startswith(f'PID {child.pid} · ')
+            if code is None:
+                starting = not own or not active
+                if starting:
+                    raw = '正在等待后台响应…' if time.monotonic()-launched < 15 else '后台尚未就绪，请查看日志或点击停止'
+            else:
+                if not own or (not stop.exists() and '失败' not in raw and '已停止' not in raw):
+                    failure = f'后台异常退出 · 退出码 {code} · 请核对安装目录、依赖和文件权限'
+                    record('后台',failure,'ERROR')
+                child = None
+                launched = None
+                msg.set('可修改设置后重新启动。' if not stop.exists() else '后台已停止，可以修改设置。')
+        if not active and failure:
+            raw = failure
+        stopping = stop.exists() and (starting or active)
+        label = start_label(active,starting,stopping,raw)
+        locked = active or starting or busy or closing_app
+        for widget,normal_state in inputs:
+            target = 'disabled' if locked else normal_state
+            if str(widget.cget('state')) != target:
+                widget.configure(state=target)
+        for key,button in buttons.items():
+            enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
+            button.state(['!disabled'] if enabled else ['disabled'])
+        buttons['启动'].configure(text=label)
+        bad = '失败' in raw or '暂停' in raw or '异常' in raw
+        title = '正在检查' if busy else ('未运行' if label=='启动' else '启动失败' if label=='重新启动' else label)
+        light.config(text=title,fg='#a53221' if bad else '#075b5d',bg='#ffe2d9' if bad else '#cbeae6')
+        if stopping:
+            text='等待当前操作结束，不再接收新任务。'
+        elif busy:
+            text='正在诊断 · 不启动收信后台'
+        elif active or starting or bad:
+            text = raw or '等待后台报告状态'
+        else:
+            text = '已停止 · 不接收任务' if raw else '后台未启动 · 暂不收取任务邮件'
+        state.set(text)
+        paused = ('暂停收信' in raw or '容量阈值' in raw)
+        if active and label=='运行中' and msg.get().startswith(('正在检查连接','收信异常')):
+            msg.set('启动成功 · 可以发送新任务。修改配置前请先停止。')
+        if paused and active and not stopping and not busy:
+            guidance = []
+            if '容量阈值' in raw:
+                guidance.append('主库达到 512 MiB：请点「停止」并备份整个 data，按使用手册第 7 节处理，不要删除 queue.db')
+            if '可用空间' in raw:
+                guidance.append('安装盘可用空间低于 256 MiB：请释放磁盘空间，恢复后下一轮自动继续')
+            if guidance and not msg.get().startswith('收信已暂停'):
+                msg.set('收信已暂停 · ' + '；'.join(guidance))
+        elif label=='重试中':
+            msg.set('收信异常，后台会自动重试。可停止后修改设置。')
+        note.configure(foreground='#ab3025' if any(k in msg.get() for k in ('失败','未完成','异常','暂停')) else '#315674')
+
+    def refresh():
+        try:
+            sync()
+            if root.state() not in ('withdrawn','iconic') or last_log is None:
+                update_log()
+                size = (home/'queue.db').stat().st_size if (home/'queue.db').exists() else 0
+                usage.set(f'队列与历史库 {size/1048576:.2f} / {audit.DB_LIMIT//1048576} MiB（满后暂停收信）')
+        except OSError as exc:
+            state.set('无法读取后台状态 · ' + checks.reason(exc))
+        finally:
+            root.after(650, refresh)
+
+    root.update_idletasks()
+    sw,sh=root.winfo_screenwidth(),root.winfo_screenheight()
+    w,h=min(sw-24,root.winfo_reqwidth()),min(sh-90,root.winfo_reqheight()+18)
+    root.minsize(min(w,750),min(h,530))
+    root.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-12)}')
+    log_line_h = font.Font(root=root, font=normal).metrics('linespace')
+    log_max_lines = max(7, min(16, 7 + max(0, (sh - 90 - h) // max(1, log_line_h))))
+    log_max_h = min(sh - 90, h + (log_max_lines - 7) * log_line_h)
+    refresh()
+    root.deiconify()
+    bind_window_icon(root,icon)
+    try:
+        root.mainloop()
+    finally:
+        tray.close()
+        root.destroy()
+
+
+if __name__ == "__main__":
+    home.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:] == ["worker"]:
+        worker(preflight=True)
+    else:
+        gui()

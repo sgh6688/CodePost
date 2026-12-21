@@ -1,0 +1,910 @@
+import base64
+import hashlib
+import http.client
+import imaplib
+import json
+import mimetypes
+import re
+import smtplib
+import sqlite3
+import ssl
+import time
+from email import message_from_bytes, policy
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+from pathlib import Path
+
+ADDRESS = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+MID = r"<[^<>\s@]+@[^<>\s@]+>"
+SIGNATURE = "--\nCodePost 飞笺\n很惭愧，只做了一点微小的工作"
+MAIL_MB = 20
+MAX_MAIL_MB = 200
+
+
+def mail_bytes(c):
+    return c.get("mail_limit_mb", MAIL_MB) * 1024 * 1024
+
+
+def fetch_bytes(c=None):
+    # Base64 adds about 1/3, and headers/MIME boundaries need some slack.
+    return mail_bytes(c or {}) * 4 // 3 + 2 * 1024 * 1024
+
+
+def fmt_mb(n):
+    return f"{n / 1024 / 1024:.1f}".rstrip("0").rstrip(".")
+
+
+def sign(text):
+    body = str(text or "").rstrip()
+    if not body:
+        return SIGNATURE
+    if body.endswith(SIGNATURE):
+        return body
+    return body + "\n\n" + SIGNATURE
+
+
+def brief(text, limit=300):
+    value = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    value = re.sub(r"\s+", " ", value).strip()
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def prompt(question, files=()):
+    lines = [
+        "【CodePost 飞笺任务约定】",
+        "- 无论成功还是失败，都必须回复用户：成功说明结果；失败说明原因、已完成部分和下一步建议。",
+        "- 每轮只回复一封邮件；不要发确认、进度、重复答复或“邮件已发送成功”等额外通知。",
+        "- 把给用户的最终答复写在本轮回答中，由 CodePost 飞笺发送；不要自行调用发信工具。",
+        "- 仅当任务明确要求发送邮件，或多次、多轮、分批回复时例外，按任务要求执行。",
+        "- 如需随回复发送附件，在最终回答末尾单独写 `[[附件: 绝对路径 | 显示文件名]]`，每行一个；飞笺会作为附件发送并从正文移除该行。",
+        "\n【本轮任务】",
+        str(question),
+    ]
+    if files:
+        lines.append("\n【本轮附件】")
+        for a in files:
+            status = a["path"] if a.get("exists") else "文件已迁移或清除"
+            lines.append(f"- {a['filename']}（{a['content_type']}，{a['size']} 字节）：{status}")
+    return "\n".join(lines)
+
+def validate(c):
+    interval=c.get('poll_seconds',30)
+    if type(interval) is not int or not 10 <= interval <= 900:
+        raise ValueError('收信间隔：请填写 10–900 之间的整数（秒）')
+    if not re.fullmatch(ADDRESS, c.get("account", "")):
+        raise ValueError("邮箱账号：请填写完整邮箱地址")
+    limit = c.get("mail_limit_mb", MAIL_MB)
+    if type(limit) is not int or not 1 <= limit <= MAX_MAIL_MB:
+        raise ValueError(f"附件上限：请填写 1–{MAX_MAIL_MB} 之间的整数（MB）")
+    if not isinstance(c.get("allow"), list) or not c["allow"]:
+        raise ValueError("允许通信的邮箱不能为空")
+    for i, a in enumerate(c["allow"], 1):
+        if (
+            not re.fullmatch(ADDRESS, a)
+            or a in c["allow"][: i - 1]
+        ):
+            raise ValueError(
+                f"允许通信的邮箱第 {i} 行：请填写完整且不重复的邮箱地址"
+            )
+    if not c.get("key", "").strip() or not c["key"].isprintable():
+        raise ValueError("邮件主题标记不能为空或包含控制字符")
+    if 'workspace' in c:
+        from pathlib import Path
+        work = Path(c['workspace']).resolve()
+        app = Path(__file__).resolve().parent
+        if not Path(c['workspace']).is_absolute() or work == app or work in app.parents or app in work.parents or (work.exists() and not work.is_dir()):
+            raise ValueError('请使用与程序目录相互独立的专用工作目录（绝对路径）')
+    for k in ("imap", "smtp", "api"):
+        if k == 'api' and 'api_port' not in c:
+            continue
+        if type(c.get(k + "_port")) is not int or not 1 <= c[k + "_port"] <= 65535:
+            raise ValueError(k + " 端口应为 1–65535")
+        if k != "api" and (
+            not re.fullmatch("[a-zA-Z0-9.-]+", c.get(k, ""))
+            or c.get(k + "_mode") not in ("TLS", "STARTTLS")
+        ):
+            raise ValueError(k + " 服务器或加密方式错误")
+    return c
+
+
+def admit(m, c, emit=lambda *args: None):
+    def reject(reason):
+        emit("收件", "未回复 · 忽略：" + reason, "INFO")
+
+    validate(c)
+    if any(len(m.get_all(k, [])) != 1 for k in ("From", "Subject", "Message-ID")):
+        return reject("必要邮件头缺失或重复")
+    if (
+        any(
+            k in m
+            for k in (
+                "List-ID",
+                "X-Auto-Response-Suppress",
+                "X-Autoreply",
+                "X-Autorespond",
+                "Resent-From",
+                "Precedence",
+                "Resent-Sender",
+            )
+        )
+        or m.get("Auto-Submitted", "no").lower() != "no"
+        or m.get("Return-Path") == "<>"
+    ):
+        return reject("系统邮件或自动回复")
+    # Authentication is enforced by the internal mail system, not by this parser.
+    f = m["From"]
+    if f.defects or len(f.addresses) != 1:
+        return reject("发件人格式异常")
+    a = f.addresses[0].addr_spec
+    if a not in c["allow"]:
+        return reject("不在白名单")
+    if c["key"] not in str(m["Subject"]) or not re.fullmatch(MID, str(m["Message-ID"])):
+        return reject("主题标记或邮件标识不符合")
+    if (
+        len(m.get_all("To", [])) != 1
+        or len(m["To"].addresses) != 1
+        or m["To"].addresses[0].addr_spec != c["account"]
+    ):
+        return reject("收件人不是唯一通道地址")
+    return a
+
+
+def body(m):
+    parts = [
+        x
+        for x in m.walk()
+        if x.get_content_type() == "text/plain" and not x.is_attachment() and not x.get_filename()
+    ]
+    if len(parts) != 1:
+        raise ValueError()
+    text = parts[0].get_content(errors="strict")
+    out = []
+    fence = False
+    if parts[0].defects or parts[0].get_param("format") == "flowed":
+        raise ValueError()
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        if not fence:
+            if line.lstrip().startswith(">"):
+                if any(x.strip() and not x.lstrip().startswith(">") for x in lines[i:]):
+                    raise ValueError()
+                break
+            if re.match(
+                r"^(-- ?$|[- ]*(Original Message|原始邮件|原邮件)[- ]*$|On .+wrote:|在.+写道[:：]|发件人[:：]|From: |Sent from my |发自我的|免责声明[:：]|Confidentiality Notice[:：])",
+                line,
+                re.I,
+            ):
+                break
+        out.append(line)
+    result = "\n".join(out).strip("\n")
+    if fence or not result.strip() or len(result) > 64000:
+        raise ValueError()
+    return result
+
+
+def attachment_root(db):
+    row = db.execute("PRAGMA database_list").fetchone()
+    file = row[2] if row else ""
+    if not file:
+        return None
+    return Path(file).resolve().parent / "attachments"
+
+
+def safe_filename(name, fallback="attachment"):
+    name = re.sub(r"[\x00-\x1f\x7f]+", "", str(name or ""))
+    name = name.replace("\\", "/").split("/")[-1]
+    name = re.sub(r'[<>:"/\\|?*]', "_", name).strip(" .")
+    if not name or name in (".", ".."):
+        name = fallback
+    if len(name) > 120:
+        suffix = Path(name).suffix[:20]
+        stem = Path(name).stem
+        name = (stem[:120 - len(suffix) - 1] + suffix) if stem else fallback
+    return name
+
+
+def mail_attachments(m, limit=None):
+    items, problems = [], []
+    for part in m.walk():
+        if part.is_multipart():
+            continue
+        filename = part.get_filename()
+        disposition = (part.get_content_disposition() or "").lower()
+        if not (part.is_attachment() or filename or disposition == "attachment" or part.get_content_maintype() != "text"):
+            continue
+        if part.get_content_maintype() == "text" and not (part.is_attachment() or filename or disposition == "attachment"):
+            continue
+        name = safe_filename(filename or "attachment")
+        try:
+            data = part.get_payload(decode=True)
+            if data is None:
+                raw = part.get_payload()
+                data = raw if isinstance(raw, bytes) else str(raw or "").encode("utf8")
+        except Exception as e:
+            problems.append(f"附件「{brief(name, 60)}」解析失败（{type(e).__name__}）")
+            continue
+        if limit is not None and len(data) > limit:
+            problems.append(f"附件「{brief(name, 60)}」大小 {fmt_mb(len(data))} MB，超过上限 {fmt_mb(limit)} MB")
+            continue
+        items.append(
+            dict(
+                filename=name,
+                content_type=part.get_content_type() or "application/octet-stream",
+                data=data,
+            )
+        )
+    return items, problems
+
+
+def save_attachments(db, job, direction, items, emit=lambda *args: None):
+    root = attachment_root(db)
+    if root is None:
+        if items:
+            emit("附件", f"#{job} 无法保存附件 · 数据库不在文件目录", "WARN")
+        return []
+    saved = []
+    for position, item in enumerate(items, 1):
+        data = item.get("data") or b""
+        filename = safe_filename(item.get("filename"))
+        stored = f"{int(job):06d}/{direction}/{position:02d}-{filename}"
+        path = root / stored
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(path.name + ".part")
+            temp.write_bytes(data)
+            temp.replace(path)
+        except OSError as e:
+            emit("附件", f"#{job} 附件保存失败 · {filename} · 原因：{type(e).__name__}", "WARN")
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        content_type = item.get("content_type") or "application/octet-stream"
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,created) VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now','localtime'))",
+                (job, direction, position, filename, content_type, len(data), digest, stored),
+            )
+        saved.append(dict(job=job, direction=direction, filename=filename,
+                          content_type=content_type, size=len(data), sha256=digest,
+                          stored=stored, path=str(path), exists=True))
+    if saved:
+        emit("附件", f"#{job} " + ("收到" if direction == "received" else "备份发送") + f" {len(saved)} 个附件 · " +
+             "、".join(f"{brief(a['filename'], 60)}（{a['size']} 字节）" for a in saved), "INFO")
+    return saved
+
+
+def saved_attachments(db, job, direction):
+    root = attachment_root(db)
+    rows = db.execute(
+        "SELECT filename,content_type,size,sha256,stored FROM attachments WHERE job=? AND direction=? ORDER BY position",
+        (job, direction),
+    ).fetchall()
+    result = []
+    for r in rows:
+        path = (root / r["stored"]) if root else None
+        result.append(dict(filename=r["filename"], content_type=r["content_type"],
+                           size=r["size"], sha256=r["sha256"], stored=r["stored"],
+                           path=str(path) if path else "", exists=bool(path and path.is_file())))
+    return result
+
+
+ATTACH_MARK = re.compile(r"^\[\[附件[:：]\s*([^|\]\n]+?)(?:\s*\|\s*([^\]\n]+?))?\]\]$")
+
+
+def split_reply_attachments(text):
+    kept, specs = [], []
+    for line in str(text or "").splitlines():
+        match = ATTACH_MARK.match(line.strip())
+        if match:
+            specs.append((match.group(1).strip(), (match.group(2) or "").strip()))
+        else:
+            kept.append(line)
+    return "\n".join(kept).strip("\n"), specs
+
+
+def prepare_outgoing(specs, emit=lambda *args: None, job=0, limit=None):
+    items, problems = [], []
+    for raw, display in specs:
+        name = brief(display or raw, 80)
+        path = Path(raw).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            problems.append(f"发送附件「{name}」不存在或不是绝对路径")
+            emit("附件", f"#{job} 发送附件不存在或不是绝对路径 · {name}", "WARN")
+            continue
+        try:
+            size = path.stat().st_size
+            if limit is not None and size > limit:
+                problems.append(f"发送附件「{name}」大小 {fmt_mb(size)} MB，超过上限 {fmt_mb(limit)} MB")
+                emit("附件", f"#{job} 发送附件超限 · {name} · {fmt_mb(size)} MB > {fmt_mb(limit)} MB", "WARN")
+                continue
+            data = path.read_bytes()
+        except OSError as e:
+            problems.append(f"发送附件「{name}」无法读取（{type(e).__name__}）")
+            emit("附件", f"#{job} 发送附件无法读取 · {name} · 原因：{type(e).__name__}", "WARN")
+            continue
+        items.append(dict(filename=safe_filename(display or path.name),
+                          content_type=mimetypes.guess_type(str(path))[0] or "application/octet-stream",
+                          data=data))
+    return items, problems
+
+
+def open_db(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    PRAGMA secure_delete=ON;
+    CREATE TABLE IF NOT EXISTS jobs(account,owner,mid,parent,subject,question,sid,result,state,delivery,rid,attempt DEFAULT 0,due DEFAULT 0, UNIQUE(account,owner,mid));
+    CREATE TABLE IF NOT EXISTS cursor(box PRIMARY KEY,uid);
+    CREATE TABLE IF NOT EXISTS archive(job INTEGER PRIMARY KEY,question TEXT,answer TEXT,received TEXT);
+    CREATE TABLE IF NOT EXISTS timeline(seq INTEGER PRIMARY KEY,job INTEGER,stamp TEXT,stage TEXT,attempt INTEGER);
+    CREATE INDEX IF NOT EXISTS by_job ON timeline(job);
+    CREATE INDEX IF NOT EXISTS active_jobs ON jobs(account) WHERE state='已收到' OR delivery='待投递';
+    CREATE INDEX IF NOT EXISTS recovery ON jobs(state) WHERE state='处理中';
+    CREATE INDEX IF NOT EXISTS sending ON jobs(delivery) WHERE delivery='发送中';
+    CREATE INDEX IF NOT EXISTS failed_sessions ON jobs(sid) WHERE state IN ('处理未知','处理失败');
+    CREATE INDEX IF NOT EXISTS by_reply ON jobs(account,owner,rid);
+    CREATE TRIGGER IF NOT EXISTS received AFTER INSERT ON jobs BEGIN
+      INSERT INTO archive VALUES(new.rowid,new.question,NULL,strftime('%Y-%m-%d %H:%M:%f','now','localtime'));
+      INSERT INTO timeline VALUES(NULL,new.rowid,strftime('%Y-%m-%d %H:%M:%f','now','localtime'),'已收到',0);
+    END;
+    CREATE TRIGGER IF NOT EXISTS transition AFTER UPDATE ON jobs WHEN new.state<>old.state OR new.delivery<>old.delivery BEGIN
+      UPDATE archive SET answer=new.result WHERE job=new.rowid AND answer IS NULL AND new.result IS NOT NULL;
+      INSERT INTO timeline VALUES(NULL,new.rowid,strftime('%Y-%m-%d %H:%M:%f','now','localtime'),new.state||' / '||new.delivery,new.attempt);
+    END;
+    CREATE TRIGGER IF NOT EXISTS keep_events BEFORE DELETE ON timeline BEGIN SELECT raise(ABORT,'append only'); END;
+    CREATE TRIGGER IF NOT EXISTS freeze_events BEFORE UPDATE ON timeline BEGIN SELECT raise(ABORT,'append only'); END;
+    CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY,job INTEGER NOT NULL,direction TEXT NOT NULL,position INTEGER NOT NULL,filename TEXT NOT NULL,content_type TEXT,size INTEGER NOT NULL,sha256 TEXT NOT NULL,stored TEXT NOT NULL,created TEXT,UNIQUE(job,direction,position));
+    CREATE INDEX IF NOT EXISTS by_attachment_job ON attachments(job);
+    CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY);
+    INSERT OR IGNORE INTO archive SELECT rowid,question,result,NULL FROM jobs WHERE NOT EXISTS (SELECT 1 FROM migrations WHERE name='archive_v1') AND rowid NOT IN (SELECT job FROM archive);
+    INSERT OR IGNORE INTO migrations VALUES('archive_v1');
+    UPDATE jobs SET state='处理未知',question=NULL,result='处理状态未知，服务曾中断，请联系管理员核实，不要重复提交。',delivery='待投递' WHERE state='处理中';
+    UPDATE jobs SET delivery='投递未知' WHERE delivery='发送中';
+    """)
+    return db
+
+
+def enqueue(db, m, c, emit=lambda *args: None, problem=None):
+    from diagnostics import is_diagnostic
+    if is_diagnostic(m):
+        emit('收件','未回复 · 忽略诊断邮件，不交给业务队列','INFO')
+        return
+    a = admit(m, c, emit)
+    if not a:
+        return
+    if a == c['account'] and db.execute(
+        'SELECT 1 FROM jobs WHERE account=? AND rid=?', (a, str(m['Message-ID']))
+    ).fetchone():
+        emit('收件', '未回复 · 忽略本机已生成的回复', 'INFO')
+        return
+    subject = str(m["Subject"])
+    parent = str(m.get("In-Reply-To", "")).strip()
+    refs = str(m.get("References", "")).split()
+    if not parent and refs:
+        parent = refs[-1]
+    if a == c['account']:
+        # Self-mail must reply to our outgoing ID, never to the original request.
+        if (parent and not db.execute('SELECT 1 FROM jobs WHERE account=? AND owner=? AND rid=?',
+                (a,a,parent)).fetchone()) or (not parent and re.match(r'^(re|回复|答复)\s*[:：]',subject,re.I)):
+            emit('收件','未回复 · 单邮箱防回环：请回复系统答复或新建邮件','WARN')
+            return
+    if (
+        len(m.get_all("In-Reply-To", [])) > 1
+        or len(m.get_all("References", [])) > 1
+        or (parent and not re.fullmatch(MID, parent))
+        or (refs and refs[-1] != parent)
+        or (
+            not parent
+            and (
+                "In-Reply-To" in m
+                or "References" in m
+                or re.search(r"^(re|回复|答复|转发|fw|fwd)\s*[:：]", subject, re.I)
+            )
+        )
+    ):
+        parent = "?"
+    try:
+        q = None if problem else body(m)
+    except (ValueError, LookupError):
+        q = None
+    with db:
+        cur = db.execute(
+            "INSERT OR IGNORE INTO jobs(account,owner,mid,parent,subject,question,result,state,delivery,rid) VALUES(?,?,?,?,?,?,?,'已收到','等待',?)",
+            (
+                c["account"],
+                a,
+                str(m["Message-ID"]),
+                parent,
+                subject,
+                q,
+                problem,
+                make_msgid(domain=c["account"].split("@")[1]),
+            ),
+        )
+
+    if not cur.rowcount:
+        emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
+    else:
+        jid = cur.lastrowid
+        emit("收件", f"#{jid} 已接收 · 发件人 {a} · 主题 {brief(subject, 100)}", "INFO")
+        if problem:
+            emit("解析", f"#{jid} 未处理 · 原因：{brief(problem, 300)}", "WARN")
+            return
+        limit = mail_bytes(c)
+        try:
+            mail_files, issues = mail_attachments(m, limit)
+        except Exception as e:
+            mail_files, issues = [], [f"附件解析失败（{type(e).__name__}）"]
+        if issues:
+            reason = (
+                "邮件未处理：" + "；".join(issues)
+                + f"。请压缩、拆分附件，或在设置中调高「附件上限」（当前 {fmt_mb(limit)} MB）后重发。"
+            )
+            with db:
+                db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
+            emit("附件", f"#{jid} 未处理 · " + "；".join(issues), "WARN")
+            return
+        if mail_files:
+            saved = save_attachments(db, jid, "received", mail_files, emit)
+            if len(saved) != len(mail_files):
+                reason = "邮件未处理：附件保存失败，可能是目录权限或磁盘空间不足，请管理员检查后重发。"
+                with db:
+                    db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
+                emit("附件", f"#{jid} 未处理 · 附件保存失败", "WARN")
+                return
+        if not q:
+            emit("解析", f"#{jid} 正文无法可靠提取 · 将回复处理提示", "WARN")
+
+
+def change(db, j, **kw):
+    with db:
+        db.execute(
+            "UPDATE jobs SET " + ",".join(k + "=?" for k in kw) + " WHERE rowid=?",
+            (*kw.values(), j["rowid"]),
+        )
+
+
+def reply(j, attachments=(), note=""):
+    m = EmailMessage(policy=policy.SMTP)
+    m["From"] = j["account"]
+    m["To"] = j["owner"]
+    m["Message-ID"] = j["rid"]
+    m["Date"] = formatdate()
+    m["Subject"] = "Re: " + re.sub("^(Re: )+", "", j["subject"], flags=re.I)
+    m["Auto-Submitted"] = "auto-replied"
+    m["X-Auto-Response-Suppress"] = "All"
+    m["In-Reply-To"] = m["References"] = j["mid"]
+    text = str(j["result"] or "")
+    if note:
+        text = (text.rstrip() + "\n\n" + note).strip()
+    m.set_content(sign(text), cte="base64")
+    for a in attachments:
+        path = Path(a["path"])
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        content_type = a.get("content_type") or "application/octet-stream"
+        maintype, _, subtype = content_type.partition("/")
+        if not maintype or not subtype:
+            maintype, subtype = "application", "octet-stream"
+        m.add_attachment(data, maintype=maintype, subtype=subtype, filename=a["filename"])
+    return m
+
+
+def step(db, c, create, ask, send, emit=lambda *args: None):
+    from checks import reason
+
+    validate(c)
+    j = db.execute(
+        "SELECT rowid,* FROM jobs WHERE account=? AND (state='已收到' OR delivery='待投递') AND (state='已收到' OR due<=?) ORDER BY rowid LIMIT 1",
+        (c["account"], time.time()),
+    ).fetchone()
+    if not j:
+        return False
+    if j["owner"] not in c["allow"] or c["key"] not in j["subject"]:
+        why = "发件人不在授权名单" if j["owner"] not in c["allow"] else "主题标记已变更"
+        emit("收件", f"#{j['rowid']} 未回复 · 原因：{why} · 任务已取消", "WARN")
+        change(db, j, state="已撤销", question=None, result=None, delivery="取消")
+        return True
+    if j["state"] == "已收到":
+        sid = None
+        state = "未提交"
+        result = "无法确认会话，请新建带标记的邮件并说明上下文。"
+        if j["parent"]:
+            rows = db.execute(
+                "SELECT sid FROM jobs WHERE account=? AND owner=? AND (mid=? OR rid=?) AND state='已有答复'",
+                (j["account"], j["owner"], j["parent"], j["parent"]),
+            ).fetchall()
+            if len(rows) == 1:
+                sid = rows[0][0]
+        if j["result"]:
+            emit("解析", f"#{j['rowid']} 未处理模型 · 原因：{brief(j['result'], 300)}", "WARN")
+            result = j["result"]
+            state = "已有答复"
+        elif not j["question"]:
+            emit("解析", f"#{j['rowid']} 未回复 · 原因：正文无法可靠提取 · 将发送处理提示", "WARN")
+            result = "无法区分新增正文，请用纯文本在顶部重发，删除签名和引用（附件可保留）。"
+        elif not (sid or not j["parent"]):
+            emit("解析", f"#{j['rowid']} 未回复 · 原因：无法确认上一轮会话 · 将发送处理提示", "WARN")
+        elif sid or not j["parent"]:
+            try:
+                emit(
+                    "OpenCode",
+                    f"#{j['rowid']} " + ("续接会话" if sid else "创建会话"),
+                    "INFO",
+                )
+                sid = sid or create()
+                if db.execute(
+                    "SELECT 1 FROM jobs WHERE sid=? AND state IN ('处理未知','处理失败')",
+                    (sid,),
+                ).fetchone():
+                    raise ValueError()
+                change(db, j, state="处理中", sid=sid)
+                state = "处理未知"
+                result = "处理状态未知，请联系管理员核实，不要重复提交。"
+                started = time.monotonic()
+                emit("OpenCode", f"#{j['rowid']} 已定位会话，提交本轮问题", "INFO")
+                result = ask(sid, prompt(j["question"], saved_attachments(db, j["rowid"], "received")))
+                result, specs = split_reply_attachments(result)
+                attach_issues = []
+                attached = False
+                if specs:
+                    prepared, issues = prepare_outgoing(specs, emit, j["rowid"], mail_bytes(c))
+                    attach_issues.extend(issues)
+                    if prepared:
+                        saved_out = save_attachments(db, j["rowid"], "sent", prepared, emit)
+                        attached = len(saved_out) == len(prepared)
+                        if not attached:
+                            attach_issues.append("发送附件保存失败，未随信发送")
+                    if not result.strip():
+                        result = "请查收附件。" if attached else "（无正文）"
+                if attach_issues:
+                    result = (result.strip() + "\n\n附件未发送：" + "；".join(attach_issues) + "。").strip()
+                if not result.strip():
+                    result = "（无正文）"
+                emit(
+                    "OpenCode",
+                    f"#{j['rowid']} 收到回答 · {time.monotonic() - started:.2f}s · 回复 {len(result)} 字 · 回复详情：{brief(result, 300)}",
+                    "INFO",
+                )
+                state = "已有答复"
+            except ModelError:
+                emit("OpenCode", f"#{j['rowid']} 处理失败 · 原因：模型报告错误 · 将发送失败说明", "ERROR")
+                state = "处理失败"
+                result = "OpenCode 处理失败，请先核实执行情况再新建邮件。"
+            except Exception as e:
+                emit("OpenCode", f"#{j['rowid']} 处理异常 · 原因：{reason(e)} · 将发送" + ("未提交" if state == "未提交" else "处理未知") + "说明", "ERROR")
+                if state == "未提交":
+                    result = "未提交：服务不可用或会话中断，请核实后新建邮件。"
+        change(
+            db, j, state=state, question=None, result=result, delivery="待投递", sid=sid
+        )
+        j = db.execute(
+            "SELECT rowid,* FROM jobs WHERE rowid=?", (j["rowid"],)
+        ).fetchone()
+    change(db, j, delivery="发送中")
+    subj = "Re: " + re.sub("^(Re: )+", "", j["subject"], flags=re.I)
+    all_outgoing = saved_attachments(db, j["rowid"], "sent")
+    outgoing = [a for a in all_outgoing if a["exists"]]
+    note = ""
+    if len(outgoing) != len(all_outgoing):
+        note = "附件未发送：发送副本已迁移或清除。"
+        emit("附件", f"#{j['rowid']} 部分已发送附件已迁移或清除，未随信发送", "WARN")
+    preview = brief((str(j["result"] or "").rstrip() + (" " + note if note else "")).strip(), 300)
+    try:
+        emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次 · 收件人 {j['owner']}", "INFO")
+        send(reply(j, outgoing, note))
+    except NotSent as e:
+        n = j["attempt"] + 1
+        wait = f"{60 * 2**n}秒后重试" if n < 6 else "停止重试"
+        emit(
+            "投递",
+            f"#{j['rowid']} 回复失败 · 是否回复：否 · 原因：{reason(e)} · 第 {n} 次 · {wait} · 收件人 {j['owner']} · 回复详情：{preview}",
+            "ERROR",
+        )
+        change(
+            db,
+            j,
+            delivery="待投递" if n < 6 else "投递失败",
+            attempt=n,
+            due=time.time() + 60 * 2**n,
+        )
+    except Exception as e:
+        emit(
+            "投递",
+            f"#{j['rowid']} 回复状态未知 · 是否回复：不确定 · 原因：{reason(e)} · 收件人 {j['owner']} · 请核对 SMTP 记录，不自动重发",
+            "ERROR",
+        )
+        change(db, j, delivery="投递未知")
+    else:
+        emit(
+            "投递",
+            f"#{j['rowid']} 回复成功 · 是否回复：是 · 收件人 {j['owner']} · 主题 {brief(subj, 100)} · 回复详情：{preview} · 全文见控制台",
+            "INFO",
+        )
+        change(db, j, delivery="SMTP已接收", result=None)
+    return True
+
+
+class ChannelError(RuntimeError):
+    """Controlled diagnostics only, never CLI output."""
+
+
+class ModelError(Exception):
+    pass
+
+
+class NotSent(Exception):
+    pass
+
+
+class Oversize(Exception):
+    def __init__(self, message, limit):
+        self.message = message
+        self.limit = limit
+
+
+class ServiceExit(RuntimeError):
+    def __init__(self, code):
+        self.code = int(code)
+
+
+class HttpFailure(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class API:
+    def __init__(self, c, password):
+        if not password:
+            raise ValueError("请设置 OpenCode 服务密码")
+        self.port = c["api_port"]
+        self.auth = (
+            "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+        )
+
+    def request(self, method, url, data=None):
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.port, timeout=600 if url.endswith("/message") else 20
+        )
+        try:
+            conn.request(
+                method,
+                url,
+                json.dumps(data) if data is not None else None,
+                {"Authorization": self.auth, "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            if not 200 <= r.status < 300:
+                raise HttpFailure(r.status)
+            return json.loads(r.read(8000000))
+        finally:
+            conn.close()
+
+    def check(self, mark=lambda step: None):
+        mark("服务健康及认证")
+        if not self.request("GET", "/global/health")["healthy"]:
+            raise RuntimeError("健康检查未就绪")
+        mark("健康通过，检查会话 API")
+        if not isinstance(self.request("GET", "/session/status"), dict):
+            raise RuntimeError("API版本不兼容")
+
+    def create(self):
+        sid = self.request("POST", "/session", {"title": "CodePost"})["id"]
+        if not re.fullmatch(r"ses_[a-zA-Z0-9_-]+", sid):
+            raise ValueError()
+        return sid
+
+    def ask(self, sid, text):
+        obj = self.request(
+            "POST",
+            "/session/" + sid + "/message",
+            {"parts": [{"type": "text", "text": text}]},
+        )
+        info = obj["info"]
+        if info["sessionID"] != sid or info["role"] != "assistant":
+            raise ValueError()
+        if info.get("error"):
+            raise ModelError()
+        ans = "\n".join(
+            x["text"]
+            for x in obj["parts"]
+            if x["type"] == "text" and not x.get("ignored") and not x.get("synthetic")
+        )
+        if not ans.strip() or info.get("finish") not in ("stop", "end_turn"):
+            raise ValueError()
+        return ans
+
+
+def inbox(c, pw, mark=lambda step: None):
+    mark("连接及证书验证 " + c["imap_mode"])
+    ctx = ssl.create_default_context()
+    args = (c["imap"], c["imap_port"])
+    if c["imap_mode"] == "TLS":
+        box = imaplib.IMAP4_SSL(*args, ssl_context=ctx, timeout=30)
+    else:
+        box = imaplib.IMAP4(*args, timeout=30)
+        box.starttls(ctx)
+    try:
+        mark("TLS 通过，验证登录")
+        box.login(c.get("login") or c["account"], pw)
+        mark("登录通过，打开 INBOX")
+        if box.select("INBOX", readonly=True)[0] != "OK":
+            raise RuntimeError()
+        return box
+    except Exception:
+        box.shutdown()
+        raise
+
+
+def smtp(c, pw, msg=None, mark=lambda step: None):
+    mark("连接及证书验证 " + c["smtp_mode"])
+    server = None
+    try:
+        ctx = ssl.create_default_context()
+        args = (c["smtp"], c["smtp_port"])
+        if c["smtp_mode"] == "TLS":
+            server = smtplib.SMTP_SSL(*args, timeout=30, context=ctx)
+        else:
+            server = smtplib.SMTP(*args, timeout=30)
+            server.starttls(context=ctx)
+        mark("TLS 通过，验证登录")
+        server.login(c.get("login") or c["account"], pw)
+    except Exception:
+        if server:
+            server.close()
+        raise NotSent() from None
+    try:
+        if msg:
+            server.send_message(msg, from_addr=c["account"], to_addrs=[str(msg["To"])])
+    except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+        raise NotSent() from None
+    finally:
+        server.close()
+
+
+def fetch_headers(box, uid):
+    status, data = box.uid("FETCH", uid, "(BODY.PEEK[HEADER])")
+    if status != "OK":
+        return None
+    for x in data:
+        if isinstance(x, tuple) and len(x[1]) <= 65536:
+            return message_from_bytes(x[1], policy=policy.default)
+
+
+def fetch(box, uid, c=None):
+    limit = fetch_bytes(c)
+    status, data = box.uid("FETCH", uid, f"(BODY.PEEK[]<0.{limit + 1}>)")
+    if status != "OK":
+        raise RuntimeError()
+    for x in data:
+        if isinstance(x, tuple):
+            raw = x[1]
+            if len(raw) > limit:
+                head = raw.split(b"\r\n\r\n", 1)[0]
+                msg = message_from_bytes(head + b"\r\n\r\n", policy=policy.default)
+                raise Oversize(msg, limit)
+            return message_from_bytes(raw, policy=policy.default)
+
+
+class UIDError(Exception):
+    pass
+
+
+def mailbox_ids(box, mark=lambda step: None, *, defer_search=False):
+    def number(value):
+        if isinstance(value, bytes) and re.fullmatch(rb'[0-9]{1,10}', value):
+            n = int(value)
+            if 0 < n <= 4294967295:
+                return n
+    keys = ('UIDVALIDITY', 'UIDNEXT')
+    ids = {}
+    for key in keys:
+        values = box.response(key)[1]
+        ids[key] = number(values[-1]) if values else None
+    missing = [k for k in keys if not ids[k]]
+    if missing:
+        mark('INBOX 缺少有效 ' + '、'.join(missing) + '，改查 STATUS')
+        try:
+            code, rows = box.status('INBOX', '(UIDVALIDITY UIDNEXT)')
+        except imaplib.IMAP4.error:
+            code, rows = 'NO', []
+        if code == 'OK':
+            for row in rows or []:
+                if not isinstance(row, bytes):
+                    continue
+                match = re.fullmatch(rb'"?INBOX"?\s+\(([^()]*)\)', row.strip(), re.I)
+                if not match:
+                    continue
+                parts = match[1].upper().split()
+                for name, raw in zip(parts[::2], parts[1::2]):
+                    if name in (b'UIDVALIDITY', b'UIDNEXT') and number(raw):
+                        key = name.decode('ascii')
+                        if key == 'UIDVALIDITY' and ids[key] and ids[key] != number(raw):
+                            raise UIDError('UIDVALIDITY 已变化，请重新检查')
+                        ids[key] = number(raw)
+        if ids['UIDVALIDITY'] and not ids['UIDNEXT']:
+            if defer_search:
+                return ids['UIDVALIDITY'], None
+            return ids['UIDVALIDITY'], search_start(box, mark) + 1
+        if not all(ids.values()):
+            raise UIDError('STATUS 未返回有效 ' + '、'.join(k for k in keys if not ids[k]) + '，未推进收件进度')
+    return ids['UIDVALIDITY'], ids['UIDNEXT']
+
+
+def search_start(box, mark):
+    mark('缺少 UIDNEXT，使用 UID SEARCH ALL 定位最新编号')
+    status, rows = box.uid('SEARCH', None, 'ALL')
+    if status != 'OK' or not rows or len(rows) != 1 or not isinstance(rows[0], bytes):
+        raise UIDError('UID SEARCH 失败，未推进收件进度')
+    if rows[0] == b'':
+        return 0
+    if not re.fullmatch(rb'[1-9][0-9]{0,9}(?: [1-9][0-9]{0,9})*', rows[0]):
+        raise UIDError('UID SEARCH 格式异常，未推进收件进度')
+    highest = max(map(int, rows[0].split()))
+    if highest >= 4294967295:
+        raise UIDError('UID 已达上限，未推进收件进度')
+    return highest
+
+
+def poll(db, c, pw, emit=lambda *args: None):
+    with inbox(c, pw) as box:
+        validity, next_uid = mailbox_ids(box, defer_search=True)
+        key = json.dumps([c["account"], c["imap"], validity])
+        row = db.execute("SELECT uid FROM cursor WHERE box=?", (key,)).fetchone()
+        if not row:
+            with db:
+                db.execute(
+                    "INSERT INTO cursor VALUES(?,?)",
+                    (key, next_uid - 1 if next_uid else search_start(box, lambda msg: emit('收件', msg, 'INFO'))),
+                )
+            return "已建立起点，仅收新信"
+        last = row[0]
+        status, data = box.uid("SEARCH", None, "UID", f"{last + 1}:*")
+        if status != "OK":
+            raise RuntimeError()
+        for uid in [u for u in data[0].split() if int(u) > last][:30]:
+            try:
+                m = fetch(box, uid, c)
+                if m:
+                    enqueue(db, m, c, emit)
+                else:
+                    emit("收件", "邮件已移除或无法读取，未回复", "WARN")
+            except Oversize as e:
+                reason = (
+                    f"邮件未处理：邮件或附件过大。当前附件上限为 {fmt_mb(mail_bytes(c))} MB，"
+                    f"整封邮件含编码读取上限约 {fmt_mb(e.limit)} MB。"
+                    "请压缩、拆分附件，或在设置中调高「附件上限」后重发。"
+                )
+                enqueue(db, e.message, c, emit, problem=reason)
+            except (
+                ValueError,
+                IndexError,
+                UnicodeError,
+                LookupError,
+                AttributeError,
+                RecursionError,
+            ):
+                emit("收件", "邮件解析异常 · 将回复处理提示", "WARN")
+                try:
+                    header = fetch_headers(box, uid)
+                    if header:
+                        enqueue(db, header, c, emit, problem="邮件未处理：邮件内容解析失败或格式异常，请改用纯文本、规范格式重发。")
+                except Exception:
+                    pass
+            with db:
+                db.execute("UPDATE cursor SET uid=? WHERE box=?", (int(uid), key))
+        return "正常"
+
+
+def retry(db, c, number):
+    validate(c)
+    with db:
+        return (
+            db.execute(
+                "UPDATE jobs SET delivery='待投递',attempt=0,due=0 WHERE rowid=? AND account=? AND delivery='投递失败' AND result IS NOT NULL",
+                (number, c["account"]),
+            ).rowcount
+            == 1
+        )

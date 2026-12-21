@@ -1,0 +1,413 @@
+import os, tempfile, time, threading, unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
+import desk, audit
+from test_post import C
+
+class Desktop(unittest.TestCase):
+    def test_exit_waits_for_worker(self):
+        with tempfile.TemporaryDirectory() as t:
+            stop=Path(t)/'stop'
+            self.assertFalse(desk.exit_ready(stop, False, False))
+            self.assertTrue(stop.exists())
+            self.assertFalse(desk.exit_ready(stop, True, True))
+            self.assertTrue(desk.exit_ready(stop, True, False))
+
+    def test_custom_key_help(self):
+        self.assertIn('[Mail] 测试',desk.help_text('key','[Mail]'))
+        self.assertIn('不能为空',desk.help_text('key',''))
+
+    def test_log(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder=Path(t)
+            audit.log(folder,'后台','已启动')
+            audit.log(folder,'IMAP','已连接')
+            text=desk.log_text(folder)
+            self.assertLess(text.index('已启动'),text.index('已连接'))
+
+    def test_after_clear(self):
+        old='\n'.join(f'line{i}' for i in range(5))
+        self.assertEqual(desk.after_clear(old, old+'\nnew'), 'new')
+        self.assertEqual(desk.after_clear(old, '\n'.join([f'line{i}' for i in range(2,5)]+['a','b'])), 'a\nb')
+        self.assertEqual(desk.after_clear(old, 'other\nnew'), 'other\nnew')
+        self.assertEqual(desk.after_clear(old, old), '')
+
+    def test_profile_and_history_settings(self):
+        with tempfile.TemporaryDirectory() as t:
+            base = Path(t)
+            profile = base / 'profile'
+            old = base / 'CodePost-0.7.0'
+            (old / 'data').mkdir(parents=True)
+            cfg = dict(C, workspace=str(base / 'work'), poll_seconds=47, mail_limit_mb=20)
+            old_cfg = dict(cfg, account='old@example.org', allow=['old@example.org'], key='[OLD]')
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
+                path = desk.save_profile(cfg)
+                self.assertEqual(path, profile / 'settings.json')
+                self.assertEqual(desk.load(path), cfg)
+                self.assertNotIn('password', path.read_text(encoding='utf8'))
+                desk.save(old / 'data' / 'settings.json', old_cfg)
+                self.assertEqual(desk.history_settings(old), old / 'data' / 'settings.json')
+                self.assertEqual(desk.history_settings(old / 'data'), old / 'data' / 'settings.json')
+                direct = base / 'settings.json'
+                desk.save(direct, old_cfg)
+                self.assertEqual(desk.history_settings(direct), direct)
+                with self.assertRaises(FileNotFoundError):
+                    desk.history_settings(base / 'missing')
+
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_gui(self):
+        import tkinter as tk
+        from tkinter import ttk
+        def walk(w):
+            yield w
+            for child in w.winfo_children():yield from walk(child)
+        with tempfile.TemporaryDirectory() as t:
+            folder=Path(t)/'data';folder.mkdir()
+            desk.save(folder/'settings.json',dict(C, workspace=str(Path(t)/'work')))
+            audit.log(folder,'设置','已保存')
+            def inspect(root):
+                root.update_idletasks();items=list(walk(root))
+                labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
+                self.assertIn('很惭愧，只做了一点微小的工作',labels)
+                self.assertIn('******',labels)
+                self.assertIn('选择程序',labels)
+                buttons={x.help_key:x for x in items if hasattr(x,'help_key')}
+                self.assertEqual(set(buttons),{'account','password','login','key','allow','imap','smtp','workspace','opencode_path','mail_limit_mb'})
+                for k,needle in [('key','[OC]'),('allow','每行一个'),('workspace','工程'),('opencode_path','opencode.exe')]:
+                    buttons[k].invoke();root.update_idletasks()
+                    popup=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
+                    self.assertIn(needle,' '.join(str(x.cget('text')) for x in walk(popup) if 'text' in x.keys()))
+                    popup.destroy()
+                self.assertEqual(desk.load(folder/'settings.json')['key'],C['key'])
+                self.assertIn('退出',labels)
+                self.assertFalse({'校验','历史记录','查看原文','重投失败件'} & labels.keys())
+                self.assertNotIn('检查连接',labels)
+                self.assertIn('收信间隔（秒）',labels)
+                self.assertIn('控制台',labels)
+                tabs=next(x for x in items if isinstance(x,ttk.Notebook))
+                style=ttk.Style(root)
+                positions=[]
+                for index in (1,0):
+                    tabs.select(index);root.update_idletasks()
+                    self.assertEqual(tabs.index('current'),index)
+                    pad=root.tk.splitlist(style.lookup('TNotebook.Tab','padding',('selected',)))
+                    self.assertGreater(root.winfo_pixels(pad[3]),root.winfo_pixels(pad[1]))
+                    self.assertGreater(root.winfo_pixels(root.tk.splitlist(style.lookup('TNotebook.Tab','expand',('selected',)))[1]),0)
+                    positions.append((tabs.winfo_height(),labels['保存设置'].winfo_y()))
+                    def top(i,part):
+                        mid=next(x for x in range(tabs.winfo_width()) if tabs.identify(x,20)=='label' and tabs.index(f'@{x},20')==i)
+                        return next(y for y in range(tabs.winfo_height()) if tabs.identify(mid,y)==part)
+                    for part in ('tab','label'):
+                        self.assertLess(top(index,part),top(1-index,part))
+                self.assertEqual(positions[0],positions[1])
+                self.assertIn('诊断中心',labels)
+                labels['保存设置'].invoke()
+                with patch('post.smtp') as smtp, patch('tkinter.messagebox.askyesno',return_value=False) as prompt:
+                    labels['诊断中心'].invoke();root.update_idletasks()
+                    diag=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
+                    actions={str(w.cget('text')):w for w in walk(diag) if isinstance(w,ttk.Button)}
+                    self.assertIn('连接检查',actions)
+                    self.assertTrue(actions['校验回复'].instate(['disabled']))
+                    self.assertTrue(actions['全链路测试'].instate(['disabled']))
+                    address=next(w for w in walk(diag) if isinstance(w,tk.Listbox))
+                    self.assertFalse(address.curselection())
+                    address.selection_set(0)
+                    actions['通信测试'].invoke()
+                    self.assertIn(C['allow'][0],str(prompt.call_args))
+                    self.assertNotIn(C['allow'][1],str(prompt.call_args))
+                    smtp.assert_not_called()
+                    prompt.return_value=True
+                    with patch('post.inbox') as inbox:
+                        actions['通信测试'].invoke()
+                        self.assertTrue(actions['通信测试'].instate(['disabled']))
+                        root.after(650,root.quit);root.tk.mainloop()
+                        smtp.assert_called_once();inbox.assert_not_called()
+                        self.assertFalse(actions['通信测试'].instate(['disabled']))
+                        self.assertFalse(actions['校验回复'].instate(['disabled']))
+                        self.assertIn('待校验',address.get(0))
+                        inbox.return_value.__enter__.return_value.uid.return_value=('OK',[b''])
+                        actions['校验回复'].invoke()
+                        root.after(650,root.quit);root.tk.mainloop()
+                        inbox.assert_called_once();smtp.assert_called_once()
+                    actions['关闭'].invoke()
+                self.assertTrue(labels['停止'].instate(['disabled']))
+                self.assertNotIn('/', root.title())
+                self.assertIn('CodePost 飞笺',root.title())
+                self.assertIn('CodePost 飞笺',labels)
+                self.assertIn('  1.0.1', labels)
+                box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
+                self.assertEqual(box.get(),'')
+                log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
+                before=log.get('1.0','end');self.assertIn('已保存',before)
+                log.insert('end','bad');self.assertEqual(log.get('1.0','end'),before)
+                labels['保存设置'].invoke();cred.assert_any_call(C['account'],'')
+                box.insert(0,'abc');labels['保存设置'].invoke();cred.assert_any_call(C['account'],'abc')
+                self.assertEqual(box.get(),'');self.assertTrue(labels['******'].place_info())
+                self.assertLess(abs(root.winfo_x()+root.winfo_width()/2-root.winfo_screenwidth()/2),60)
+                print('Window',root.winfo_geometry(),'screen',root.winfo_screenwidth(),root.winfo_screenheight())
+                self.assertIn('清屏',labels)
+                before_clear=log.get('1.0','end')
+                self.assertIn('已保存',before_clear)
+                labels['清屏'].invoke()
+                cleared=log.get('1.0','end')
+                self.assertIn('已清屏',cleared)
+                self.assertNotIn('已保存',cleared)
+                self.assertIn('已保存',audit.log_path(folder).read_text(encoding='utf8'))
+                audit.log(folder,'后台','清屏后的新日志')
+                root.after(800,root.quit);root.tk.mainloop()
+                after=log.get('1.0','end')
+                self.assertIn('清屏后的新日志',after)
+                self.assertNotIn('已保存',after)
+                self.assertFalse((folder/'stop').exists())
+                root.tk.call(root.protocol('WM_DELETE_WINDOW'));self.assertEqual(root.state(),'withdrawn')
+                self.assertFalse((folder/'stop').exists())
+                tray.events.append('show');root.after(450,root.quit);root.tk.mainloop()
+                self.assertNotEqual(root.state(),'withdrawn')
+                labels['退出'].invoke();root.update_idletasks()
+                self.assertTrue((folder/'stop').exists())
+            tray=Mock();tray.events=[];tray.available=True;tray.secondary=False
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True),patch('desk.snapshot',return_value=True):
+                desk.gui()
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_log_layout_and_required_key(self):
+        import tkinter as tk
+        from tkinter import ttk
+        def walk(w):
+            yield w
+            for child in w.winfo_children():
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / 'data'; folder.mkdir()
+            desk.save(folder / 'settings.json', dict(C, workspace=str(Path(t) / 'work')))
+            audit.log(folder, '设置', '初始日志')
+            def inspect(root):
+                root.update_idletasks()
+                items = list(walk(root))
+                labels = {str(x.cget('text')): x for x in items if 'text' in x.keys()}
+                key_entry = next(x for x in items if isinstance(x, ttk.Entry) and x.get() == C['key'])
+                key_entry.delete(0, 'end')
+                labels['保存设置'].invoke()
+                root.update_idletasks()
+                self.assertEqual(desk.load(folder / 'settings.json')['key'], C['key'])
+                self.assertIn('主题标记', desk.log_text(folder))
+                with patch.object(desk.subprocess, 'Popen') as popen:
+                    labels['启动'].invoke()
+                    root.update_idletasks()
+                    popen.assert_not_called()
+                key_entry.insert(0, C['key'])
+                labels['保存设置'].invoke()
+                root.update_idletasks()
+                log = next(x for x in items if isinstance(x, tk.Text) and str(x.cget('state')) == 'disabled')
+                controls = [labels[k] for k in ('保存设置', '诊断中心', '控制台', '查看日志', '清屏', '失败件列表', '退出', '停止', '启动')]
+                self.assertEqual(len({str(b.master) for b in controls}), 1)
+                self.assertGreater(log.winfo_rooty(), max(b.winfo_rooty() for b in controls))
+                initial_h = root.winfo_height()
+                for i in range(25):
+                    audit.log(folder, '后台', f'增长日志-{i}')
+                root.after(800, root.quit); root.tk.mainloop()
+                grown_h = root.winfo_height()
+                cap = root.winfo_screenheight() - 90
+                self.assertGreater(grown_h, initial_h)
+                self.assertLessEqual(grown_h, cap)
+                for i in range(100):
+                    audit.log(folder, '后台', f'封顶日志-{i}')
+                root.after(800, root.quit); root.tk.mainloop()
+                self.assertEqual(root.winfo_height(), grown_h)
+                labels['清屏'].invoke()
+                root.update_idletasks()
+                shown = log.get('1.0', 'end')
+                self.assertIn('已清屏', shown)
+                self.assertNotIn('增长日志', shown)
+                self.assertIn('增长日志-0', audit.log_path(folder).read_text(encoding='utf8'))
+                audit.log(folder, '后台', '清屏后的新日志')
+                root.after(800, root.quit); root.tk.mainloop()
+                shown = log.get('1.0', 'end')
+                self.assertIn('清屏后的新日志', shown)
+                self.assertNotIn('增长日志-0', shown)
+                self.assertNotIn('封顶日志', shown)
+            tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
+                 patch('desk.snapshot', return_value=True):
+                desk.gui()
+
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_upgrade_profile_and_history_gui(self):
+        import tkinter as tk
+        from tkinter import ttk
+        def walk(w):
+            yield w
+            for child in w.winfo_children():
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as t:
+            base = Path(t)
+            folder = base / 'data'
+            folder.mkdir()
+            profile = base / 'profile'
+            old = base / 'CodePost-0.7.0'
+            (old / 'data').mkdir(parents=True)
+            shared_cfg = dict(C, key='[NEW]', workspace=str(base / 'work-new'), poll_seconds=47, mail_limit_mb=20)
+            old_cfg = dict(C, account='old@example.org', allow=['old@example.org'], key='[OLD]',
+                           workspace=str(base / 'work-old'), poll_seconds=61, mail_limit_mb=20)
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
+                desk.save_profile(shared_cfg)
+                desk.save(old / 'data' / 'settings.json', old_cfg)
+                def inspect(root):
+                    root.update_idletasks()
+                    items = list(walk(root))
+                    labels = {str(x.cget('text')): x for x in items if 'text' in x.keys()}
+                    self.assertIn('从历史版本加载', labels)
+                    entries = {x.get() for x in items if isinstance(x, ttk.Entry)}
+                    self.assertIn('[NEW]', entries)
+                    self.assertIn('bot@example.org', entries)
+                    texts = []
+                    for w in items:
+                        if 'textvariable' in w.keys():
+                            var = str(w.cget('textvariable'))
+                            if var:
+                                texts.append(str(root.getvar(var)))
+                    self.assertIn('已载入上次保存的配置', '\n'.join(texts))
+                    with patch('tkinter.filedialog.askdirectory', return_value=str(old)):
+                        labels['从历史版本加载'].invoke()
+                    root.update_idletasks()
+                    entries = {x.get() for x in items if isinstance(x, ttk.Entry)}
+                    self.assertIn('[OLD]', entries)
+                    self.assertIn('old@example.org', entries)
+                    self.assertIn('已从历史版本加载配置', '\n'.join(
+                        str(root.getvar(str(x.cget('textvariable'))))
+                        for x in items if 'textvariable' in x.keys() and str(x.cget('textvariable'))))
+                    pw = next(x for x in items if isinstance(x, ttk.Entry) and str(x.cget('show')) == '*')
+                    self.assertEqual(pw.get(), '')
+                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), old_cfg)
+                    labels['保存设置'].invoke()
+                    root.update_idletasks()
+                    saved = desk.load(folder / 'settings.json')
+                    self.assertEqual(saved['key'], '[OLD]')
+                    self.assertEqual(saved['account'], 'old@example.org')
+                    self.assertEqual(saved['allow'], ['old@example.org'])
+                    self.assertEqual(saved['poll_seconds'], 61)
+                    self.assertEqual(saved['workspace'], old_cfg['workspace'])
+                    self.assertEqual(saved, desk.load(profile / 'settings.json'))
+                tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
+                with patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
+                     patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
+                     patch('desk.snapshot', return_value=True):
+                    desk.gui()
+
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_diagnostics_lanes_independent(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import diagnostics
+        def walk(w):
+            yield w
+            for child in w.winfo_children():
+                yield from walk(child)
+        mail_started = threading.Event(); conn_started = threading.Event(); full_started = threading.Event()
+        mail_release = threading.Event(); conn_release = threading.Event(); full_release = threading.Event()
+        def fake_conn(c, pw, api, emit):
+            emit('IMAP', '通过', 'INFO')
+            conn_started.set(); conn_release.wait(5)
+        def fake_run(c, pw, targets, full, service, emit, cancel, store=None):
+            if full:
+                emit('全链路', '测试开始', 'INFO')
+                full_started.set(); full_release.wait(5)
+            else:
+                emit('通信', '测试开始', 'INFO')
+                mail_started.set(); mail_release.wait(5)
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / 'data'; folder.mkdir()
+            cfg = dict(C, allow=[C['account'], C['allow'][0]], workspace=str(Path(t) / 'work'))
+            desk.save(folder / 'settings.json', cfg)
+            def inspect(root):
+                root.update_idletasks()
+                labels = {str(x.cget('text')): x for x in walk(root) if 'text' in x.keys()}
+                labels['保存设置'].invoke(); root.update_idletasks()
+                labels['诊断中心'].invoke(); root.update_idletasks()
+                win = next(x for x in root.winfo_children() if isinstance(x, tk.Toplevel))
+                actions = {str(w.cget('text')): w for w in walk(win) if isinstance(w, ttk.Button)}
+                address = next(w for w in walk(win) if isinstance(w, tk.Listbox))
+                address.selection_set(1)
+                actions['通信测试'].invoke()
+                self.assertTrue(mail_started.wait(2))
+                self.assertTrue(actions['通信测试'].instate(['disabled']))
+                self.assertFalse(actions['连接检查'].instate(['disabled']))
+                self.assertFalse(actions['全链路测试'].instate(['disabled']))
+                self.assertTrue(actions['取消等待（邮箱）'].instate(['!disabled']))
+                self.assertTrue(actions['取消等待（全链路）'].instate(['disabled']))
+                actions['连接检查'].invoke()
+                self.assertTrue(conn_started.wait(2))
+                self.assertTrue(actions['连接检查'].instate(['disabled']))
+                self.assertFalse(actions['全链路测试'].instate(['disabled']))
+                actions['全链路测试'].invoke()
+                self.assertTrue(full_started.wait(2))
+                self.assertTrue(actions['全链路测试'].instate(['disabled']))
+                self.assertTrue(actions['取消等待（全链路）'].instate(['!disabled']))
+                self.assertTrue(actions['关闭'].instate(['disabled']))
+                for lane in ('mail', 'conn', 'full'):
+                    self.assertTrue(win.lane_status[lane].get().startswith('执行中'))
+                mail_release.set(); conn_release.set(); full_release.set()
+                deadline = time.time() + 3
+                while time.time() < deadline:
+                    root.update()
+                    if not actions['关闭'].instate(['disabled']):
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(actions['关闭'].instate(['disabled']))
+                self.assertFalse(actions['连接检查'].instate(['disabled']))
+                self.assertFalse(actions['通信测试'].instate(['disabled']))
+                self.assertFalse(actions['全链路测试'].instate(['disabled']))
+                for lane in ('mail', 'conn', 'full'):
+                    self.assertFalse(win.lane_status[lane].get().startswith('执行中'))
+                actions['关闭'].invoke()
+            tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
+                 patch('desk.snapshot', return_value=True), patch('desk.checks.run', side_effect=fake_conn), \
+                 patch.object(diagnostics, 'run', side_effect=fake_run), patch.object(desk, 'service'), \
+                 patch('tkinter.messagebox.askyesno', return_value=True):
+                try:
+                    desk.gui()
+                finally:
+                    mail_release.set(); conn_release.set(); full_release.set()
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_capacity_pause_prompt(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from contextlib import contextmanager
+        @contextmanager
+        def held_lock():
+            yield False
+        def walk(w):
+            yield w
+            for child in w.winfo_children():
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / 'data'; folder.mkdir()
+            desk.save(folder / 'settings.json', dict(C, workspace=str(Path(t) / 'work')))
+            (folder / 'status.txt').write_text(
+                'PID 1 · 暂停收信 · 主库 queue.db 达到 512 MiB 容量阈值（当前 512.0 MiB）；请点「停止」后备份整个 data，按使用手册第 7 节处理，不要删除 queue.db',
+                encoding='utf8')
+            def inspect(root):
+                root.update_idletasks()
+                texts = []
+                for w in walk(root):
+                    if 'text' in w.keys():
+                        texts.append(str(w.cget('text')))
+                    if 'textvariable' in w.keys():
+                        var = str(w.cget('textvariable'))
+                        if var:
+                            texts.append(str(root.getvar(var)))
+                joined = '\n'.join(texts)
+                self.assertIn('收信暂停', joined)
+                self.assertIn('备份整个 data', joined)
+                self.assertIn('不要删除 queue.db', joined)
+                buttons = {str(w.cget('text')): w for w in walk(root) if isinstance(w, ttk.Button)}
+                self.assertTrue(buttons['停止'].instate(['!disabled']))
+                self.assertIn('收信暂停', buttons)
+                self.assertTrue(buttons['收信暂停'].instate(['disabled']))
+            tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
+                 patch('desk.snapshot', return_value=True), patch.object(desk, 'lock', held_lock):
+                desk.gui()
