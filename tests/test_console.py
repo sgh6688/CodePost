@@ -116,6 +116,9 @@ class Console(unittest.TestCase):
             job = next(j for j in data["intakes"] if j["job"] == jid)
             self.assertEqual(job["attachments"][0]["filename"], "审计.bin")
             self.assertTrue(job["attachments"][0]["available"])
+            self.assertTrue(job["attachments"][0]["path"].endswith("审计.bin"))
+            self.assertTrue(job["attachments"][0]["url"].startswith("file://"))
+            self.assertTrue(job["attachments"][0]["folder_url"].startswith("file://"))
             shutil.rmtree(home / "attachments")
             page = audit.publish_console(home)
             data = json.loads(page.read_text(encoding="utf8").split("id=data>")[1].split("</script>")[0])
@@ -136,6 +139,9 @@ class Console(unittest.TestCase):
         self.assertEqual(PAGE.count(base64.b64encode(icon.read_bytes()).decode()), 2)
         self.assertIn('<b>CodePost 飞笺</b>', PAGE)
         self.assertIn('<span class="slogan">很惭愧，只做了一点微小的工作</span>', PAGE)
+        self.assertIn('id="t-stats"', PAGE)
+        self.assertIn('id="homeStats"', PAGE)
+        self.assertNotIn("location.href='tasks.html'", PAGE)
 
     def test_render_failure_preserves_previous_snapshot(self):
         from unittest.mock import patch
@@ -199,6 +205,7 @@ class Ledger(unittest.TestCase):
                 tasks = self.payload(home.parent / 'console' / 'tasks.html')
                 self.assertEqual(tasks['page_kind'], 'tasks')
                 self.assertEqual(len(tasks['jobs']), 2)
+                self.assertEqual(len(data['jobs']), 2)
             dash = audit.publish(home)
             dd = self.payload(dash)
             self.assertEqual(dd['page_kind'], 'dashboard')

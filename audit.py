@@ -143,6 +143,17 @@ def _event_rows(db, jobs, intakes, attachments_root):
                 stored = item.get('stored') or ''
                 path = (attachments_root / stored) if stored else None
                 item['available'] = bool(path and path.is_file())
+                item['path'] = ''
+                item['url'] = ''
+                item['folder_url'] = ''
+                if path:
+                    try:
+                        resolved = path.resolve()
+                        item['path'] = str(resolved)
+                        item['url'] = resolved.as_uri()
+                        item['folder_url'] = resolved.parent.as_uri()
+                    except (OSError, ValueError):
+                        item['path'] = str(path)
                 attachments.append(item)
     if intakes and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_events'").fetchone():
         qs = ','.join('?' * len(intakes))
@@ -377,39 +388,31 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             atomic(first, PAGE.replace('@@DATA@@', data))
             return first
 
-        # Full console: build intake ledger pages (records*.html) first.
+        def embed(obj):
+            return (json.dumps(obj, ensure_ascii=False).replace('<', r'\u003c')
+                    .replace('>', r'\u003e').replace('&', r'\u0026'))
+
+        # Unified console pages: each page carries both ledgers so tab
+        # switches stay in-page (no reload, no scroll jump).
         per_page = PAGE_JOBS
         page_no, offset = 1, 0
         previous = None
         while True:
-            items, timeline, intake_events = intake_page(per_page, offset)
-            has_more = len(items) == per_page
+            intakes, intake_timeline, intake_events = intake_page(per_page, offset)
+            items, job_timeline = task_page(per_page, offset)
+            has_more = len(intakes) == per_page or len(items) == per_page
             name = 'records.html' if page_no == 1 else f'records-{page_no}.html'
             page_path = console / name
             older = f'records-{page_no + 1}.html' if has_more else None
-            payload.update(page_kind='records', intakes=items, jobs=[], events=timeline,
+            seen = {e['seq'] for e in job_timeline}
+            timeline = job_timeline + [e for e in intake_timeline if e['seq'] not in seen]
+            payload.update(page_kind='records', intakes=intakes, jobs=items, events=timeline,
                            intake_events=intake_events, more=has_more, older=older, newer=previous)
-            data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
-                    .replace('>', r'\u003e').replace('&', r'\u0026'))
-            atomic(page_path, PAGE.replace('@@DATA@@', data))
-            if not has_more:
-                break
-            previous, offset, page_no = name, offset + per_page, page_no + 1
-
-        # Task pages (tasks*.html) group conversation turns separately.
-        page_no, offset = 1, 0
-        previous = None
-        while True:
-            items, timeline = task_page(per_page, offset)
-            has_more = len(items) == per_page
-            name = 'tasks.html' if page_no == 1 else f'tasks-{page_no}.html'
-            page_path = console / name
-            older = f'tasks-{page_no + 1}.html' if has_more else None
-            payload.update(page_kind='tasks', intakes=[], jobs=items, events=timeline,
-                           intake_events=[], more=has_more, older=older, newer=previous)
-            data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
-                    .replace('>', r'\u003e').replace('&', r'\u0026'))
-            atomic(page_path, PAGE.replace('@@DATA@@', data))
+            atomic(page_path, PAGE.replace('@@DATA@@', embed(payload)))
+            if page_no == 1:
+                # 兼容入口：同样的数据，默认选中「会话任务」
+                atomic(console / 'tasks.html',
+                       PAGE.replace('@@DATA@@', embed(dict(payload, page_kind='tasks'))))
             if not has_more:
                 break
             previous, offset, page_no = name, offset + per_page, page_no + 1

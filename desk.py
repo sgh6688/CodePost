@@ -395,7 +395,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.1.0")
+    root.title("CodePost 飞笺    1.2.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -508,13 +508,15 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.1.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.2.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
     light.pack(side='left')
     detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background='#e1edf6',fg='#153954',wraplength=620)
     detail.pack(side='left',fill='x',expand=True,padx=10)
+    bar = ttk.Frame(base)
+    bar.pack(fill='x', pady=(0, 8))
     tabs = ttk.Notebook(base)
     # Clam supplies a selected-state padding map which overrides configure().
     style.configure('TNotebook',tabmargins=(0,'2p',0,0))
@@ -1189,20 +1191,37 @@ def gui():
         if '允许通信' in text:
             users.focus_set()
 
-    bar = ttk.Frame(base)
-    bar.pack(fill='x',pady=(10,4))
-    buttons = {}
-    for key,label in [('保存','保存设置'),('历史','从历史版本加载'),('诊断中心','诊断中心'),('安全中心','安全中心'),('停止','停止'),('启动','启动')]:
-        options = dict(text=label, style='Start.TButton' if key == '启动' else 'TButton',
-                       command=lambda cmd=key: action(cmd))
-        options['width'] = 8 if key in ('启动', '停止') else 0
-        button = buttons[key] = ttk.Button(bar, **options)
-        button.pack(side='right' if key in ('启动','停止') else 'left',padx=3)
+    style.configure('Link.TButton', padding=(3,0), borderwidth=0, background='#f1f5f9', foreground='#0b5ec2')
+    style.map('Link.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
-    console_button=ttk.Button(bar,text='控制台',width=0,command=lambda:action('管理平台'))
-    console_button.pack(side='left',padx=3)
-    ttk.Button(bar,text='查看日志',width=0,command=lambda:action('查看日志')).pack(side='left',padx=3)
-    ttk.Button(bar,text='清屏',width=0,command=lambda:clear_log()).pack(side='left',padx=3)
+    buttons = {}
+    buttons['保存设置'] = ttk.Button(bar, text='保存设置', command=lambda: action('保存'))
+    buttons['保存设置'].pack(side='left')
+    console_button = ttk.Button(bar, text='控制台', command=lambda: action('管理平台'))
+    console_button.pack(side='left', padx=(8, 0))
+    more = ttk.Menubutton(bar, text='更多 ▾')
+    more.pack(side='left', padx=(8, 0))
+    more_menu = tk.Menu(more, tearoff=False, font=normal)
+    more_items = {}
+    def add_more(label, command):
+        index = more_menu.index('end')
+        index = 0 if index is None else index + 1
+        more_menu.add_command(label=label, command=command)
+        more_items[label] = index
+    add_more('诊断中心', lambda: action('诊断中心'))
+    add_more('安全中心', lambda: action('安全中心'))
+    more_menu.add_separator()
+    add_more('从历史版本加载', lambda: action('历史'))
+    add_more('失败件重投…', lambda: failed_list())
+    more_menu.add_separator()
+    add_more('退出', lambda: request_exit())
+    more.configure(menu=more_menu)
+    more.menu_widget = more_menu
+    more.menu_items = more_items
+    buttons['停止'] = ttk.Button(bar, text='停止', width=8, command=lambda: action('停止'))
+    buttons['停止'].pack(side='right')
+    buttons['启动'] = ttk.Button(bar, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
+    buttons['启动'].pack(side='right', padx=(0, 8))
     note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground='#315674')
     note.pack(fill='x',pady=(1,6))
 
@@ -1245,7 +1264,6 @@ def gui():
             except (OSError,sqlite3.Error,ValueError):
                 messagebox.showerror('未重投','请核对授权、任务状态与数据库是否可用。',parent=win)
         ttk.Button(win,text='重投选中邮件',command=retry_selected).pack(pady=8)
-    ttk.Button(bar,text='失败件列表',width=0,command=failed_list).pack(side='left',padx=3)
     from tkinter.scrolledtext import ScrolledText
 
     def restore():
@@ -1300,11 +1318,13 @@ def gui():
                 menu.tk_popup(x,y)
         root.after(150,events)
     events()
-    ttk.Button(bar,text='退出',width=0,command=request_exit).pack(side='right',padx=3)
     usage=tk.StringVar()
-    row=ttk.Frame(base);row.pack(fill='x',pady=(6,0))
-    ttk.Label(row,text='运行日志  ·  只读，可选中复制',foreground='#426079').pack(side='left')
-    ttk.Label(row,textvariable=usage,foreground='#426079').pack(side='right')
+    row=ttk.Frame(base);row.pack(fill='x',pady=(8,2))
+    ttk.Label(row,text='运行日志',font=(face,10,'bold'),foreground='#31506b').pack(side='left')
+    ttk.Label(row,text='· 只读，可选中复制',foreground='#6a8299').pack(side='left',padx=(6,0))
+    ttk.Button(row,text='打开日志文件',style='Link.TButton',command=lambda:action('查看日志')).pack(side='left',padx=(12,0))
+    ttk.Button(row,text='清屏',style='Link.TButton',command=lambda:clear_log()).pack(side='left',padx=(2,0))
+    ttk.Label(row,textvariable=usage,foreground='#6a8299').pack(side='right')
     history = ScrolledText(base,height=7,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
     history.pack(fill='both',expand=True,pady=4)
 
@@ -1444,6 +1464,8 @@ def gui():
         for key,button in buttons.items():
             enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
             button.state(['!disabled'] if enabled else ['disabled'])
+        for item in ('诊断中心','安全中心','从历史版本加载'):
+            more_menu.entryconfigure(more_items[item], state='disabled' if locked else 'normal')
         buttons['启动'].configure(text=label)
         bad = '失败' in raw or '暂停' in raw or '异常' in raw
         title = '正在检查' if busy else ('未运行' if label=='启动' else '启动失败' if label=='重新启动' else label)
