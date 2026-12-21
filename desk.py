@@ -73,7 +73,7 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply".split()
 
 
 def save(path, c):
@@ -162,6 +162,10 @@ def credential(name, value=""):
 
     lib = ct.WinDLL("Advapi32", use_last_error=True)
     target = "CodePost/" + name
+    if value is None:
+        if not lib.CredDeleteW(ct.c_wchar_p(target), 1, 0) and ct.get_last_error() != 1168:
+            raise OSError('凭据清除失败')
+        return
     if value:
         raw = value.encode("utf-16-le")
         buf = ct.create_string_buffer(raw)
@@ -395,7 +399,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.2.3")
+    root.title("CodePost 飞笺    1.3.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -416,6 +420,7 @@ def gui():
         guard_words="",
         guard_prompt=guard.DEFAULT_PROMPT,
         rate_limit_pm=p.RATE_PM,
+        encrypt_reply="否",
     )
     startup_msg = "先保存设置，再启动。启动会自动检查连接；其他测试请打开诊断中心。"
     if cfg.exists():
@@ -436,7 +441,7 @@ def gui():
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
                 )
     v = {}
-    for key in ("guard_words", "guard_prompt", "rate_limit_pm"):
+    for key in ("guard_words", "guard_prompt", "rate_limit_pm", "encrypt_reply"):
         v[key] = tk.StringVar(value=str(defaults.get(key, "")))
     msg = tk.StringVar(value=startup_msg)
     state = tk.StringVar()
@@ -508,7 +513,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.2.3',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.3.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -574,6 +579,7 @@ def gui():
         nonlocal saved_for
         values = dict(defaults)
         values.update(c)
+        values["encrypt_reply"] = c.get("encrypt_reply", "否")
         for key, var in v.items():
             if key != "password":
                 var.set(str(values.get(key, "")))
@@ -1022,13 +1028,18 @@ def gui():
         record("设置", "从历史版本加载配置（不含密码）")
         msg.set("已从历史版本加载配置（不含密码）；请核对后点「保存设置」。")
 
-    def save_settings():
+    def save_settings(zip_key="", clear_key=False):
         c = form()
         summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
         with lock() as free:
             if not free:
                 raise ValueError("请先停止后台，再保存")
             credential(c["account"], v["password"].get())
+            if zip_key and clear_key:
+                raise ValueError('请勿同时填写新口令和勾选清除')
+            if zip_key or clear_key:
+                credential('zip/default/' + c['account'], None if clear_key else zip_key)
+                record('设置', '邮件默认口令已清除' if clear_key else '邮件默认口令已更新', 'INFO')
             try:
                 old = load(cfg) if cfg.exists() else {}
             except (ValueError, TypeError, KeyError):
@@ -1118,6 +1129,32 @@ def gui():
         ttk.Entry(row, textvariable=draft_rate, width=6).pack(side='left', padx=6)
         ttk.Label(row, text='封（1–120）；超出时同一窗口只回一封提醒。').pack(side='left')
 
+        crypto = ttk.LabelFrame(sections, text='④ 邮件加密', padding=12)
+        sections.add(crypto, text='邮件加密')
+        draft_mode = tk.StringVar(win, value=v['encrypt_reply'].get())
+        draft_key = tk.StringVar(win)
+        clear_key = tk.BooleanVar(win)
+        ttk.Checkbutton(crypto, text='普通来信也默认加密回信（正文和附件放入 AES-256 ZIP）',
+                        variable=draft_mode, onvalue='是', offvalue='否').pack(anchor='w', pady=6)
+        key_row = ttk.Frame(crypto)
+        key_row.pack(anchor='w', pady=8)
+        ttk.Label(key_row, text='默认口令').pack(side='left')
+        ttk.Entry(key_row, textvariable=draft_key, show='*', width=28).pack(side='left', padx=8)
+        ttk.Checkbutton(key_row, text='清除已存口令', variable=clear_key).pack(side='left')
+        import sealed
+        def key_status():
+            return '已设置' if sealed.default_key(v['account'].get().strip()) else '未设置'
+        key_label = ttk.Label(crypto, text='当前邮箱：' + key_status() + '。留空沿用，仅保存在 Windows 凭据管理器。')
+        key_label.pack(anchor='w')
+        try:
+            import pyzipper
+            provider = '加密组件可用'
+        except (ImportError, OSError):
+            provider = '加密组件不可用：请确认使用 x64 Python 并完整解压正式发布包。'
+        for hint in (provider, '收到加密 ZIP 自动解压并默认加密回复。正文单独写「回信加密：是」或「回信加密：否」可指定本次方式。',
+                     '单独一行「口令：临时口令」优先于默认口令。邮件中口令可见，建议事先约定默认口令。标题与本地归档不加密。'):
+            ttk.Label(crypto, text=hint, wraplength=620, justify='left').pack(anchor='w', pady=(10, 0))
+
         foot = ttk.Frame(frame)
         foot.pack(fill='x', pady=(10, 0))
         status = ttk.Label(foot, text='', foreground='#426079')
@@ -1127,12 +1164,16 @@ def gui():
             win.destroy()
 
         def do_save():
-            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm')}
+            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply')}
+            v['encrypt_reply'].set(draft_mode.get())
             v['rate_limit_pm'].set(draft_rate.get())
             v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))
             v['guard_prompt'].set(prompt_text.get('1.0', 'end-1c'))
             try:
-                save_settings()
+                save_settings(draft_key.get().strip(), clear_key.get())
+                draft_key.set('')
+                clear_key.set(False)
+                key_label.config(text='当前邮箱：' + key_status() + '。留空沿用，仅保存在 Windows 凭据管理器。')
             except ValueError as e:
                 for k,value in prior.items(): v[k].set(value)
                 status.config(text='未保存 · ' + str(e))

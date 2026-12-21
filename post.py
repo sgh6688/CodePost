@@ -16,6 +16,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 
 import guard
+import sealed
 
 ADDRESS = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
 MID = r"<[^<>\s@]+@[^<>\s@]+>"
@@ -103,6 +104,8 @@ def validate(c):
     limit = c.get("mail_limit_mb", MAIL_MB)
     if type(limit) is not int or not 1 <= limit <= MAX_MAIL_MB:
         raise ValueError(f"附件上限：请填写 1–{MAX_MAIL_MB} 之间的整数（MB）")
+    if c.get("encrypt_reply", "否") not in ("是", "否"):
+        raise ValueError("回信加密：请选择是或否")
     rate = c.get("rate_limit_pm", RATE_PM)
     if type(rate) is not int or not 1 <= rate <= MAX_RATE_PM:
         raise ValueError(f"发件人限流：请填写 1–{MAX_RATE_PM} 之间的整数（封/分钟）")
@@ -376,6 +379,7 @@ def open_db(path):
     db.executescript("""
     PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS jobs(account,owner,mid,parent,subject,question,sid,result,state,delivery,rid,attempt DEFAULT 0,due DEFAULT 0, UNIQUE(account,owner,mid));
+    CREATE TABLE IF NOT EXISTS envelopes(job INTEGER PRIMARY KEY, encrypted INTEGER, waiting INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS cursor(box PRIMARY KEY,uid);
     CREATE TABLE IF NOT EXISTS archive(job INTEGER PRIMARY KEY,question TEXT,answer TEXT,received TEXT);
     CREATE TABLE IF NOT EXISTS timeline(seq INTEGER PRIMARY KEY,job INTEGER,stamp TEXT,stage TEXT,attempt INTEGER);
@@ -522,6 +526,19 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         q = None if problem else body(m)
     except (ValueError, LookupError):
         q = None
+    q, supplied, mode = sealed.controls(q)
+    pending = db.execute(
+        "SELECT j.rowid AS id,j.owner,j.question,j.parent,e.encrypted,e.consumed FROM jobs j "
+        "JOIN envelopes e ON e.job=j.rowid WHERE j.account=? AND j.rid=? AND e.waiting=1",
+        (c['account'], parent),
+    ).fetchone() if parent else None
+    if pending:
+        if pending['owner'] != a:
+            emit('收件', '补口令邮件发件人与原任务不匹配，忽略', 'WARN')
+            return
+        if not supplied and q and len(q.strip().splitlines()) == 1:
+            supplied = q.strip()
+        q = None  # never log a password reply, even when malformed or rate limited
     meta = meta or {}
     with db:
         cur = db.execute(
@@ -566,11 +583,16 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             _rate_notice(db, c, iid, a, subject, mid, rid, send_notice, emit)
         return
 
+    if pending and not problem:
+        if pending['consumed']:
+            finish_intake(db, iid, '已忽略', detail='补口令请求已处理，忽略重复回复')
+            return
+        q, parent, mode = pending['question'], pending['parent'], bool(pending['encrypted'])
     rid = make_msgid(domain=c["account"].split("@")[1])
     with db:
         cur = db.execute(
             "INSERT OR IGNORE INTO jobs(account,owner,mid,parent,subject,question,result,state,delivery,rid) VALUES(?,?,?,?,?,?,?,'已收到','等待',?)",
-            (c["account"], a, mid, parent, subject, q, problem, rid),
+            (c["account"], a, mid, parent, subject, q, problem or "收件处理曾中断，未执行，请重发。", rid),
         )
         jid = cur.lastrowid
     if not cur.rowcount:
@@ -582,8 +604,10 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         intake_note(db, iid, "入队", f"任务 #{jid} · 失败说明")
         emit("解析", f"#{jid} 未处理 · 原因：{brief(problem, 300)}", "WARN")
         return
-    hit = guard.check(q, guard_words(c)) if q else None
-    if hit:
+    def blocked(question):
+        hit = guard.check(question, guard_words(c)) if question else None
+        if not hit:
+            return False
         psid = None
         if parent and parent != "?":
             rows = db.execute(
@@ -600,6 +624,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         finish_intake(db, iid, "安全拦截", hit.code, hit.snippet, jid)
         intake_note(db, iid, "安全拦截", f"规则 {hit.code} · {guard.CATEGORIES.get(hit.category, hit.category)}")
         emit("收件", f"#{jid} 安全拦截 · 规则 {hit.code}", "WARN")
+        return True
+
+    if blocked(q):
         return
     finish_intake(db, iid, "已建任务", job=jid)
     intake_note(db, iid, "入队", f"任务 #{jid}")
@@ -617,6 +644,85 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
         emit("附件", f"#{jid} 未处理 · " + "；".join(issues), "WARN")
         return
+    def stop_processing(reason):
+        with db:
+            db.execute('UPDATE jobs SET result=? WHERE rowid=?', (reason, jid))
+
+    try:
+        if pending:
+            mail_files = saved_attachments(db, pending['id'], 'received')
+            for item in mail_files:
+                data = Path(item['path']).read_bytes()
+                if hashlib.sha256(data).hexdigest() != item['sha256']:
+                    raise sealed.InvalidArchive()
+                item['data'] = data
+        locked = sealed.inspect_files(mail_files)
+        encrypt = mode if mode is not None else bool(locked or supplied or c.get('encrypt_reply') == '是')
+        key = supplied or (sealed.default_key(c['account']) if locked or encrypt else '')
+        if locked:
+            mail_files = sealed.unpack(mail_files, locked, key, limit_bytes)
+            requests = [item for item in mail_files if item.get('request')]
+            if len(requests) > 1:
+                raise sealed.InvalidArchive()
+            if requests:
+                request = requests[0]
+                if len(request['data']) > 256000:
+                    raise sealed.InvalidArchive()
+                task, _, _ = sealed.controls(request['data'].decode('utf-8-sig'))
+                if not task or not task.strip() or len(task) > 64000:
+                    raise sealed.InvalidArchive()
+                mail_files.remove(request)
+                q = ((q or '').strip() + '\n' + task).strip()
+                if blocked(q):
+                    if pending:
+                        with db:
+                            db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
+                    return
+            if requests or not q or not q.strip():
+                q = q if q and q.strip() else '请阅读附件并概述内容。'
+                with db:
+                    db.execute('UPDATE jobs SET question=? WHERE rowid=?', (q, jid))
+                    db.execute('UPDATE archive SET question=? WHERE job=?', (q, jid))
+        if encrypt and not key:
+            raise sealed.NeedKey()
+    except sealed.NeedKey:
+        # Reuse the original immutable archive on further challenges, not another disk copy.
+        if pending:
+            with db:
+                db.execute('INSERT INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,created) '
+                           'SELECT ?,direction,position,filename,content_type,size,sha256,stored,created FROM attachments '
+                           "WHERE job=? AND direction='received'", (jid, pending['id']))
+            saved = mail_files
+        else:
+            saved = save_attachments(db, jid, 'received', mail_files, emit)
+        if len(saved) != len(mail_files):
+            stop_processing('原附件保存失败，请重新发送。')
+            return
+        notice = ('无法解压加密 ZIP。' if locked else '加密回信缺少口令。') + '请直接回复本邮件，正文单独一行填写“口令：你的口令”，无需重发附件。邮件中口令是明文，请勿使用登录密码。'
+        with db:
+            if pending:
+                db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
+            db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(?,?,1)', (jid, int(encrypt)))
+            db.execute("UPDATE jobs SET result=?,state='等待口令',delivery='待投递' WHERE rowid=?", (notice, jid))
+        return
+    except ImportError:
+        stop_processing('缺少 ZIP 加密组件，请管理员安装 pyzipper 后重发。')
+        return
+    except Exception:
+        stop_processing('压缩包损坏、格式不支持、路径不安全、超限或原附件缺失，请检查后重发。')
+        return
+    if encrypt:
+        try:
+            import pyzipper
+            if not key:
+                raise ValueError()
+            sealed.task_key(rid, key)
+        except Exception:
+            with db:
+                db.execute("UPDATE jobs SET result=? WHERE rowid=?", ('无法准备加密回信，请检查加密组件和口令，未提交任务。', jid))
+            return
+        with db:
+            db.execute('INSERT INTO envelopes(job,encrypted) VALUES(?,1)', (jid,))
     if mail_files:
         saved = save_attachments(db, jid, "received", mail_files, emit)
         if len(saved) != len(mail_files):
@@ -625,6 +731,10 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
             emit("附件", f"#{jid} 未处理 · 附件保存失败", "WARN")
             return
+    with db:
+        if pending:
+            db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
+        db.execute('UPDATE jobs SET result=NULL WHERE rowid=?', (jid,))
     if not q:
         emit("解析", f"#{jid} 正文无法可靠提取 · 将回复处理提示", "WARN")
 
@@ -637,7 +747,7 @@ def change(db, j, **kw):
         )
 
 
-def reply(j, attachments=(), note=""):
+def reply(j, attachments=(), note="", encrypted=False):
     m = EmailMessage(policy=policy.SMTP)
     m["From"] = j["account"]
     m["To"] = j["owner"]
@@ -650,6 +760,11 @@ def reply(j, attachments=(), note=""):
     text = str(j["result"] or "")
     if note:
         text = (text.rstrip() + "\n\n" + note).strip()
+    if encrypted:
+        data = sealed.pack(sign(text), attachments, j['rid'])
+        m.set_content('答复正文和附件已加密，请解压 reply.zip 并阅读 reply.txt。', cte='base64')
+        m.add_attachment(data, maintype='application', subtype='zip', filename='reply.zip')
+        return m
     m.set_content(sign(text), cte="base64")
     for a in attachments:
         path = Path(a["path"])
@@ -674,9 +789,12 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
     ).fetchone()
     if not j:
         return False
+    encrypted = bool(db.execute('SELECT 1 FROM envelopes WHERE job=? AND encrypted=1 AND waiting=0', (j['rowid'],)).fetchone())
     if j["owner"] not in c["allow"] or c["key"] not in j["subject"]:
         why = "发件人不在授权名单" if j["owner"] not in c["allow"] else "主题标记已变更"
         emit("收件", f"#{j['rowid']} 未回复 · 原因：{why} · 任务已取消", "WARN")
+        if encrypted:
+            sealed.forget(j["rid"])
         change(db, j, state="已撤销", question=None, result=None, delivery="取消")
         return True
     if j["state"] == "已收到":
@@ -774,7 +892,15 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
     preview = brief((str(j["result"] or "").rstrip() + (" " + note if note else "")).strip(), 300)
     try:
         emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次 · 收件人 {j['owner']}", "INFO")
-        send(reply(j, outgoing, note))
+        try:
+            message = reply(j, outgoing, note, encrypted=True) if encrypted else reply(j, outgoing, note)
+        except Exception:
+            if not encrypted:
+                raise
+            emit('投递', '回信加密失败，已停止投递，不发送明文', 'ERROR')
+            change(db, j, delivery='投递失败')
+            return True
+        send(message)
     except NotSent as e:
         n = j["attempt"] + 1
         wait = f"{60 * 2**n}秒后重试" if n < 6 else "停止重试"
@@ -804,6 +930,8 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
             "INFO",
         )
         change(db, j, delivery="SMTP已接收", result=None)
+        if encrypted:
+            sealed.forget(j["rid"])
     return True
 
 

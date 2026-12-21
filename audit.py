@@ -467,6 +467,7 @@ def settings(folder, old, new, mail_pw, api_pw):
             "key",
             "mail_limit_mb",
             "rate_limit_pm",
+            "encrypt_reply",
             "guard_words",
             "guard_prompt",
         )
