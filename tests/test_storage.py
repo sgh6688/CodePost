@@ -16,6 +16,18 @@ class Storage(unittest.TestCase):
             self.assertIn('21x',(folder.parent/'log/CodePost.log').read_text(encoding='utf8'))
             self.assertEqual({x.name for x in Path(t).iterdir()},{'data','log'})
 
+    def test_both_capacity_reasons(self):
+        with tempfile.TemporaryDirectory() as t:
+            folder=Path(t)
+            (folder/'queue.db').write_bytes(b'x')
+            with patch('shutil.disk_usage') as usage, patch.object(audit,'DB_LIMIT',1):
+                usage.return_value.free=256*1048576-1
+                msg=audit.capacity(folder)
+                self.assertIn('数据盘',msg)
+                self.assertIn('清理主库',msg)
+                usage.return_value.free+=1
+                self.assertNotIn('可用空间',audit.capacity(folder))
+
     def test_bounded(self):
         with tempfile.TemporaryDirectory() as t:
             f=Path(t)/'data';f.mkdir();db=post.open_db(f/'queue.db')
@@ -32,7 +44,7 @@ class Storage(unittest.TestCase):
             self.assertEqual({i.name for i in (f.parent/'console').iterdir()},{'dashboard.html','history.html'})
             msg=audit.capacity(f)
             with patch.object(audit,'DB_LIMIT',1):msg=audit.capacity(f)
-            self.assertIn('暂停',msg);self.assertIn('queue.db',msg);self.assertIn('备份',msg);self.assertIn('不要删除',msg)
+            self.assertIn('暂停',msg);self.assertIn('queue.db',msg);self.assertIn('清理主库',msg);self.assertIn('不要删除',msg)
             with closing(sqlite3.connect(f/'queue.db')) as db:self.assertEqual(db.execute('select count(*) from archive').fetchone()[0],800)
 
 

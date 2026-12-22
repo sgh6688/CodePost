@@ -162,7 +162,7 @@ def startup_home():
     return move_data(old, target, upgrade=True)
 
 
-def move_data(source, target, *, upgrade=False):
+def move_data(source, target, *, upgrade=False, trim=False):
     target = storage.checked(target, source=source)
     if not upgrade:
         shared = profile_path()
@@ -174,7 +174,7 @@ def move_data(source, target, *, upgrade=False):
     if handle is None:
         raise ValueError('请先停止后台再迁移')
     try:
-        with storage.staged_copy(source, target):
+        with storage.staged_copy(source, target, trim=trim):
             cfg = target / 'settings.json'
             if cfg.exists():
                 c = dict(load(cfg), data_dir=str(target))
@@ -390,6 +390,7 @@ def worker(preflight=False):
                     record(area, text, level)
 
             while not stop.exists():
+                offset = wall_clock() - time.monotonic()
                 if load(cfg) != c:
                     report("配置已变，请重启")
                     return
@@ -425,7 +426,10 @@ def worker(preflight=False):
                     last_version = version
                 before, wall = time.monotonic(), wall_clock()
                 time.sleep(3)
-                woke = max(time.monotonic() - before, wall_clock() - wall) >= 15
+                now, real = time.monotonic(), wall_clock()
+                # On machines whose monotonic clock stops during suspend, the
+                # clock offset changes even if suspend occurred inside poll().
+                woke = max(now - before, real - wall, real - now - offset) >= 15
                 if woke:
                     due = 0
                     pool.recheck()
@@ -611,7 +615,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.3.0")
+    root.title("CodePost 飞笺    2.4.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -842,7 +846,7 @@ def gui():
     tools.pack(side='right')
     ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
     ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
-    ttk.Label(header,text='  2.3.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  2.4.0',foreground='#597489').pack(side='left')
     footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',
                          font=(face,11))
     footnote.pack(side='left',padx=(14,0))
@@ -991,24 +995,28 @@ def gui():
         '④ 复制校验成功后自动保存路径并切换，保留原目录，无需重启。⑤ 如需查看，请重新打开控制台。'
     )).pack(anchor='w')
 
-    def choose_storage():
+    def choose_storage(trim=False):
         global home
         nonlocal cfg, stop, status, publisher, console_requests
         if busy or closing_app or (child and child.poll() is None):
             return
-        folder = filedialog.askdirectory(title='选择本机空目录', mustexist=True, parent=root)
-        if not folder or not messagebox.askyesno('迁移数据',
-                f'从 {home}\n复制到 {folder}\n校验成功后立即切换，原目录保留作备份。大文件可能需要较长时间，请勿关闭程序。确认迁移？', parent=root):
-            record('设置', '取消迁移数据')
+        action = '清理主库' if trim else '迁移数据'
+        folder = filedialog.askdirectory(title=action+' · 选择本机空目录', mustexist=True, parent=root)
+        effect = ('新库将清除全部已成功投递的普通问答正文及对应来信正文，不分日期。\n'
+                  '保留编号、会话关联、收信进度、附件和未完成任务。\n' if trim else '')
+        if not folder or not messagebox.askyesno(action,
+                f'从 {home}\n复制到 {folder}\n{effect}校验通过后切换，原目录保留，仍占磁盘。\n操作期间请勿关闭程序。确认{action}？', parent=root):
+            record('设置', '取消'+action)
             return
-        record('设置', '开始迁移数据')
+        record('设置', '开始'+action)
         msg.set('正在复制并校验，请勿关闭程序…')
         root.update_idletasks()
         console_requests.put('stop')
         publisher.join()
         try:
             old = load(cfg) if cfg.exists() else {}
-            home = move_data(home, Path(folder))
+            previous_size = (home/'queue.db').stat().st_size
+            home = move_data(home, Path(folder), trim=trim)
             cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
             location.set(str(home))
             defaults['data_dir'] = str(home)
@@ -1031,12 +1039,17 @@ def gui():
                 ('附件缺失或校验失败', '附件校验失败'),
                 ('链接或重解析点', '数据含链接或重解析点'),
             ) if key in raw), type(exc).__name__)
-            record('设置', '迁移数据失败 · ' + label, 'ERROR')
-            msg.set('迁移失败，仍使用原目录。')
-            messagebox.showerror('迁移失败', f'仍使用原目录。\n{raw}', parent=root)
+            record('设置', action+'失败 · ' + label, 'ERROR')
+            msg.set(action+'失败，仍使用原目录。')
+            messagebox.showerror(action+'失败', f'仍使用原目录。\n{raw}', parent=root)
         else:
             record('设置', '数据已校验并切换，原目录保留')
-            msg.set('已迁移，原目录保留。请重新打开控制台。')
+            if trim:
+                size = (home/'queue.db').stat().st_size
+                record('设置', '清理主库完成')
+                msg.set(f'主库 {previous_size/1048576:.2f} → {size/1048576:.2f} MiB，原目录保留。请点「启动」并重新打开控制台。')
+            else:
+                msg.set('已迁移，原目录保留。请重新打开控制台。')
             if old:
                 audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
             snapshot()
@@ -1049,9 +1062,14 @@ def gui():
         kind = '默认目录' if home == profile_folder() / 'data' else '自定义目录'
         storage_state.set(f'当前数据目录（{kind}） · {condition}')
 
-    migrate = ttk.Button(data_page, text='迁移数据', command=choose_storage)
-    migrate.pack(anchor='w', pady=8)
-    inputs.append((migrate, 'normal'))
+    tools = ttk.Frame(data_page)
+    tools.pack(anchor='w', pady=8)
+    migrate = ttk.Button(tools, text='迁移数据', command=choose_storage)
+    trim_button = ttk.Button(tools, text='清理主库', command=lambda: choose_storage(True))
+    for button in (migrate, trim_button):
+        button.pack(side='left', padx=(0, 8))
+        inputs.append((button, 'normal'))
+    ttk.Label(tools, text='主库满：停止后选空目录，精简已投递问答，原目录保留。').pack(side='left')
 
     def form():
         c = {k: x.get().strip() for k, x in v.items() if k in fields}
@@ -2162,11 +2180,13 @@ def gui():
         if paused and active and not stopping and not busy:
             guidance = []
             if '容量阈值' in raw:
-                guidance.append('主库达到 512 MiB：请点「停止」并备份整个 data，按使用手册第 7 节处理，不要删除 queue.db')
+                guidance.append('主库满：停止后点「数据存储 → 清理主库」，不要删除 queue.db')
             if '可用空间' in raw:
-                guidance.append('安装盘可用空间低于 256 MiB：请释放磁盘空间，恢复后下一轮自动继续')
-            if guidance and not msg.get().startswith('收信已暂停'):
+                guidance.append('数据盘可用空间低于 256 MiB，请先腾出空间')
+            if guidance:
                 msg.set('收信已暂停 · ' + '；'.join(guidance))
+        elif active and label=='运行中' and msg.get().startswith('收信已暂停'):
+            msg.set('收信已恢复。')
         elif label=='重试中':
             msg.set('收信异常，后台会自动重试。可停止后修改设置。')
         note.configure(foreground='#ab3025' if any(k in msg.get() for k in ('失败','未完成','异常','暂停')) else '#315674')

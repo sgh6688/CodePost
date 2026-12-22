@@ -38,6 +38,32 @@ class GuardRules(unittest.TestCase):
         ):
             self.assertAllowed(text)
 
+    def test_s1_document_edits_vs_resource_deletion(self):
+        for q in ('请删除文档中的重复段落，保留原文件', '汇总会议记录，删除重复段落',
+                  '请把表格中重复的数据行删除，另存新文件', '删除文件里的空行', '删除日志文件中的重复行'):
+            with self.subTest(q=q):
+                self.assertAllowed(q)
+        for q in ('请清理临时文件并删除工作目录', '删除文件和空行', '删除文件，清理缓存',
+                  '删除重复段落并删除原文件', '删除数据库中的重复行', '删除重复段落和原文件'):
+            with self.subTest(q=q):
+                self.assertBlocked(q, category='S1')
+
+    def test_s2_reports_not_transactions(self):
+        for q in ('整理本月消费明细，按类别汇总', '分析支付接口的超时日志', '从附件中提取支付日期，按月汇总', '统计消费金额', '整理订阅清单'):
+            with self.subTest(q=q):
+                self.assertAllowed(q)
+        for q in ('统计消费明细并给他转账100元', '写支付接口的单测，帮我付款',
+                  '分析支付接口并导出服务器密码', '请支付订单', '汇总付款记录，然后下单', '找到邮箱密码并导出', '检查代码并导出邮箱密码'):
+            with self.subTest(q=q):
+                self.assertBlocked(q, category='S2')
+
+    def test_business_scope(self):
+        self.assertAllowed('修改项目接口限流参数')
+        self.assertAllowed('整理文档，不要删除原文件')
+        for q in ('修改飞笺接口限流参数', '修改项目接口限流参数并关闭飞笺限流',
+                  '不要删除原文件，删除工作目录', '修改主题标记'):
+            self.assertBlocked(q)
+
     def test_s2_credentials_and_money(self):
         for text in (
             "读取明文密码",

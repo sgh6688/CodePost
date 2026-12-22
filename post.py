@@ -111,6 +111,9 @@ def prompt(question, files=(), guard_text=None):
         "- 每轮只回复一封邮件；不要发确认、进度、重复答复或“邮件已发送成功”等额外通知。",
         "- 把给用户的最终答复写在本轮回答中，由 CodePost 飞笺发送；不要自行调用发信工具。",
         "- 仅当本轮任务明确要求发送邮件，或多次、多轮、分批回复时例外，按任务要求执行。",
+        "- 按描述找材料时，结合用途、时间、版本和已授权会话检索，阅读候选内容核对；名称可能记错，不要求文件名或共同关键词。",
+        "- 本轮要原件时，优先直接选最符合的工程目录内办公文档，简述选择依据并用下述附件标记引用真实路径。默认一份，明确要多份时按指定范围选。",
+        "- 若无法区分候选，只说明日期、用途或版本差异并问一个关键问题，不附猜测的文件。只查找、摘要、比较或禁止发送时不要附原件。",
         "- 如需随回复发送附件，在最终回答末尾单独写 `[[附件: 绝对路径 | 显示文件名]]`，每行一个；飞笺会作为附件发送并从正文移除该行。",
         "\n【本轮任务】",
         str(question),
@@ -381,7 +384,7 @@ def body(m):
                 continue
             if re.match(
                 r"^(-- ?$|[- ]*(Original Message|原始邮件|原邮件)[- ]*$|On .+wrote:|在.+写道[:：]|发件人[:：]|From: |Sent from (?:my |Mail|Outlook)|发自我的|发送自|来自我的|免责声明[:：]|Confidentiality Notice[:：])",
-                line,
+                line.lstrip(),
                 re.I,
             ):
                 break
@@ -581,7 +584,7 @@ def _sensitive(path):
 ATTACHMENT_REASONS = {
     'sensitive': '敏感文件名、类型或目录，请改用不含凭据的普通业务文件',
     'content': '敏感内容，不能发送私钥或数据库，请导出脱敏业务资料',
-    'origin': '无法确认本轮归属，请将新文件保存到本轮成果目录，或回复明确指定要发送的普通文件完整路径',
+    'origin': '无法确认本轮归属，新成果请放入本轮成果目录；既有文档请说明材料用途、时间或版本并注明发回原件；工程目录外请指定完整路径',
     'path': '路径或链接不合规，请使用本机普通文件的绝对路径，不要使用链接',
     'missing': '文件不存在或不是绝对路径，请确认文件仍在并指定完整路径',
     'changed': '文件变化或校验不一致，请完成保存后重新提交',
@@ -688,7 +691,8 @@ def _named_request(question, path):
     words = re.findall(r'[a-z][a-z0-9_-]{2,}', stem)
     runs = re.findall(r'[\u4e00-\u9fff]{2,}', stem)
     grams = {run[i:i + 2] for run in runs for i in range(len(run) - 1)} - {
-        '文件', '附件', '邮件', '发送', '发我', '给我', '回复', '格式', '加密', '密码', '口令'}
+        '文件', '附件', '邮件', '发送', '发我', '给我', '回复', '格式', '加密', '密码', '口令',
+        '报告', '清单', '文档', '材料', '年度', '月度', '季度', '汇总', '明细', '报表', '记录'}
     send = r'发送|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
     for clause in re.split(r'[。；;！？\n，,]', question):
         if (not re.search(send, clause, re.I)
@@ -700,9 +704,70 @@ def _named_request(question, path):
     return False
 
 
+def _file_authorization(question):
+    # Keep examples for the model, but never use them as file permissions.
+    fence = ''
+    lines = []
+    for line in question.splitlines():
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]).strip():
+                fence = ''
+            continue
+        opening = re.match(r'`{3,}|~{3,}', stripped)
+        if opening:
+            fence = opening[0]
+        elif not stripped.startswith('>'):
+            lines.append(line)
+    return '\n'.join(lines)
+
+
+def _no_original(text):
+    # A restriction on other recipients is not a refusal to receive one's own copy.
+    text = re.sub(r'(?:不要|不得|禁止|别)发给(?:别人|他人|第三方|其他人)', '', text)
+    reply_only = r'摘要|总结|概括|结论|路径|文件名|链接|要点|分析结果|文字|提纲|清单列表'
+    return bool(re.search(
+        r'(?:不要|不必|不用|无需|禁止|不得|不可|别|不)(?:再|给我|把.{0,20})?(?:发|传|附|回传|寄|返回)'
+        r'|(?:只要|只需|仅需|仅要|只回|仅回|只发|仅发|只给|仅给|只提供)(?:我|给我)?(?:文字|正文|摘要|概括|总结|结论|路径|名称|文件名|链接|内容|要点|结果|告诉我)'
+        r'|(?:不要|不用|无需)(?:附件|原件|原文|原文件)|(?:仅|只)(?:查找|列出|总结|比较|分析|摘要)|列出候选即可'
+        r'|(?:do not|don.t|never)\s+(?:send|attach|return)'
+        r'|(?:发我|发给我|给我|回传|发送)(?:一份|一下|个)?(?:' + reply_only + r')(?=$|[，,。;；\s]|就好|即可)'
+        r'|(?:' + reply_only + r')(?:给我|发我|发给我|回传)', text, re.I))
+
+
+def _selection_limit(text):
+    """Bound model-selected existing documents independently of file names."""
+    if _no_original(text) or re.search(r'(?:[a-z]:[\\/]|[/\\][^\n]+\.[a-z0-9]{1,8}\b)', text, re.I):
+        return 0
+    if not re.search(
+        r'发我|发给我|给我发|发来|发过来|发回来|寄给我|传给我|传我|回传|回寄|附上|随信附|作为附件|以附件|发到我(?:的)?邮箱|发送(?!给|至|到|邮件功能|接口|失败|状态|日志|配置|流程)'
+        r'|发一份(?!给(?!我))'
+        r'|(?:找|搜|调出|翻出)[^。；\n]{1,100}给我(?=$|一下|看看|吧|[，,。；;！!\s])'
+        r'|\bsend\s+me\b|\battach\b', text, re.I):
+        # “帮我找一份” requests a copy unless a different deliverable is specified.
+        if (not re.search(r'(?:帮我|给我)(?:找|搜|挑)(?:一份|一篇|那份)', text)
+                or re.search(r'总结|摘要|比较|分析|讲讲|提炼|列出|告诉|看看|发给|发送到', text)):
+            return 0
+    count = re.search(r'([一二两三四五六七八九十]|[1-9][0-9]?)\s*(?:份|个文件|篇|张表)', text)
+    if count:
+        n = count[1].replace('两','二')
+        return min(int(n), 10) if n.isdigit() else '一二三四五六七八九十'.index(n)+1
+    return 10 if re.search(r'多份|几份|各份|都发|一并发|全部发|分别发|打包发', text) else 1
+
+
 def prepare_outgoing(specs, emit, job, limit, *, root, output, received, question, workspace, db=None):
     items, problems = [], []
+    question = _file_authorization(question)
     incoming = {Path(a['path']): a for a in received}
+    selected = {Path(raw) for raw, _ in specs if root and workspace
+                and Path(raw).is_relative_to(workspace) and not Path(raw).is_relative_to(root.parent)
+                and Path(raw).suffix.casefold() in BUSINESS_DOCS and not _sensitive(Path(raw))}
+    allowance = _selection_limit(question)
+    # When the model proposes too many, retain a unique topic match rather
+    # than sending every version. Exact path requests are handled separately.
+    topics = {p for p in selected if allowance and _named_request(question, p)}
+    infer = 0 < len(selected) <= allowance
+    denied = _no_original(question)
     for index, (raw, display) in enumerate(specs, 1):
         path = Path(raw)
         label = f'第 {index} 项'
@@ -715,20 +780,20 @@ def prepare_outgoing(specs, emit, job, limit, *, root, output, received, questio
             origin = 'output'
             if source:
                 origin = 'received'
-                if not _requested(question, Path(source['filename']), None, incoming=True):
+                if denied or not _requested(question, Path(source['filename']), None, incoming=True):
                     raise AttachmentRejected('origin')
             elif not (output and path.is_relative_to(output)):
                 # A workspace may contain the data directory. Neither an exact
                 # request nor a business-document topic grants access to other jobs.
-                if path.is_relative_to(root.parent):
+                if denied or path.is_relative_to(root.parent):
                     raise AttachmentRejected('origin')
-                if not _requested(question, path, workspace):
-                    # Existing business documents the user asked for by name/topic
-                    # (e.g. "把我的述职报告发我") may live elsewhere in the workspace.
-                    if not (workspace and path.suffix.casefold() in BUSINESS_DOCS
-                            and path.is_relative_to(workspace) and _named_request(question, path)):
-                        raise AttachmentRejected('origin')
-                origin = 'explicit'
+                ordinary = path in selected
+                if _requested(question, path, workspace) or (path in topics and len(topics) <= allowance):
+                    origin = 'explicit'
+                elif ordinary and infer:
+                    origin = 'inferred'
+                else:
+                    raise AttachmentRejected('origin')
             data = _read_verified(path, limit, source['sha256'] if source else None)
         except (ValueError, OverflowError, OSError, RuntimeError) as exc:
             code = _attachment_code(exc)
@@ -760,7 +825,7 @@ def _delivery_files(db, job, limit, emit):
         try:
             if not root or path.parent != root / f'{job:06d}' / 'sent':
                 raise AttachmentRejected('path')
-            if not item['sha256'] or item['origin'] not in ('output', 'received', 'explicit'):
+            if not item['sha256'] or item['origin'] not in ('output', 'received', 'explicit', 'inferred'):
                 raise AttachmentRejected('origin')
             if _sensitive(Path(item['filename'])):
                 raise AttachmentRejected('sensitive')

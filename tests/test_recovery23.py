@@ -23,6 +23,30 @@ class Recovery(TestCase):
     def health(self, key):
         return inbox_console.Console(self.home).dispatch('facts', {})['health'][key]['text']
 
+    def test_wall_clock_jump_during_poll(self):
+        desk.save(self.home/'settings.json', dict(C, poll_seconds=150))
+        clock=Mock()
+        clock.monotonic.return_value=0
+        wall=[1000]
+        calls=[]
+        def advance(seconds):
+            clock.monotonic.return_value+=seconds
+            wall[0]+=seconds
+            if clock.monotonic()>=9:
+                (self.home/'stop').touch()
+        def poll(*args):
+            calls.append(clock.monotonic())
+            if len(calls)==1:
+                wall[0]+=600
+            return '正常'
+        clock.sleep.side_effect=advance
+        with (patch.object(desk,'time',clock),patch.object(desk,'wall_clock',lambda:wall[0]),
+              patch('desk.snapshot'),patch('desk.credential'),patch('desk.service'),
+              patch('post.poll',poll),patch('scheduler.Pool') as pool):
+            desk.worker()
+        self.assertEqual(calls,[0,3])
+        pool.return_value.recheck.assert_called_once()
+
     def test_wake_after_capped_backoff(self):
         desk.save(self.home/'settings.json', dict(C, poll_seconds=150))
         clock = Mock()

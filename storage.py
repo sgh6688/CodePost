@@ -67,7 +67,7 @@ def _copy(source, target):
 
 
 @contextmanager
-def staged_copy(source, target):
+def staged_copy(source, target, *, trim=False):
     if any(target.iterdir()) or any(os.path.lexists(p) for p in (audit.log_path(target).parent, audit.console_dir(target))):
         raise ValueError('请选择空目录，不覆盖或合并已有数据')
     # Never publish partially verified files. Roll back only entries we installed.
@@ -77,6 +77,8 @@ def staged_copy(source, target):
             stage = Path(temp) / 'payload'
             stage.mkdir()
             _copy_data(source, stage)
+            if trim:
+                _trim_copy(stage)
             for item in stage.iterdir():
                 dest = audit.log_path(target).parent if item.name == 'log' else target / item.name
                 if os.path.lexists(dest):
@@ -119,6 +121,42 @@ def _copy_data(source, target):
     with closing(post.open_db(target / 'queue.db')) as db:
         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise ValueError('升级后的数据库完整性校验失败')
+
+
+def _trim_copy(stage):
+    """Compact a disposable, offline copy only. Never VACUUM the live file."""
+    path = stage / 'queue.db'
+    before = path.stat().st_size
+    with closing(sqlite3.connect(path)) as db:
+        # An implicit jobs.rowid is a foreign key throughout the application.
+        identity = 'SELECT rowid AS id, account, owner, mid, rid, sid FROM jobs'
+        db.execute('CREATE TEMP TABLE identities AS ' + identity)
+        db.execute('CREATE TEMP TABLE positions AS SELECT * FROM cursor')
+        with db:
+            db.execute("""CREATE TEMP TABLE finished AS SELECT j.rowid AS id FROM jobs j
+                JOIN archive a ON a.job=j.rowid
+                WHERE j.state='已有答复' AND j.delivery='SMTP已接收'
+                AND j.question IS NULL AND j.result IS NULL
+                AND NOT EXISTS (SELECT 1 FROM claims WHERE job=j.rowid)
+                AND NOT EXISTS (SELECT 1 FROM attachment_issues WHERE job=j.rowid)
+                AND NOT EXISTS (SELECT 1 FROM exceptions WHERE job=j.rowid)
+                AND NOT EXISTS (SELECT 1 FROM envelopes WHERE job=j.rowid AND waiting=1)""")
+            db.execute("UPDATE archive SET question=?,answer=? WHERE job IN (SELECT id FROM finished)",
+                       ('[正文已清理]', '[正文已清理]'))
+            db.execute("UPDATE intake SET question=?,email_text=? WHERE job IN (SELECT id FROM finished)",
+                       ('[正文已清理]', '[正文已清理]'))
+        db.execute('VACUUM')
+        for left, right in ((identity, 'SELECT * FROM identities'),
+                            ('SELECT * FROM cursor', 'SELECT * FROM positions')):
+            if any(db.execute(a + ' EXCEPT ' + b + ' LIMIT 1').fetchone()
+                   for a,b in ((left,right),(right,left))):
+                raise ValueError('任务编号或收信进度有变化，未切换')
+        if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+            raise ValueError('数据库完整性校验失败')
+    if audit.capacity(stage):
+        raise ValueError('清理后主库仍达上限或目标盘空间不足，未切换。请核对数据量和目标盘余量。')
+    if path.stat().st_size >= before:
+        raise ValueError('没有可释放的主库空间，未切换。请核对是否有已成功投递的问答。')
 
 
 def _verify_attachments(db, root):

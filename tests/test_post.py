@@ -875,6 +875,21 @@ class SecurityFlows(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_office_and_mixed_requests(self):
+        for i, (q, ok) in enumerate((('请整理本月消费明细，按类别汇总', True),
+                                     ('请删除文档中的重复段落，保留原文件', True),
+                                     ('修改项目接口限流参数', True),
+                                     ('检查接口，给供应商付款', False),
+                                     ('清理缓存，删除文件', False),
+                                     ('修改飞笺限流参数', False))):
+            with self.subTest(q=q):
+                calls,sent=[],[]
+                p.enqueue(self.db,mail(str(i),text=q),C)
+                p.step(self.db,C,lambda:'office',lambda sid,t:calls.append(t) or '完成',sent.append)
+                self.assertEqual(len(calls),int(ok))
+                self.assertEqual(len(sent),1)
+                self.assertIn('完成' if ok else guard.REFUSAL_TEXT,p.body(sent[0]))
+
     def test_guard_blocks_and_replies(self):
         calls, sent, events = [], [], []
 

@@ -45,6 +45,12 @@ class Retry(unittest.TestCase):
         notes = [r[0] for r in self.db.execute('SELECT detail FROM intake_events WHERE intake=3')]
         self.assertTrue(any('重排自流水 #2' in n for n in notes), notes)
 
+    def test_full_db_rejects_new_retry_before_fetch(self):
+        self.lost()
+        with patch('audit.DB_LIMIT',1):
+            self.assertIn('清理主库',self.retry(anchor=1)['error'])
+        self.inbox.assert_not_called()
+
     def test_manual_anchor(self):
         self.lost()
         before = self.db.execute('SELECT * FROM jobs WHERE rowid=2').fetchone()

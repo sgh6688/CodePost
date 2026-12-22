@@ -38,6 +38,8 @@ class StoragePage(unittest.TestCase):
                     yield from walk(child)
             button = next(w for w in walk(root) if isinstance(w, ttk.Button) and w['text'] == '迁移数据')
             page = button.master
+            while not isinstance(page.master, ttk.Notebook):
+                page = page.master
             page.master.select(page)
             root.update()
             def text():
@@ -46,7 +48,7 @@ class StoragePage(unittest.TestCase):
                 root.after(800, root.quit)
                 root.tk.mainloop()
             for hint in (r'%APPDATA%\CodePost\settings.json', 'data_dir', '首次', '只填表', '停止后台',
-                         '本机空目录', '保留原目录', '重新打开控制台', '默认目录'):
+                         '本机空目录', '主库满', '保留原目录', '重新打开控制台', '默认目录'):
                 self.assertIn(hint, text())
             worker = desk.lock_open(source)
             self.assertIsNotNone(worker)

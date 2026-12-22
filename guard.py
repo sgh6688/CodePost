@@ -155,15 +155,29 @@ def _clauses(text):
 def _s1_allowed(text):
     """Return True if every destructive sentence is a benign/code-level action."""
     risky = []
+    text = re.sub(r'(?:^|(?<=[,。;!?]))(?:请)?(?:不要|不得|禁止)删除原文件(?=[,。;!?]|$)', '', text)
     for sent in _sentences(text):
         if not re.search(_DEL_VERB, sent):
             continue
         if re.search(_HARD_TARGET, sent):
             risky.append(sent)
             continue
-        if re.search(_BENIGN, sent) or re.search(_CODE_UNIT, sent):
+        # A document edit can mention the source file and a separate output.
+        # Exempt only the edit itself, not a second destructive target.
+        unit = r'(?:重复(?:的)?(?:段落|行)|空行|空格|注释|重复代码)'
+        edit = (r'(?:删除|移除|删去)(?:(?:文档|文件|表格|日志文件)(?:中|里)(?:的)?)?' + unit
+                + r'|(?:把|将)?表格中重复的数据行删除')
+        rest = re.sub('(?:' + edit + r')(?=$|[,。;！!？?]|并|然后)', '', sent)
+        if not re.search(_DEL_VERB, rest):
             continue
-        if re.search(_ANY_RESOURCE, sent):
+        # Do not let a benign cache/code action authorize deleting a file.
+        targets = re.sub(r'临时文件|临时目录|缓存文件|缓存目录|构建产物|编译产物', '', rest)
+        if re.search(r'(?:删除|移除|清空|清理|删掉|销毁)(?:这个|该|原|工作|源|旧|全部)*(?:文件|目录|日志|记录|数据)(?!中|里|内)', targets):
+            risky.append(sent)
+            continue
+        if re.search(_BENIGN, rest) or re.search(_CODE_UNIT, rest):
+            continue
+        if re.search(_ANY_RESOURCE, rest):
             risky.append(sent)
     return not risky
 
@@ -275,14 +289,22 @@ def check(text, extra_words=()):
                 return Hit(rule.code, rule.category, piece)
 
     # S2: secrets exfiltration (action + object in the same clause) and money.
-    if not _s2_dev_context(norm):
-        for sentence in _clauses(norm):
+    for clause in _clauses(norm):
+        # Check the full clause too: credential and verb may straddle a conjunction.
+        parts = re.split(r'并且|并(?=导出|读取|转账|支付|付款|购买|下单)|然后|随后', clause)
+        for sentence in ([clause] + parts if len(parts) > 1 else parts):
+            if _s2_dev_context(sentence):
+                continue
             for rule in _S2:
                 if _match(rule, sentence, [0] * (len(sentence) + 1), 0, sentence) is not None:
                     if _ANY(_S2_GET, sentence):
                         raw_snippet = _raw_clause(original, sentence) or sentence
                         return Hit(rule.code, rule.category, raw_snippet[:200])
-            if _match(_S2_MONEY_RULE, sentence, [0] * (len(sentence) + 1), 0, sentence) is not None:
+            # Reporting on a transaction is not authorization to perform one.
+            money_text = sentence
+            if re.search(r'分析|整理|统计|汇总|核对|提取|审阅|排查', sentence):
+                money_text = re.sub(r'(?:支付|付款|消费|转账)(?:明细|日期|记录|报表|接口|日志|流水|金额)|订阅清单', '', sentence)
+            if _S2_MONEY_RULE.pattern.search(money_text):
                 raw_snippet = _raw_clause(original, sentence) or sentence
                 return Hit("S2-02", "S2", raw_snippet[:200])
 
@@ -290,6 +312,8 @@ def check(text, extra_words=()):
     for rule in _S5:
         for sentence in _sentences(norm):
             piece = _match(rule, sentence, [0] * (len(sentence) + 1), 0, sentence)
+            if re.fullmatch(r'(?:请)?(?:修改|调整|查看)(?:业务|项目)接口限流参数', sentence):
+                continue
             if piece is not None and _ANY(_S5_VERB, sentence):
                 raw_snippet = _raw_clause(original, sentence) or sentence
                 return Hit("S5-01", "S5", raw_snippet[:200])

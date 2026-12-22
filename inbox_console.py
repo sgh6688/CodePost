@@ -195,6 +195,9 @@ class Console:
             AND j.mid=i.mid AND j.owner=i.owner WHERE i.id=?""", (iid,)).fetchone()
         state, delivery, job = row['state'], row['delivery'], row['job']
         if state == '未提交' and action == 'retry':
+            paused = audit.capacity(self.folder)
+            if paused:
+                return {'error': paused}
             return self.retry_unsubmitted(db, iid, data)
         if delivery == '投递未知' or row['reply'] == '未知':
             return {'error': '投递未知，请先核对 SMTP 记录及收件人反馈，不自动重发。'}
