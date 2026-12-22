@@ -17,20 +17,41 @@ def enable_bundle(base, platform):
 enable_bundle(Path(__file__).resolve().parent, sysconfig.get_platform())
 
 
+CONTROL_RE = re.compile(
+    r'\s*(压缩包口令|压缩包密码|回复口令|回信口令|解压口令|加密口令|ZIP口令|口令|解压密码|加密密码|回复密码|回信密码|密码|回复加密|回信加密|加密)\s*[:：](.*)',
+    re.I,
+)
+
+
+def _is_secret(field):
+    return field.endswith(('口令', '密码')) and field not in ('回复加密', '回信加密')
+
+
 def controls(text):
     lines, key, mode = [], '', None
     for line in (text or '').splitlines():
-        match = re.fullmatch(r'\s*(口令|解压口令|加密口令|回信加密|加密)\s*[:：](.*)', line)
+        match = CONTROL_RE.fullmatch(line)
         if not match:
             lines.append(line)
             continue
         field, value = match[1], match[2].strip()
         # New instructions are at the top; quoted history below must not override them.
-        if field.endswith('口令') and not key:
+        if _is_secret(field) and not key:
             key = value
-        elif not field.endswith('口令') and mode is None:
+        elif not _is_secret(field) and mode is None:
             mode = value not in ('否', '不加密', '关闭', 'no')
     return '\n'.join(lines) or None, key, mode
+
+
+def redact_controls(text):
+    """Keep the original mail readable for the local console, masking only secrets."""
+    lines = []
+    for line in (text or '').splitlines():
+        match = CONTROL_RE.fullmatch(line)
+        if match and _is_secret(match[1]):
+            line = line[:match.start(2)] + '[已隐藏]'
+        lines.append(line)
+    return '\n'.join(lines)
 
 
 def _dpapi(data, decrypt):

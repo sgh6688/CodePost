@@ -381,7 +381,8 @@ function attachmentsSection(parent,title,list){
 function cryptoDetail(parent,c){
   if(!c){el(parent,'div','无加密记录（旧版或未进入加密处理）','empty-small');return}
   el(parent,'span','邮件加密','label');
-  metaGrid(parent,[['来信',c.incoming],['回信策略',c.scope],['实际打包',c.actual||'尚未完成'],['口令来源',c.source]]);
+  const sourceNote={'单次口令':'本次邮件指定，只用于本次','补充口令':'本次补充指定，只用于本次','默认口令':'本次未指定，使用默认口令','未使用':'本次不使用口令'}[c.source]||'—';
+  metaGrid(parent,[['来信',c.incoming],['回信策略',c.scope],['实际打包',c.actual||'尚未完成'],['口令来源',c.source],['口令说明',sourceNote]]);
   if(!c.available){if(!['未使用','待补口令'].includes(c.source))el(parent,'div','历史口令未留存','empty-small');return}
   if(!DATA.viewer){el(parent,'div','从飞笺主窗口打开控制台查看口令','empty-small');return}
   const row=el(parent,'div','','item-head'),btn=el(row,'button','查看口令','btn small ghost');
@@ -413,7 +414,10 @@ function renderIntakeDetail(parent,i){
   ]);
   if(i.job)cryptoDetail(parent,i.crypto);
   const bad=why(i);if(bad)el(parent,'div','问题原因：'+bad,'note-warn');
-  el(parent,'span','正文','label');el(parent,'pre',i.question||'（未提取或未留存正文）');
+  el(parent,'span','邮件原文','label');el(parent,'pre',i.question||'（未提取或未留存正文）');
+  if(i.task_question&&i.task_question.trim()!==(i.question||'').trim()){
+    el(parent,'span','实际执行的任务正文','label');el(parent,'pre',i.task_question);
+  }
   el(parent,'span','回复详情','label');el(parent,'pre',i.answer||'（暂无回复内容）','answer');
   attachmentsSection(parent,'附件',i.attachments);
   if(i.job){
@@ -435,7 +439,10 @@ function renderTaskDetail(parent,j,group){
     el(h,'span',m.status,'tag '+(m.tone||'task'));
     el(s,'div',`当前状态：${m.status} · 处理：${m.state} · 投递：${m.delivery} · 回信：${m.delivery==='SMTP已接收'?'已提交 SMTP':m.delivery==='投递未知'?'不确定':'未完成'} · 失败次数 ${m.attempt}`,'empty-small');
     cryptoDetail(s,m.crypto);
-    el(s,'span','正文','label');el(s,'pre',m.question||'未提取或未留存正文');
+    el(s,'span','邮件原文','label');el(s,'pre',m.email_text||m.question||'未提取或未留存正文');
+    if(m.email_text&&m.email_text.trim()!==(m.question||'').trim()){
+      el(s,'span','实际执行的任务正文','label');el(s,'pre',m.question||'未提取或未留存正文');
+    }
     el(s,'span','回复详情 · '+(m.subject||''),'label');el(s,'pre',m.answer||'暂无可显示的回复','answer');
     attachmentsSection(s,'附件',m.attachments);
     if(m.retryable)el(s,'div','此任务可在「异常件」页查看重投说明。','note-warn');
@@ -573,7 +580,7 @@ function render(){
   const list=$('list'),view=$('detail');list.replaceChildren();
   if(mode==='flow'){
     renderHomeStats();
-    const items=intakes.filter(i=>dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.subject,i.owner,i.question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
+    const items=intakes.filter(i=>dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.subject,i.owner,i.question,i.task_question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
     if(!items.length){view.replaceChildren();el(view,'div','本页暂无匹配的收件流水。请更换筛选或重置。','empty');return}
     if(!items.some(i=>String(i.id)===focusFlow))focusFlow=String(items[0].id);
     for(const i of items){
@@ -587,7 +594,7 @@ function render(){
     return;
   }
   if(mode==='tasks'){
-    const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
+    const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
     const groups=new Map();for(const j of allowed){const key=JSON.stringify([j.account,j.sid||j.id]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(j)}
     if(!groups.size){view.replaceChildren();el(view,'div','本页暂无匹配的会话任务。请更换筛选或重置。','empty');return}
     if(!groups.has(focusTasks))focusTasks=groups.keys().next().value||'';

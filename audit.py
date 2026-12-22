@@ -591,9 +591,13 @@ def _stats(db, now=None):
 
 def _intake_dict(row, attachments_root):
     item = dict(row)
-    if item.get('full_question') is not None:
-        item['question'] = item['full_question']
-    item.pop('full_question', None)
+    full = item.pop('full_question', None)
+    if full is not None:
+        item['task_question'] = full
+    if item.get('email_text'):
+        item['question'] = item['email_text']
+    elif full is not None:
+        item['question'] = full
     item['answer'] = item.pop('full_answer', None)
     return item
 
@@ -692,6 +696,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         task_sql = f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
             j.sid,j.state,j.delivery,j.attempt,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
             substr(j.parent,1,255) parent,a.received,{task_body},
+            (SELECT email_text FROM intake i WHERE i.job=j.rowid ORDER BY i.id DESC LIMIT 1) email_text,
             (j.result IS NOT NULL) result_ready,
             (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
             FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
@@ -760,7 +765,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         # Size both columns before loading full bodies. Never split one row.
         from itertools import zip_longest
         intake_sizes = db.execute("""SELECT length(coalesce(a.question,i.question,'')) +
-            length(coalesce(a.answer,'')) FROM intake i LEFT JOIN archive a ON a.job=i.job
+            length(coalesce(a.answer,'')) + length(coalesce(i.email_text,'')) FROM intake i LEFT JOIN archive a ON a.job=i.job
             ORDER BY i.id DESC""") if has_intake else ()
         task_sizes = db.execute("""SELECT length(coalesce(a.question,'')) + length(coalesce(a.answer,''))
             FROM jobs j JOIN archive a ON a.job=j.rowid WHERE j.state IS NOT '安全拦截'

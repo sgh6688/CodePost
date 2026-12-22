@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,68 @@ class Sealed(unittest.TestCase):
             self.assertEqual(z.infolist()[0].wz_aes_strength, 3)
             self.assertIn(b'secret response', z.read('reply.txt', pwd=key.encode()))
         self.assertNotIn(key, str(list(self.db.iterdump()))+str(self.asked)+str(self.logs))
+
+    def test_explicit_history_shows_actual_key_and_raw_mail(self):
+        import audit, http.client
+        folder = Path(self.folder)
+        msg = mail(text='新建会话\n回信口令：custom-one-time\n请分析')
+        with patch('sealed.default_key', side_effect=AssertionError('不应读取默认口令')) as default, \
+             patch('sealed.protect', return_value=b'protected-custom') as protect:
+            self.process(msg)
+            default.assert_not_called()
+            protect.assert_called_once_with('custom-one-time')
+        self.assertNotIn('custom-one-time', str(list(self.db.iterdump())) + str(self.asked) + str(self.logs))
+        row = self.db.execute('SELECT question,email_text FROM intake').fetchone()
+        self.assertIn('新建会话', row['email_text'])
+        self.assertIn('回信口令：[已隐藏]', row['email_text'])
+        self.assertNotIn('custom-one-time', row['email_text'])
+        self.assertEqual(self.db.execute('SELECT question FROM archive').fetchone()[0], '请分析')
+        with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value='custom-one-time') as reveal:
+            html = audit.publish_console(folder, viewer)
+            data = json.loads(html.read_text(encoding='utf8').split('id=data>')[1].split('</script>')[0])
+            job = data['jobs'][0]
+            self.assertEqual(job['crypto']['source'], '单次口令')
+            self.assertEqual(job['email_text'], row['email_text'])
+            self.assertEqual(job['question'], '请分析')
+            flow = data['intakes'][0]
+            self.assertEqual((flow['question'], flow['task_question']), (row['email_text'], '请分析'))
+            conn = http.client.HTTPConnection('127.0.0.1', viewer.port, timeout=3)
+            try:
+                conn.request('POST', '/', body=job['crypto']['ticket'] + ':' + str(job['id']),
+                             headers={'Origin': 'null', 'Content-Type': 'text/plain'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read().decode('utf8'), 'custom-one-time')
+            finally:
+                conn.close()
+            reveal.assert_called_once_with(b'protected-custom')
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_console_shows_original_mail_and_explicit_password_ui(self):
+        import audit, os
+        from playwright.sync_api import sync_playwright, expect
+        folder = Path(self.folder)
+        self.keys['zip/default/' + str(C['account'])] = 'DEFAULT-KEY'
+        with patch('sealed.protect', return_value=b'protected-custom'):
+            self.process(mail(text='新建会话\n口令：CUSTOM-KEY\n请分析'))
+        with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value='CUSTOM-KEY'), sync_playwright() as pw:
+            html = audit.publish_console(folder, viewer)
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page = browser.new_page()
+            page.goto(html.as_uri())
+            for tab in ('flow', 'tasks'):
+                page.click('#t-' + tab)
+                detail = page.locator('#detail')
+                expect(detail).to_contain_text('邮件原文')
+                expect(detail).to_contain_text('新建会话')
+                expect(detail).to_contain_text('口令：[已隐藏]')
+                expect(detail).to_contain_text('实际执行的任务正文')
+                expect(detail).to_contain_text('单次口令')
+                expect(detail).to_contain_text('本次邮件指定，只用于本次')
+                detail.get_by_role('button', name='查看口令').click()
+                expect(detail).to_contain_text('CUSTOM-KEY', timeout=3000)
+                expect(detail).not_to_contain_text('DEFAULT-KEY')
+            browser.close()
 
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
     def test_local_history(self):

@@ -435,6 +435,9 @@ def open_db(path, emit=lambda *args: None):
         AND j.rowid NOT IN (SELECT job FROM intake WHERE job IS NOT NULL);
     INSERT OR IGNORE INTO migrations VALUES('intake_v1');
     """)
+    if 'email_text' not in {row[1] for row in db.execute('PRAGMA table_info(intake)')}:
+        with db:
+            db.execute('ALTER TABLE intake ADD COLUMN email_text TEXT')
     for item in db.execute('SELECT * FROM recovering'):
         emit('恢复', f"#{item['id']} 上次中断 · {item['state']} / {item['delivery']} · 结果未知，不自动重做，请核对会话及发件记录", 'WARN')
     db.execute('DROP TABLE recovering')
@@ -584,11 +587,14 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     ).fetchone():
         emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
         return
-    try:
-        q = None if problem else body(m)
-    except (ValueError, LookupError):
-        q = None
-    q, supplied, mode = sealed.controls(q)
+    raw = None
+    if not problem:
+        try:
+            raw = body(m)
+        except (ValueError, LookupError):
+            raw = None
+    q, supplied, mode = sealed.controls(raw)
+    email_text = sealed.redact_controls(raw) if raw is not None else None
     pending = db.execute(
         "SELECT j.rowid AS id,j.owner,j.question,j.parent,e.encrypted,e.consumed FROM jobs j "
         "JOIN envelopes e ON e.job=j.rowid WHERE j.account=? AND j.rid=? AND e.waiting=1",
@@ -599,11 +605,12 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             problem = '补口令不允许跨邮箱续接，请用原发件邮箱回复最新的口令提示。'
         if not supplied and q and len(q.strip().splitlines()) == 1:
             supplied = q.strip()
-        q = None  # never log a password reply, even when malformed or rate limited
+            email_text = '（口令回复的明文内容已隐藏）'
+        q = None  # never store a bare password reply, even when malformed or rate limited
     meta = meta or {}
     with db:
         cur = db.execute(
-            "INSERT OR IGNORE INTO intake(stamp,uid,box,account,owner,mid,subject,question) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO intake(stamp,uid,box,account,owner,mid,subject,question,email_text) VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 stamp_now(),
                 meta.get("uid"),
@@ -613,6 +620,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 mid,
                 subject,
                 (q or "")[:2000] if not problem else None,
+                email_text,
             ),
         )
         iid = cur.lastrowid
@@ -660,8 +668,6 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         parent = ''
         if not q:
             problem = '本次任务未执行。请补充任务内容，在“新建会话”下一行写明具体要求。'
-        with db:
-            db.execute('UPDATE intake SET question=? WHERE id=?', (q[:2000], iid))
         note = '用户主动要求新建会话，不继承历史上下文'
         intake_note(db, iid, '会话', note)
         emit('会话', f'流水 #{iid} · {note}', 'INFO')
