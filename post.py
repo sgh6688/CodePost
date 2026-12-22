@@ -899,7 +899,7 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
     if j["state"] == "已收到":
         sid, blocked_parent, refusal = resolve_parent(db, c, j['owner'], j['parent'], j['subject'])
         state = "未提交"
-        result = "无法确认会话，请新建带标记的邮件并说明上下文。"
+        result = ""
         if j["result"]:
             emit("解析", f"#{j['rowid']} 未处理模型 · 原因：{brief(j['result'], 300)}", "WARN")
             sid = None  # Handling notices must never become session anchors.
@@ -912,7 +912,13 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
             emit("解析", f"#{j['rowid']} 未回复 · 原因：正文无法可靠提取 · 将发送处理提示", "WARN")
             result = "无法区分新增正文，请用纯文本在顶部重发，删除签名和引用（附件可保留）。"
         elif not (sid or not j["parent"] or blocked_parent):
-            emit("解析", f"#{j['rowid']} 未回复 · 原因：无法确认上一轮会话 · 将发送处理提示", "WARN")
+            detail = ("邮件的引用信息缺失或异常，飞笺无法判断你回复的是哪封邮件。"
+                      if j["parent"] == "?" else
+                      "飞笺找不到这封邮件对应的可用会话。如果你回复的是旧版飞笺的邮件，可能是升级后未迁移历史会话记录。")
+            result = ("已收到你的邮件，但本次任务未执行。\n\n" + detail +
+                      "\n\n请新建邮件，不要回复或转发。请在主题中保留任务所需的主题标记，"
+                      "在正文中写明任务要求和必要的背景，并重新附上所需附件。")
+            emit("解析", f"#{j['rowid']} 本次任务未执行 · {detail} · 将发送处理提示", "WARN")
         elif sid or not j["parent"] or blocked_parent:
             try:
                 emit(

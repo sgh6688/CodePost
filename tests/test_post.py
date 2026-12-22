@@ -449,6 +449,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(out[0]["In-Reply-To"], "<43@example.org>")
         db.close()
 
+    def test_thread_notice(self):
+        for parent, reason in [("<old@example.org>", "升级后未迁移"), (None, "引用信息缺失或异常")]:
+            with self.subTest(parent=parent), closing(p.open_db(":memory:")) as db:
+                sent, logs, calls = [], [], []
+                p.enqueue(db, mail(parent=parent, subject="回复：[OC] 文档"), C)
+                p.step(db, C, lambda: calls.append(1), lambda *_: calls.append(2), sent.append,
+                       lambda *args: logs.append(args[1]))
+                self.assertEqual(calls, [])
+                self.assertEqual(len(sent), 1)
+                text = sent[0].get_content()
+                for phrase in (reason, "本次任务未执行", "新建邮件", "主题标记", "不要回复", "附件"):
+                    self.assertIn(phrase, text)
+                self.assertIn(reason, ' '.join(logs))
+                self.assertNotIn("old@example.org", text)
+
     def test_identity(self):
         m = mail()
         m.replace_header("From", "a@example.org <other@example.org>")
