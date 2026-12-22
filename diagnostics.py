@@ -140,7 +140,8 @@ def _wait(c, pw, pending, emit, cancel, stage='', verified=None):
                         del pending[target]
                         break
     for target in pending:
-        emit(area, target + ' · ' + stage + '待确认', 'WARN')
+        tail = (stage + '待确认') if stage or not verified else '待确认 · 尚未收到合格回复，请对方回复后再点「校验回复」'
+        emit(area, target + ' · ' + tail, 'WARN')
 
 
 def _chain(c, pw, service_factory, emit, cancel):

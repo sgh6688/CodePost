@@ -175,6 +175,11 @@ class Tests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             p.body(mail(text="> old\nnew"))
+        m = mail()
+        m.clear_content()
+        m.set_content('<html><body><p>你好，<b>测试</b></p><div class="gmail_quote">旧邮件内容</div>'
+                      '<script>hide()</script><p>第二段</p></body></html>', subtype='html')
+        self.assertEqual(p.body(m), '你好，测试\n\n第二段')
 
     def test_task_prompt(self):
         text = p.prompt("请检查版本并汇报")

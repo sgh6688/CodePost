@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
+from html.parser import HTMLParser
 from pathlib import Path
 
 import guard
@@ -213,19 +214,80 @@ def admit(m, c, emit=lambda *args: None):
     return a
 
 
+_HTML_BLOCKS = {'p', 'div', 'li', 'tr', 'td', 'th', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'header', 'footer', 'table', 'ul', 'ol'}
+_HTML_VOID = {'br', 'img', 'meta', 'link', 'hr', 'input', 'wbr', 'area', 'base', 'col', 'embed', 'param', 'source', 'track'}
+_HTML_SKIP = {'script', 'style', 'head', 'title', 'noscript'}
+_HTML_QUOTE = re.compile(r'(^|\s)(gmail_quote|blockquote|quote|reply|divRplyFwdMsg|history)(\s|$)', re.I)
+
+
+class _HTMLText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.stack, self.skip = [], [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _HTML_VOID:
+            if tag == 'br' and not self.skip:
+                self.out.append('\n')
+            return
+        attr = dict(attrs)
+        marker = ' '.join(str(attr.get(k) or '') for k in ('class', 'id'))
+        add = int(bool(tag in _HTML_SKIP or tag == 'blockquote' or
+                       (tag == 'div' and _HTML_QUOTE.search(marker))))
+        self.stack.append((tag, add))
+        self.skip += add
+        if not self.skip and tag in _HTML_BLOCKS:
+            self.out.append('\n')
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == 'br' and not self.skip:
+            self.out.append('\n')
+
+    def handle_endtag(self, tag):
+        if not self.stack:
+            return
+        _, add = self.stack.pop()
+        self.skip = max(0, self.skip - add)
+        if not self.skip and tag in _HTML_BLOCKS:
+            self.out.append('\n')
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+
+def html_text(source):
+    parser = _HTMLText()
+    parser.feed(source)
+    parser.close()
+    text = ''.join(parser.out).replace('\xa0', ' ')
+    lines = [line.rstrip() for line in text.splitlines()]
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip('\n')
+
+
 def body(m):
     parts = [
         x
         for x in m.walk()
         if x.get_content_type() == "text/plain" and not x.is_attachment() and not x.get_filename()
     ]
-    if len(parts) != 1:
+    if len(parts) == 1:
+        part = parts[0]
+        if part.defects or part.get_param("format") == "flowed":
+            raise ValueError()
+        text = part.get_content(errors="strict")
+    elif not parts:
+        html_parts = [
+            x for x in m.walk()
+            if x.get_content_type() == "text/html" and not x.is_attachment() and not x.get_filename()
+        ]
+        if len(html_parts) != 1 or html_parts[0].defects:
+            raise ValueError()
+        text = html_text(html_parts[0].get_content(errors="strict"))
+    else:
         raise ValueError()
-    text = parts[0].get_content(errors="strict")
     out = []
     fence = False
-    if parts[0].defects or parts[0].get_param("format") == "flowed":
-        raise ValueError()
     lines = text.splitlines()
     for i, line in enumerate(lines):
         if line.lstrip().startswith("```"):
