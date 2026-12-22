@@ -910,7 +910,12 @@ def gui():
 
     srv = ttk.Frame(tabs,padding=9)
     tabs.add(srv,text='服务器与 OpenCode')
-    srv.columnconfigure(1,weight=1)
+    srv.columnconfigure(1, weight=1)
+
+    def server_hint(row, text):
+        ttk.Label(srv, text=text, foreground='#48617a', anchor='w').grid(
+            row=row, column=3, columnspan=3, sticky='ew', padx=(10, 5), pady=4)
+
     for i, k in enumerate(("imap", "smtp")):
         field(srv, i, 0, k, k.upper() + " 服务器")
         field(srv, i, 2, k + "_port", "端口")
@@ -922,8 +927,8 @@ def gui():
         record('面板', '已选择工程目录' if folder else '取消选择工程目录')
         if folder:
             v["workspace"].set(folder)
-    ttk.Button(srv, text="选择目录", command=browse).grid(row=2,column=2)
-    ttk.Label(srv, text="用于执行邮件任务的工作目录").grid(row=2,column=3,columnspan=3)
+    ttk.Button(srv, text="选择目录", command=browse).grid(row=2, column=2, sticky='ew', padx=5)
+    server_hint(2, '执行邮件任务时使用的工作目录。')
 
     field(srv, 3, 0, "opencode_path", "OpenCode 程序路径")
     def choose_cli():
@@ -931,15 +936,17 @@ def gui():
         record('面板','已选择程序' if filename else '取消选择程序')
         if filename:
             v["opencode_path"].set(filename)
-    ttk.Button(srv, text="选择程序", command=choose_cli).grid(row=3,column=2)
-    ttk.Label(srv, text="桌面版：resources 下的 opencode-cli.exe").grid(row=3,column=3,columnspan=3)
+    ttk.Button(srv, text="选择程序", command=choose_cli).grid(row=3, column=2, sticky='ew', padx=5)
+    server_hint(3, '桌面版选 resources 下的 opencode-cli.exe。')
 
     field(srv, 4, 0, 'poll_seconds', '收信间隔（秒）')
-    ttk.Label(srv,text='默认 30，范围 10–900；独立轮询收信。').grid(row=4,column=2,columnspan=4)
+    server_hint(4, '默认 30 秒，范围 10–900 秒。')
     field(srv, 5, 0, 'mail_limit_mb', '附件上限（MB）')
-    ttk.Label(srv,text='默认 20，范围 1–200；超限会回复失败说明。').grid(row=5,column=2,columnspan=4)
+    server_hint(5, '默认 20 MB，范围 1–200 MB。')
     field(srv, 6, 0, 'concurrency', '并发上限')
-    field(srv, 6, 2, 'timeout_minutes', '任务超时（分钟）')
+    server_hint(6, '默认 3 项，范围 1–8 项。')
+    field(srv, 7, 0, 'timeout_minutes', '任务超时（分钟）')
+    server_hint(7, '默认 60 分钟，范围 1–240 分钟。')
     for btn in srv.winfo_children():
         if isinstance(btn,ttk.Button):
             inputs.append((btn,'normal'))

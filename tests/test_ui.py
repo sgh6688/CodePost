@@ -350,6 +350,15 @@ class Desktop(unittest.TestCase):
             def inspect(root):
                 root.update_idletasks()
                 labels = {str(x.cget('text')): x for x in walk(root) if 'text' in x.keys()}
+                panel = labels['选择目录'].master
+                tabs = panel.master
+                tabs.select(panel); root.update_idletasks()
+                hints = [w for w in panel.winfo_children() if w.winfo_class() == 'TLabel']
+                self.assertEqual(len(hints), 6)
+                self.assertEqual(len({w.winfo_x() for w in hints}), 1)
+                self.assertTrue(all(w.winfo_reqwidth() <= w.winfo_width() for w in hints))
+                self.assertEqual(labels['选择程序'].winfo_x(), labels['选择目录'].winfo_x())
+                self.assertEqual(labels['选择程序'].winfo_width(), labels['选择目录'].winfo_width())
                 labels['更新日志'].invoke(); root.update_idletasks()
                 win = next(x for x in root.winfo_children() if isinstance(x, tk.Toplevel))
                 notes = next(x for x in walk(win) if isinstance(x, tk.Text))

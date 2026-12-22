@@ -46,6 +46,14 @@ class Documentation(unittest.TestCase):
             path = ROOT / name if name == 'README.md' else DOCS / name
             self.assertNotIn('2.0.0', read(path), name)
 
+    def test_release_sections(self):
+        entries = read(ROOT / 'CHANGELOG.md').split('\n## [')[1:]
+        self.assertTrue(entries)
+        for entry in entries:
+            header, body = entry.split('\n', 1)
+            self.assertRegex(body.strip(), r'^### (新增|改进|修复)\n\n- ', header)
+            self.assertNotIn('- **', body, header)
+
     def test_traceability(self):
         spec = read(DOCS / '需求规格说明.md')
         matrix = read(DOCS / '验证与验收记录.md').split('## 2. 按需求编号追溯')[1].split('## 3.')[0]

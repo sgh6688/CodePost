@@ -65,11 +65,12 @@ class Manual(unittest.TestCase):
 
         def command(name, uid, part, *rest):
             if name == 'SEARCH':
-                return 'OK', [b'1 2 3 4']
+                return 'OK', [' '.join(map(str, sorted(self.messages))).encode()]
             self.assertIn('BODY.PEEK', part)
             if 'HEADER' not in part:
                 self.reads.append(int(uid))
-            return 'OK', [(b'', self.messages[int(uid)].as_bytes())]
+            raw = self.messages[int(uid)].as_bytes()
+            return 'OK', [(b'', raw.partition(b'\n\n')[0] + b'\n\n' if 'HEADER' in part else raw)]
         box.uid.side_effect = command
 
     def test_isolated_scan_failure(self):
@@ -99,8 +100,9 @@ class Manual(unittest.TestCase):
             db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(1,1,1)')
         for n, (parent, tail) in enumerate(((rid, other), (other, rid)), 1):
             self.messages[n] = mail(str(n), parent=parent, References=tail, text='bare-never-show')
-        items = self.api('scan', {'preview': True})['items']
+        items = self.api('scan', {'preview': True, 'searchable': True})['items']
         self.assertEqual(len(items), 2)
+        self.assertNotIn('bare-never-show', str(items))
         for item in items:
             with self.subTest(uid=item['uid']):
                 self.assertIn('已隐藏', item['summary'])
@@ -134,6 +136,26 @@ class Manual(unittest.TestCase):
             self.assertFalse(db.execute('SELECT * FROM ' + table).fetchall())
         self.assertNotIn('bare-never-show', str([row[0] for row in db.execute('SELECT detail FROM ops')]))
 
+    def test_searchable_batch(self):
+        self.mailbox()
+        self.messages[2] = mail('2', subject='[OC] ' + '长'*150 + '主题尾',
+                                Date='Fri, 10 Apr 2026 23:46:02 -0400',
+                                text='口令：never-show\n' + '中'*70000 + '正文尾')
+        result = self.api('scan', {'preview': True, 'searchable': True})
+        self.assertEqual(result.get('scanned'), 4)
+        first, second = result['items']
+        self.assertIn('主题尾', first['subject'])
+        self.assertIn('正文尾', first['searchText'])
+        self.assertNotIn('never-show', str(result))
+        self.assertEqual(first['sent'], '2026-04-11T03:46:02+00:00')
+        self.assertIsNone(second['sent'])
+        self.assertEqual(self.reads, [2, 1])
+        # A matching ticket must not override a later authorization change.
+        (self.home / 'settings.json').write_text(json.dumps(dict(C, allow=C['allow'][1:])), encoding='utf8')
+        self.assertEqual(self.api('enqueue', {'selected': [first['ticket']]})['accepted'], 0)
+        for table in ('jobs', 'cursor', 'intake'):
+            self.assertFalse(self.db.execute('SELECT * FROM ' + table).fetchall())
+
     def test_preview(self):
         self.mailbox()
         self.messages[2] = mail('2', text='口令：never-show\n正文  内容' + '中'*300 + '末尾')
@@ -166,6 +188,66 @@ class Manual(unittest.TestCase):
         self.assertEqual([r['uid'] for r in self.api('scan')['items']], [1])
 
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_scan_filters(self):
+        import os
+        from playwright.sync_api import sync_playwright
+        self.mailbox()
+        for uid in range(5, 33):
+            self.messages[uid] = mail(str(uid), sender='other@example.org')
+        self.messages[32] = mail('32', subject='[OC] Quarterly', Date='Fri, 10 Apr 2026 23:46:02 -0400',
+                                 text='中'*500 + 'NeedleTail')
+        self.messages[32].add_attachment(b'abc', maintype='application', subtype='pdf', filename='a.pdf')
+        self.messages[31] = mail('31')
+        self.messages[1] = mail('1', text='NeedleTail')
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.environ.get('CODEPOST_CHROMIUM'), headless=True)
+            page = browser.new_page(timezone_id='Asia/Shanghai')
+            page.set_default_timeout(4000)
+            posts = []
+            page.on('request', lambda req: posts.append(req.post_data or ''))
+            page.goto(self.viewer.url)
+            page.click('#t-flow')
+            page.click('#scanInbox')
+            page.wait_for_selector('#uid-32')
+            rows = page.locator('#inboxList .preview-row:visible')
+            self.assertEqual(rows.count(), 2)
+            self.assertIn('2026-04-11 11:46', rows.first.inner_text())
+            self.assertIn('附件 1', rows.first.inner_text())
+            self.assertNotIn('NeedleTail', page.text_content('#inboxList'))
+            page.check('#uid-31')
+            q = page.locator('#inboxQuery')
+            q.fill('quarterly')
+            self.assertEqual(rows.count(), 1)
+            self.assertTrue(page.is_disabled('#queueSelected'))
+            q.fill(C['allow'][0].upper())
+            self.assertEqual(rows.count(), 2)
+            self.assertFalse(page.is_checked('#uid-31'))
+            page.fill('#inboxStart', '2026-04-11T11:46')
+            page.fill('#inboxEnd', '2026-04-11T11:46')
+            self.assertEqual(rows.count(), 1)
+            page.fill('#inboxEnd', '2026-04-11T11:45')
+            self.assertEqual(rows.count(), 0)
+            self.assertIn('早于', page.inner_text('#inboxCount'))
+            page.click('#inboxReset')
+            q.fill('needletail')
+            self.assertEqual(rows.count(), 1)
+            self.assertEqual(self.reads, [32, 31])
+            page.check('#uid-32')
+            page.click('#olderInbox')
+            page.wait_for_selector('#uid-1')
+            self.assertEqual(q.input_value(), 'needletail')
+            self.assertEqual(rows.count(), 1)
+            self.assertTrue(page.is_disabled('#queueSelected'))
+            self.assertFalse(page.is_visible('#olderInbox'))
+            self.assertIn('2 封', page.inner_text('#inboxHint'))
+            page.click('#closeInbox')
+            self.assertEqual(q.input_value(), '')
+            self.assertNotIn('needletail', str(posts))
+            self.assertNotIn('needletail', '\n'.join(self.db.iterdump()))
+            self.assertFalse(self.db.execute('SELECT * FROM intake').fetchall())
+            browser.close()
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
     def test_checkboxes(self):
         from playwright.sync_api import sync_playwright
         import os
@@ -182,9 +264,10 @@ class Manual(unittest.TestCase):
             self.assertEqual(choices.count(), 2)
             self.assertTrue(page.is_disabled('#queueSelected'))
             choices.first.check()
-            self.assertIn('private-body', page.inner_text('#inboxList'))
+            self.assertNotIn('private-body', page.text_content('#inboxList'))
             page.locator('#inboxList button').first.click()
             page.locator('#inboxList pre').first.wait_for()
+            self.assertIn('private-body', page.inner_text('#inboxList'))
             self.assertFalse(self.db.execute('SELECT * FROM intake').fetchall())
             page.click('#privacy')
             self.assertFalse(page.is_visible('#closeInbox'))

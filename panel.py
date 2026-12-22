@@ -149,7 +149,12 @@ tr:last-child td{border-bottom:0}
 @media(max-width:640px){.topbar,.detail-head,.item-head{flex-wrap:wrap}.tabs{flex-wrap:nowrap;overflow:auto;padding:8px}.tab{white-space:nowrap;padding:7px 10px}.shell{padding:12px}#detail,#logs,.panel{padding:16px}.event,.log-row,.preview-row{grid-template-columns:1fr;gap:4px}.bar{grid-template-columns:100px 1fr 34px}.charts .panel{overflow:auto}.search-wrap,.filter-field,.stamp{min-width:0}.kpi{margin-block:6px}.stamp{margin-left:0}}
 footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 .preview-row{display:grid;grid-template-columns:160px 1fr;gap:12px;padding:8px 0;border-bottom:1px dashed #e8eef5;font-size:13px}
-#inboxList .preview-row{grid-template-columns:20px 1fr;align-items:center;cursor:pointer;overflow-wrap:anywhere}
+#inboxFilters input{height:38px;border:1px solid #d5e1ee;border-radius:9px;padding:8px 10px;color:#1a3653;font:inherit;font-size:14px;max-width:100%;min-width:0}
+#inboxList .preview-row{grid-template-columns:20px minmax(0,1fr) auto;align-items:center;overflow-wrap:anywhere;padding:14px 0}
+#inboxList label{display:block;font-weight:600;font-size:15px;cursor:pointer}
+#inboxList .mail-meta{display:flex;flex-wrap:wrap;gap:4px 20px;margin-top:6px;color:var(--muted)}
+#inboxList pre{grid-column:2/-1;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:45vh;margin:0;padding:14px;background:#f5f8fc;border-radius:10px}
+@media(max-width:640px){#inboxList .preview-row{gap:8px}#inboxList pre{grid-column:1/-1}}
 #manualInbox button:disabled{opacity:.55;cursor:default}
 .preview-row time{color:var(--muted);font-variant-numeric:tabular-nums}
 @media(max-width:1000px){#grid{grid-template-columns:1fr}aside.list{max-height:320px}.stats-cards{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.shell{padding:18px}.topbar{padding:14px 18px}.tabs{padding:10px 18px}}
@@ -180,6 +185,13 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
     <button class="btn" id="queueSelected" disabled>收取所选</button>
     <span class="sub" id="inboxHint" role="status">每次只读扫描 30 封，含已读邮件；不移动自动收信起点。</span>
   </div>
+  <div class="filter-row" id="inboxFilters" hidden>
+    <label class="search-wrap">本批关键词<input id="inboxQuery" type="search" autocomplete="off" spellcheck="false" placeholder="主题、正文或发件人邮箱"></label>
+    <label class="filter-field">发件时间从（本地）<input id="inboxStart" type="datetime-local" autocomplete="off"></label>
+    <label class="filter-field">至（含该分钟）<input id="inboxEnd" type="datetime-local" autocomplete="off"></label>
+    <button class="btn ghost" id="inboxReset">清空筛选</button>
+  </div>
+  <div class="sub" id="inboxCount" role="status" hidden></div>
   <div id="inboxList"></div>
 </section>
 <section id="securityView" hidden></section>
@@ -997,17 +1009,66 @@ async function refreshQueue(){
 }
 function bindInbox(){
   const scan=$('scanInbox'),older=$('olderInbox'),send=$('queueSelected'),list=$('inboxList'),hint=$('inboxHint');
-  const close=$('closeInbox');
-  let before=null;
+  const close=$('closeInbox'),filters=$('inboxFilters'),count=$('inboxCount');
+  const query=$('inboxQuery'),start=$('inboxStart'),end=$('inboxEnd');
+  let before=null,rows=[],busy=false;
+  const selected=()=>rows.filter(r=>!r.row.hidden&&r.choice.checked).map(r=>r.choice.value);
+  function updateSelection(){send.disabled=busy||!selected().length}
+  function clearFields(){query.value=start.value=end.value=''}
+  function clearBatch(){
+    before=null;rows=[];list.replaceChildren();count.textContent='';
+    older.hidden=filters.hidden=count.hidden=close.hidden=send.disabled=true;
+  }
   close.onclick=()=>{
-    auditAction('closeInbox');before=null;list.replaceChildren();hint.textContent='';
-    older.hidden=close.hidden=send.disabled=true;scan.focus();
+    auditAction('closeInbox');clearBatch();clearFields();hint.textContent='';scan.focus();
   };
-  const selected=()=>Array.from(list.querySelectorAll('input:checked'),n=>n.value);
-  list.onchange=()=>{send.disabled=!selected().length};
+  function filterBatch(){
+    const q=query.value.trim().toLowerCase(),from=start.value,to=end.value;
+    const invalid=!start.validity.valid||!end.validity.valid||(from&&to&&from>to);
+    let matches=0;
+    for(const {row,choice,fields,minute} of rows){
+      row.hidden=!!(invalid||(from&&(!minute||minute<from))||(to&&(!minute||minute>to))||
+        (q&&!fields.some(text=>text.includes(q))));
+      if(row.hidden)choice.checked=false;
+      else matches++;
+    }
+    count.textContent=invalid?'请填写有效时间，结束时间不能早于开始时间。':
+      `本批匹配 ${matches} / ${rows.length} 封 · 仅检索本批可读的脱敏内容，时间未知不参与时间筛选。`;
+    updateSelection();
+  }
+  filters.oninput=filterBatch;
+  $('inboxReset').onclick=()=>{clearFields();filterBatch();query.focus()};
+  list.onchange=updateSelection;
+  function addRow(item){
+    const row=el(list,'div','','preview-row');
+    const choice=el(row,'input','');choice.type='checkbox';choice.value=item.ticket;choice.id='uid-'+item.uid;
+    const box=el(row,'div','');
+    el(box,'label',item.subject||'（无主题）').htmlFor=choice.id;
+    const meta=el(box,'div','','mail-meta');
+    const date=new Date(item.sent);
+    const minute=item.sent?new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16):'';
+    el(meta,'time','发件时间 '+(minute.replace('T',' ')||'未知'));
+    el(meta,'span','发件人 '+item.sender);
+    el(meta,'span','附件 '+(item.files??'未知'));
+    const fields=[item.subject,item.sender,item.searchText||''].map(s=>s.toLowerCase());
+    rows.push({row,choice,fields,minute});
+    const more=el(row,'button','查看详情','btn small');
+    const ticket=item.ticket;
+    more.onclick=async()=>{
+      const shown=row.querySelector('pre');
+      if(shown){shown.remove();more.textContent='查看详情';return}
+      more.disabled=true;auditAction('preview');
+      try{
+        const data=await consoleRequest('preview',{ticket});
+        if(data.error)throw Error();
+        el(row,'pre',data.body||'（无正文）');more.textContent='收起详情';
+      }catch{auditAction('previewError');el(row,'pre','详情读取失败，请重新扫描或在邮箱核对。');more.textContent='收起提示'}
+      finally{more.disabled=false}
+    };
+  }
   async function request(action,data){
-    scan.disabled=older.disabled=send.disabled=true;
-    list.replaceChildren();older.hidden=close.hidden=true;
+    busy=scan.disabled=older.disabled=true;clearBatch();
+    if(action==='enqueue')clearFields();
     hint.textContent=action==='scan'?'正在只读扫描邮件…':'正在核对并收取所选邮件…';
     try{
       const result=await consoleRequest(action,data);
@@ -1016,33 +1077,19 @@ function bindInbox(){
         return;
       }
       before=result.before;older.hidden=!before;
-      hint.textContent=result.items.length?'只收取本页勾选项，仍执行授权、安全与限流检查。翻页会清空选择。':'这批邮件中没有可收取的未处理邮件。';
-      if(result.failed)hint.textContent+=` 另有 ${result.failed} 封邮件头读取失败。`;
-      for(const item of result.items){
-        const row=el(list,'div','','preview-row');
-        const choice=el(row,'input','');choice.type='checkbox';choice.value=item.ticket;
-        choice.id='uid-'+item.uid;
-        const box=el(row,'div','');
-        el(box,'label',`UID ${item.uid} · ${item.sender} · ${item.subject} · 附件 ${item.files??'未知'}`).htmlFor=choice.id;
-        el(box,'p',item.summary||'（无正文）');
-        const more=el(box,'button','查看详情','btn small');
-        more.onclick=async()=>{
-          const shown=box.querySelector('pre');
-          if(shown){shown.remove();more.textContent='查看详情';return}
-          more.disabled=true;auditAction('preview');
-          try{
-            const data=await consoleRequest('preview',{ticket:item.ticket});
-            if(data.error)throw Error();
-            el(box,'pre',data.body||'（无正文）');more.textContent='收起详情';
-          }catch{auditAction('previewError');el(box,'pre','详情读取失败，请重新扫描或在邮箱核对。');more.textContent='收起提示'}
-          finally{more.disabled=false}
-        };
-      }
-    }catch{hint.textContent='操作未完成。请核对邮箱设置和收件流水，再重新扫描。'}
-    finally{scan.disabled=older.disabled=close.hidden=false}
+      hint.textContent=`本批按收件箱 UID 倒序扫描 ${result.scanned} 封（含已读）。`+
+        (before?'可继续查更早一批，保留筛选、清空勾选。':'已到最早一批。')+
+        '仅收取当前可见勾选项，仍执行授权、安全与限流检查。';
+      if(result.failed)hint.textContent+=` ${result.failed} 封邮件头读取失败。`;
+      const missing=result.items.filter(i=>i.searchText==null).length;
+      if(missing)hint.textContent+=` ${missing} 封正文读取失败或超限，未检索正文。`;
+      result.items.forEach(addRow);
+      filters.hidden=count.hidden=false;filterBatch();
+    }catch{clearBatch();hint.textContent='操作未完成。请核对邮箱设置和收件流水，再重新扫描。'}
+    finally{busy=scan.disabled=older.disabled=close.hidden=false;updateSelection()}
   }
-  scan.onclick=()=>request('scan',{preview:true});
-  older.onclick=()=>request('scan',{before,preview:true});
+  scan.onclick=()=>request('scan',{preview:true,searchable:true});
+  older.onclick=()=>request('scan',{before,preview:true,searchable:true});
   send.onclick=()=>request('enqueue',{selected:selected()});
 }
 let searchVersion=0,searchKey='',cursors=[],hit=null,extraOwners=[];

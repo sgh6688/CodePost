@@ -1,5 +1,6 @@
 """Authenticated console commands. Keep mailbox credentials on the desktop."""
 from contextlib import closing
+from datetime import timezone
 import json
 import secrets
 import re
@@ -273,7 +274,8 @@ class Console:
             validity, _ = post.mailbox_ids(box, defer_search=True)
             key = json.dumps([c['account'], c['imap'], validity])
             if action == 'scan':
-                return self.scan(db, c, box, key, data.get('before', 4294967296), data.get('preview') is True)
+                return self.scan(db, c, box, key, data.get('before', 4294967296),
+                                 data.get('preview') is True, data.get('searchable') is True)
             if action == 'preview':
                 if saved != key:
                     raise ValueError()
@@ -321,7 +323,17 @@ class Console:
         text = re.sub(r'(?m)^([ \t>]*>[ \t>]*)', '', text)
         return sealed.redact_controls(text), files
 
-    def scan(self, db, c, box, key, before, preview=False):
+    @staticmethod
+    def sent_time(header):
+        try:
+            dates = header.get_all('Date', [])
+            if len(dates) == 1 and dates[0].datetime and dates[0].datetime.tzinfo:
+                return dates[0].datetime.astimezone(timezone.utc).isoformat()
+        except (ValueError, OverflowError, IndexError, TypeError):
+            pass  # A malformed optional date must not discard a candidate.
+        return None
+
+    def scan(self, db, c, box, key, before, preview=False, searchable=False):
         if type(before) is not int or not 0 < before <= 4294967296:
             raise ValueError()
         status, rows = box.uid('SEARCH', None, 'ALL')
@@ -329,6 +341,9 @@ class Console:
             raise RuntimeError()
         uids = sorted((int(u) for u in rows[0].split() if 0 < int(u) < before), reverse=True)
         failed = 0
+        # Bound the local filter payload separately from the per-message PEEK.
+        # Omit entire bodies that do not fit; the UI reports incomplete coverage.
+        remaining = 8 * 1024 * 1024
         items, tickets, seen = [], {}, set()
         for uid in uids[:30]:
             if self.closed.is_set():
@@ -360,11 +375,15 @@ class Console:
             seen.add((owner, mid))
             ticket = secrets.token_urlsafe(24)
             tickets[ticket] = uid, key, (owner, mid)
-            item = dict(uid=uid, ticket=ticket, sender=owner,
-                        subject=post.brief(sealed.redact_controls(str(header['Subject'])), 140))
+            item = dict(uid=uid, ticket=ticket, sender=owner, sent=self.sent_time(header),
+                        subject=post.brief(sealed.redact_controls(str(header['Subject'])),
+                                           65536 if searchable else 140))
             if preview:
                 try:
                     body, item['files'] = self.preview(db, box, uid, c, (owner, mid))
+                    if searchable and len(body) <= remaining:
+                        item['searchText'] = body
+                        remaining -= len(body)
                     flat = ' '.join(body.split())
                     item['summary'] = flat[:160] + ('…' if len(flat) > 160 else '')
                 except Exception:
@@ -372,4 +391,5 @@ class Console:
             items.append(item)
         self.tickets = tickets
         self.emit('IMAP', f'手动扫描完成 · 可选 {len(items)} 封 · 邮件头失败 {failed} 封')
-        return {'items': items, 'failed': failed, 'before': uids[29] if len(uids) > 30 else None}
+        return {'items': items, 'failed': failed, 'scanned': min(len(uids), 30),
+                'before': uids[29] if len(uids) > 30 else None}
