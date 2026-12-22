@@ -447,7 +447,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.6.1")
+    root.title("CodePost 飞笺    1.6.2")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -565,7 +565,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.6.1',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.6.2',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -1582,22 +1582,21 @@ def gui():
     cleared_prefix = ''
     log_lines = 7
     log_line_h = 20
-    log_max_lines = 7
-    log_max_h = 0
 
-    def fit_log_height():
+    def fit_log_height(shrink=False):
         nonlocal log_lines
         history.update_idletasks()
         count = history.count('1.0', 'end-1c', 'displaylines')
         total = int(count[0]) if count else 0
-        want = max(7, min(log_max_lines, total + 1))
-        if want <= log_lines:
-            return
-        delta = (want - log_lines) * log_line_h
         current_h = max(root.winfo_height(), 1)
-        new_h = min(log_max_h, current_h + delta)
-        if new_h > current_h:
-            history.configure(height=want)
+        room = max(0, (sh - 90 - current_h) // max(1, log_line_h))
+        desired = min(30, max(10, total + 1))
+        want = desired if shrink else min(desired, log_lines + room)
+        if want == log_lines or (not shrink and want < log_lines):
+            return
+        new_h = max(root.minsize()[1], min(sh - 90, current_h + (want - log_lines) * log_line_h))
+        history.configure(height=want)
+        if new_h != current_h:
             root.geometry(f'{root.winfo_width()}x{new_h}')
         log_lines = want
 
@@ -1610,6 +1609,7 @@ def gui():
         history.delete('1.0', 'end')
         history.insert('end', '已清屏 · 新日志会继续显示；历史仍保存在 log/CodePost.log')
         history.configure(state='disabled')
+        fit_log_height(shrink=True)
 
     def update_log():
         nonlocal last_log
@@ -1763,8 +1763,6 @@ def gui():
     root.minsize(min(w,750),min(h,530))
     root.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-12)}')
     log_line_h = font.Font(root=root, font=normal).metrics('linespace')
-    log_max_lines = max(7, min(16, 7 + max(0, (sh - 90 - h) // max(1, log_line_h))))
-    log_max_h = min(sh - 90, h + (log_max_lines - 7) * log_line_h)
     refresh()
     root.deiconify()
     bind_window_icon(root,icon)
