@@ -104,6 +104,8 @@ def validate(c):
     limit = c.get("mail_limit_mb", MAIL_MB)
     if type(limit) is not int or not 1 <= limit <= MAX_MAIL_MB:
         raise ValueError(f"附件上限：请填写 1–{MAX_MAIL_MB} 之间的整数（MB）")
+    if c.get('cross_mail', '否') not in ('是', '否'):
+        raise ValueError('跨邮箱续接：请选择是或否')
     if c.get("encrypt_reply", "否") not in ("是", "否"):
         raise ValueError("回信加密：请选择是或否")
     rate = c.get("rate_limit_pm", RATE_PM)
@@ -388,6 +390,9 @@ def open_db(path):
     CREATE INDEX IF NOT EXISTS recovery ON jobs(state) WHERE state='处理中';
     CREATE INDEX IF NOT EXISTS sending ON jobs(delivery) WHERE delivery='发送中';
     CREATE INDEX IF NOT EXISTS failed_sessions ON jobs(sid) WHERE state IN ('处理未知','处理失败');
+    CREATE INDEX IF NOT EXISTS thread_rid ON jobs(account,rid);
+    CREATE INDEX IF NOT EXISTS thread_mid ON jobs(account,mid);
+    CREATE INDEX IF NOT EXISTS thread_sid ON jobs(account,sid);
     CREATE INDEX IF NOT EXISTS by_reply ON jobs(account,owner,rid);
     CREATE TRIGGER IF NOT EXISTS received AFTER INSERT ON jobs BEGIN
       INSERT INTO archive VALUES(new.rowid,new.question,NULL,strftime('%Y-%m-%d %H:%M:%f','now','localtime'));
@@ -476,6 +481,42 @@ def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
     )
 
 
+CROSS_OFF = '当前未开启跨邮箱续接，本次任务未执行。请用发起任务的邮箱回复飞笺原答复，或新建带主题标记的邮件并说明上下文。'
+CROSS_INVALID = '无法确认跨邮箱续接权限，本次任务未执行。请直接回复飞笺答复，或新建带主题标记的邮件并说明上下文。'
+
+
+def session_owner(db, account, sid):
+    # Ownership belongs to the first turn, not the last participant.
+    row = db.execute('SELECT owner FROM jobs WHERE account=? AND sid=? ORDER BY rowid LIMIT 1',
+                     (account, sid)).fetchone()
+    return row[0] if row else None
+
+
+def resolve_parent(db, c, sender, parent, subject):
+    """Return session, fresh-after-first-block flag, and any explicit refusal."""
+    none = (None, False, None)
+    if not parent or parent == '?':
+        return none
+    rows = db.execute('SELECT owner,mid,rid,sid,state,delivery FROM jobs '
+                      'WHERE account=? AND (mid=? OR rid=?) LIMIT 2',
+                      (c['account'], parent, parent)).fetchall()
+    if len(rows) != 1:
+        return none
+    row = rows[0]
+    sid = row['sid']
+    origin = session_owner(db, c['account'], sid) if sid else row['owner']
+    if sender != row['owner'] or sender != origin:
+        if c.get('cross_mail') != '是':
+            return None, False, CROSS_OFF
+        if (re.match(r'^(?:(?:re|回复|答复)\s*[:：]\s*)*(?:转发|fw|fwd)\s*[:：]', subject, re.I)
+                or parent != row['rid'] or row['delivery'] != 'SMTP已接收' or not sid
+                or origin not in c['allow'] or row['owner'] not in c['allow']):
+            return None, False, CROSS_INVALID
+    if row['state'] not in ('已有答复', '安全拦截'):
+        return none
+    return sid, not sid and row['state'] == '安全拦截', None
+
+
 def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
     from diagnostics import is_diagnostic
     if is_diagnostic(m):
@@ -484,8 +525,8 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     a = admit(m, c, emit)
     if not a:
         return
-    if a == c['account'] and db.execute(
-        'SELECT 1 FROM jobs WHERE account=? AND rid=?', (a, str(m['Message-ID']))
+    if db.execute(
+        'SELECT 1 FROM jobs WHERE account=? AND rid=?', (c['account'], str(m['Message-ID']))
     ).fetchone():
         emit('收件', '未回复 · 忽略本机已生成的回复', 'INFO')
         return
@@ -497,8 +538,8 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         parent = refs[-1]
     if a == c['account']:
         # Self-mail must reply to our outgoing ID, never to the original request.
-        if (parent and not db.execute('SELECT 1 FROM jobs WHERE account=? AND owner=? AND rid=?',
-                (a,a,parent)).fetchone()) or (not parent and re.match(r'^(re|回复|答复)\s*[:：]',subject,re.I)):
+        if (parent and not db.execute('SELECT 1 FROM jobs WHERE account=? AND rid=?',
+                (a,parent)).fetchone()) or (not parent and re.match(r'^(re|回复|答复)\s*[:：]',subject,re.I)):
             emit('收件','未回复 · 单邮箱防回环：请回复系统答复或新建邮件','WARN')
             return
     if (
@@ -534,8 +575,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     ).fetchone() if parent else None
     if pending:
         if pending['owner'] != a:
-            emit('收件', '补口令邮件发件人与原任务不匹配，忽略', 'WARN')
-            return
+            problem = '补口令不允许跨邮箱续接，请用原发件邮箱回复最新的口令提示。'
         if not supplied and q and len(q.strip().splitlines()) == 1:
             supplied = q.strip()
         q = None  # never log a password reply, even when malformed or rate limited
@@ -588,6 +628,10 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             finish_intake(db, iid, '已忽略', detail='补口令请求已处理，忽略重复回复')
             return
         q, parent, mode = pending['question'], pending['parent'], bool(pending['encrypted'])
+    # Freeze denials at intake; step rechecks access before calling OpenCode.
+    psid, _, refusal = resolve_parent(db, c, a, parent, subject)
+    if refusal:
+        problem = problem or refusal
     rid = make_msgid(domain=c["account"].split("@")[1])
     with db:
         cur = db.execute(
@@ -600,6 +644,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         return
     emit("收件", f"#{jid} 已接收 · 发件人 {a} · 主题 {brief(subject, 100)}", "INFO")
     if problem:
+        if refusal:
+            with db:
+                db.execute("UPDATE jobs SET state='未提交',delivery='待投递',question=NULL WHERE rowid=?", (jid,))
         finish_intake(db, iid, "已建任务", job=jid)
         intake_note(db, iid, "入队", f"任务 #{jid} · 失败说明")
         emit("解析", f"#{jid} 未处理 · 原因：{brief(problem, 300)}", "WARN")
@@ -608,14 +655,6 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         hit = guard.check(question, guard_words(c)) if question else None
         if not hit:
             return False
-        psid = None
-        if parent and parent != "?":
-            rows = db.execute(
-                "SELECT DISTINCT sid FROM jobs WHERE account=? AND owner=? AND (mid=? OR rid=?) AND state IN ('已有答复','安全拦截') AND sid IS NOT NULL",
-                (c["account"], a, parent, parent),
-            ).fetchall()
-            if len(rows) == 1:
-                psid = rows[0][0]
         with db:
             db.execute(
                 "UPDATE jobs SET state='安全拦截',result=?,delivery='待投递',sid=?,question=NULL WHERE rowid=?",
@@ -797,29 +836,26 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
             sealed.forget(j["rid"])
         change(db, j, state="已撤销", question=None, result=None, delivery="取消")
         return True
+    # A queued business answer can outlive the sharing permission that produced it.
+    if j['sid'] and j['state'] == '已有答复' and j['parent']:
+        current, _, _ = resolve_parent(db, c, j['owner'], j['parent'], j['subject'])
+        if current != j['sid']:
+            if encrypted:
+                sealed.forget(j['rid'])
+            change(db, j, state='已撤销', result=None, delivery='取消')
+            emit('投递', f"#{j['rowid']} 会话授权或关联已变化，取消重投", 'WARN')
+            return True
     if j["state"] == "已收到":
-        sid = None
-        blocked_parent = False
+        sid, blocked_parent, refusal = resolve_parent(db, c, j['owner'], j['parent'], j['subject'])
         state = "未提交"
         result = "无法确认会话，请新建带标记的邮件并说明上下文。"
-        if j["parent"]:
-            rows = db.execute(
-                "SELECT DISTINCT sid FROM jobs WHERE account=? AND owner=? AND (mid=? OR rid=?) AND state IN ('已有答复','安全拦截') AND sid IS NOT NULL",
-                (j["account"], j["owner"], j["parent"], j["parent"]),
-            ).fetchall()
-            if len(rows) == 1:
-                sid = rows[0][0]
-            elif not rows:
-                blocked_parent = bool(
-                    db.execute(
-                        "SELECT 1 FROM jobs WHERE account=? AND owner=? AND (mid=? OR rid=?) AND state='安全拦截'",
-                        (j["account"], j["owner"], j["parent"], j["parent"]),
-                    ).fetchone()
-                )
         if j["result"]:
             emit("解析", f"#{j['rowid']} 未处理模型 · 原因：{brief(j['result'], 300)}", "WARN")
+            sid = None  # Handling notices must never become session anchors.
             result = j["result"]
             state = "已有答复"
+        elif refusal:
+            result = refusal
         elif not j["question"]:
             emit("解析", f"#{j['rowid']} 未回复 · 原因：正文无法可靠提取 · 将发送处理提示", "WARN")
             result = "无法区分新增正文，请用纯文本在顶部重发，删除签名和引用（附件可保留）。"

@@ -96,6 +96,9 @@ class Console(unittest.TestCase):
             errors = []
             page.on('pageerror', lambda ex: errors.append(str(ex)))
             from unittest.mock import patch
+            with closing(post.open_db(self.home / 'queue.db')) as db, db:
+                db.execute("UPDATE jobs SET sid='shared' WHERE rowid IN (101,102)")
+                db.execute("UPDATE jobs SET owner='alternate' WHERE rowid=101")
             audit.log(self.home, '测试', '日志入口')
             with patch.object(audit, 'PAGE_JOBS', 100):
                 page.goto(audit.publish_console(self.home).as_uri())
@@ -110,6 +113,9 @@ class Console(unittest.TestCase):
                 self.assertEqual(page.evaluate('window.marker'), 1)
                 self.assertTrue(page.url.endswith('#'+tab))
                 self.assertEqual(page.evaluate('scrollY'), y, tab)
+                if tab == 'tasks':
+                    expect(page.get_by_text('本页 2 轮', exact=False)).to_be_visible(timeout=1500)
+                    expect(page.get_by_text('本轮发件人：alternate', exact=False)).to_be_visible()
                 if tab == 'stats':
                     for btn in page.locator('.scope-switch button').all():
                         btn.click()
@@ -306,4 +312,3 @@ class Ledger(unittest.TestCase):
             self.assertEqual(len(data['intakes']), 3)
             self.assertTrue(all(x['disposition'] == '已建任务' for x in data['intakes']))
             self.assertEqual(data['stats']['scopes']['all']['total'], 3)
-

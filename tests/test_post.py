@@ -60,6 +60,75 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.validate(dict(C, **args))
 
+    def test_cross_mail_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = p.open_db(Path(d) / 'db')
+            self.addCleanup(db.close)
+            on = dict(C, cross_mail='是')
+            sent = []
+            def step(config, send):
+                return p.step(db, config, lambda:'session', lambda *_:'private', send)
+            p.enqueue(db, mail(), on)
+            step(on, sent.append)
+            root = str(sent[0]['Message-ID'])
+            p.enqueue(db, mail('2', B, root), on)
+            step(on, lambda m: (_ for _ in ()).throw(p.NotSent()))
+            db.execute('UPDATE jobs SET due=0')
+            step(C, sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(db.execute('SELECT delivery FROM jobs WHERE rowid=2').fetchone()[0], '取消')
+            p.enqueue(db, mail('3', B, root, subject='Fwd: [OC] 文档'), on)
+            step(on, sent.append)
+            self.assertNotIn('private',sent[-1].get_content())
+            self.assertIn('跨邮箱续接',sent[-1].get_content())
+            replay = mail('4', B, root)
+            replay.replace_header('Message-ID', root)
+            p.enqueue(db, replay, on)
+            self.assertFalse(step(on, sent.append))
+
+    def test_cross_mail(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = p.open_db(Path(d) / 'db')
+            self.addCleanup(db.close)
+            calls, sent = [], []
+            on = dict(C, cross_mail='是', rate_limit_pm=60, allow=[A,B,C['account']])
+            def cycle(m, c=on, process=None):
+                p.enqueue(db, m, c)
+                p.step(db, process or c, lambda: 's'+str(len(calls)),
+                       lambda sid, text: calls.append(sid) or 'private-answer', sent.append)
+                return str(sent[-1]['Message-ID'])
+            root = cycle(mail())
+            cycle(mail('2', B, root), C)
+            self.assertIn('跨邮箱续接', sent[-1].get_content())
+            self.assertNotIn(A, sent[-1].get_content())
+            self.assertEqual(sent[-1]['To'], B)
+            second = cycle(mail('3', B, root, **{'Reply-To': A}))
+            self.assertEqual(sent[-1]['To'], B)
+            cycle(mail('4', A, second))
+            self.assertEqual(calls, ['s0']*3)
+            cycle(mail('5', B, second), C)
+            self.assertIn('跨邮箱续接', sent[-1].get_content())
+            cycle(mail('6', B, root), on, C)
+            cycle(mail('7', B, root), C, on)
+            cycle(mail('8', B, '<1@example.org>'))
+            cycle(mail('9', B, root, References='<other@example.org>'))
+            cycle(mail('10', B, root), dict(on, allow=[B]))
+            self.assertEqual(calls, ['s0']*3)
+            n = len(sent)
+            for m in (mail('4', A, second), sent[-1], mail('11','nobody@example.org',root),
+                      mail('12', B, root, subject='other'),mail('13',B,root,**{'Auto-Submitted':'auto-replied'})):
+                cycle(m)
+            self.assertEqual(len(sent), n)
+            cycle(mail('14', C['account'], root))
+            cycle(mail('15', B, root, text='rm -rf /'))
+            cycle(mail('16', B, str(sent[-1]['Message-ID'])))
+            self.assertEqual(calls, ['s0']*5)
+            cycle(mail('17', B))
+            self.assertEqual(calls[-1], 's5')
+            db.execute('UPDATE jobs SET rid=? WHERE mid=?', (root, '<17@example.org>'))
+            cycle(mail('18', B, root))
+            self.assertEqual(len(calls),6)
+
     def test_threads(self):
         with tempfile.TemporaryDirectory() as d:
             db = p.open_db(Path(d) / "db")
@@ -866,4 +935,3 @@ class SecurityFlows(unittest.TestCase):
         self.assertIn("安全提示词模板已更新", detail)
         self.assertIn("发件人限流", detail)
         self.assertNotIn("秘密模板内容", detail)
-

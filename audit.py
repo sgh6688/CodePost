@@ -468,6 +468,7 @@ def settings(folder, old, new, mail_pw, api_pw):
             "mail_limit_mb",
             "rate_limit_pm",
             "encrypt_reply",
+            "cross_mail",
             "guard_words",
             "guard_prompt",
         )
@@ -478,6 +479,8 @@ def settings(folder, old, new, mail_pw, api_pw):
     ]
     if changed:
         brief.append("变更字段：" + ", ".join(changed))
+    if old.get('cross_mail', '否') != new.get('cross_mail', '否'):
+        brief.append('跨邮箱续接：' + ('开启' if new.get('cross_mail') == '是' else '关闭'))
     if mail_pw:
         brief.append("邮箱密码已更新")
     if api_pw:

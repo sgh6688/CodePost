@@ -337,11 +337,11 @@ function renderIntakeDetail(parent,i){
 function renderTaskDetail(parent,j,group){
   parent.replaceChildren();
   const head=el(parent,'div','','detail-head');el(head,'h2',j.subject||'（无主题）');
-  el(head,'small',`${j.owner} → ${j.account} · ${j.sid||'未建立会话'} · 本页 ${group.length} 轮`,'sub');
+  el(head,'small',`${[...new Set(group.map(m=>m.owner))].join("、")} → ${j.account} · ${j.sid||'未建立会话'} · 本页 ${group.length} 轮`,'sub');
   for(const m of group.slice().reverse()){
     const s=el(parent,'section','','detail');
     const h=el(s,'div','','item-head');
-    el(h,'b',`#${m.id}   ${m.received||'时间未记录'}`);
+    el(h,'b',`#${m.id} · 本轮发件人：${m.owner} · ${m.received||'时间未记录'}`);
     const badTurn=['处理失败','处理未知'].includes(m.state)||['投递失败','投递未知'].includes(m.delivery);
     el(h,'span',`${m.state} / ${m.delivery}`,'tag '+(badTurn?'blocked':'task'));
     el(s,'div',`处理状态：${m.state} · 投递：${m.delivery} · 是否回复：${m.delivery==='SMTP已接收'?'是':m.delivery==='投递未知'?'不确定':'否'} · 失败次数 ${m.attempt}`,'empty-small');
@@ -442,14 +442,14 @@ function render(){
   }
   if(mode==='tasks'){
     const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||['处理失败','处理未知'].includes(j.state)||['投递失败','投递未知'].includes(j.delivery)||(j.delivery==='待投递'&&j.attempt>0))&&(!query||[j.subject,j.owner,j.question,j.answer,j.sid,j.mid,j.rid,String(j.id),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
-    const groups=new Map();for(const j of allowed){const key=JSON.stringify([j.account,j.owner,j.sid||j.id]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(j)}
+    const groups=new Map();for(const j of allowed){const key=JSON.stringify([j.account,j.sid||j.id]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(j)}
     if(!groups.size){view.replaceChildren();el(view,'div','本页暂无匹配的会话任务。请更换筛选或重置。','empty');return}
     if(!groups.has(focusTasks))focusTasks=groups.keys().next().value||'';
     for(const [id,g] of groups){
       const j=g[0];const b=el(list,'button','',id===focusTasks?'item pick':'item');
       const h=el(b,'div','','item-head');el(h,'b',g[g.length-1].subject||'（无主题）');
       if(g.some(x=>x.retryable))el(h,'span','可重投','tag blocked');
-      const m=el(b,'div','','item-meta');el(m,'span',j.owner||'—');el(m,'span',`${j.received||'历史记录'} · ${g.length} 轮`);
+      const m=el(b,'div','','item-meta');el(m,'span',[...new Set(g.map(x=>x.owner))].join('、')||'—');el(m,'span',`${j.received||'历史记录'} · ${g.length} 轮`);
       b.onclick=()=>{focusTasks=id;render()};
     }
     renderTaskDetail(view,groups.get(focusTasks)[0],groups.get(focusTasks));

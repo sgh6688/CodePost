@@ -73,7 +73,7 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail".split()
 
 
 def save(path, c):
@@ -399,7 +399,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.3.0")
+    root.title("CodePost 飞笺    1.4.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -421,6 +421,7 @@ def gui():
         guard_prompt=guard.DEFAULT_PROMPT,
         rate_limit_pm=p.RATE_PM,
         encrypt_reply="否",
+        cross_mail="否",
     )
     startup_msg = "先保存设置，再启动。启动会自动检查连接；其他测试请打开诊断中心。"
     if cfg.exists():
@@ -441,7 +442,7 @@ def gui():
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
                 )
     v = {}
-    for key in ("guard_words", "guard_prompt", "rate_limit_pm", "encrypt_reply"):
+    for key in ("guard_words", "guard_prompt", "rate_limit_pm", "encrypt_reply", "cross_mail"):
         v[key] = tk.StringVar(value=str(defaults.get(key, "")))
     msg = tk.StringVar(value=startup_msg)
     state = tk.StringVar()
@@ -513,7 +514,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.3.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.4.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -579,6 +580,7 @@ def gui():
         nonlocal saved_for
         values = dict(defaults)
         values.update(c)
+        values["cross_mail"] = c.get("cross_mail", "否")
         values["encrypt_reply"] = c.get("encrypt_reply", "否")
         for key, var in v.items():
             if key != "password":
@@ -1090,7 +1092,7 @@ def gui():
             ('S5', '自我修改：禁止通过邮件修改或读取 CodePost 白名单、主题标记、安全配置、数据库、凭据管理器和浏览器密码'),
         ]:
             ttk.Label(policy, text=f'{code}  {label}', wraplength=660, justify='left').pack(anchor='w')
-        ttk.Label(policy, text='附加屏蔽词（每行一个，最多 200 行、每行 64 字；按普通文字匹配，不解释正则）').pack(anchor='w', pady=(8, 2))
+        ttk.Label(policy, text='附加屏蔽词：命中即拒绝，留空不额外拦截。每行一个，最多 200 行、每行 64 字，不用正则。').pack(anchor='w', pady=(8, 2))
         words = tk.Text(policy, width=76, height=5, font=normal, relief='flat', padx=5, pady=3,
                         highlightthickness=1, highlightbackground='#c8d6e4', background='white', foreground='#14324b')
         words.pack(fill='x')
@@ -1129,6 +1131,8 @@ def gui():
         ttk.Entry(row, textvariable=draft_rate, width=6).pack(side='left', padx=6)
         ttk.Label(row, text='封（1–120）；超出时同一窗口只回一封提醒。').pack(side='left')
 
+        ttk.Label(limit_box, text='按发件地址分别统计最近 60 秒的来信，默认 6 封。超限邮件不执行，窗口滑过后请重新发送。',
+                  wraplength=610, justify='left').pack(anchor='w', pady=10)
         crypto = ttk.LabelFrame(sections, text='④ 邮件加密', padding=12)
         sections.add(crypto, text='邮件加密')
         draft_mode = tk.StringVar(win, value=v['encrypt_reply'].get())
@@ -1155,6 +1159,21 @@ def gui():
                      '单独一行「口令：临时口令」优先于默认口令。邮件中口令可见，建议事先约定默认口令。标题与本地归档不加密。'):
             ttk.Label(crypto, text=hint, wraplength=620, justify='left').pack(anchor='w', pady=(10, 0))
 
+        sharing = ttk.LabelFrame(sections, text='⑤ 跨邮箱续接', padding=12)
+        sections.add(sharing, text='跨邮箱续接')
+        draft_cross = tk.StringVar(win, value=v['cross_mail'].get())
+        ttk.Checkbutton(sharing, text='允许白名单内的邮箱跨邮箱续接同一任务（默认关闭）',
+                        variable=draft_cross, onvalue='是', offvalue='否').pack(anchor='w', pady=6)
+        for title, hint in (
+            ('关闭时', '请用发起任务的邮箱回复自己收到的飞笺答复。换邮箱追问会收到限制说明，任务不执行。'),
+            ('开启时', '例如 A 发起后，直接回复飞笺答复，把发件地址切换为 B。两者都须在白名单内，收件人只填通道邮箱。'),
+            ('识别会话', '保留主题标记和原邮件回复关系。仅有相同主题不能续接；不要转发或复制标题代替回复。'),
+            ('回信对象', '只回本轮发件邮箱，不抄送其他参与者。补口令仍须用收到口令提示的邮箱回复。'),
+            ('隐私风险', '所有白名单邮箱都可能通过有效回复获取历史上下文。只在这些邮箱彼此可信时开启。关闭不会撤回已发内容。'),
+        ):
+            ttk.Label(sharing, text=title+'　'+hint, justify='left', wraplength=610,
+                      foreground='#944500' if title=='隐私风险' else '#264962').pack(anchor='w', pady=6)
+
         foot = ttk.Frame(frame)
         foot.pack(fill='x', pady=(10, 0))
         status = ttk.Label(foot, text='', foreground='#426079')
@@ -1164,7 +1183,8 @@ def gui():
             win.destroy()
 
         def do_save():
-            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply')}
+            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply','cross_mail')}
+            v['cross_mail'].set(draft_cross.get())
             v['encrypt_reply'].set(draft_mode.get())
             v['rate_limit_pm'].set(draft_rate.get())
             v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))

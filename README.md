@@ -7,14 +7,14 @@
 <p align="center"><strong>用邮件给本机 OpenCode 下任务：结果可回复，附件可留档，过程可审计。</strong></p>
 
 <p align="center">
-  Windows 10/11 · Python 3.11+ · MIT License · v1.3.0
+  Windows 10/11 · Python 3.11+ · MIT License · v1.4.0
 </p>
 
 ## 快速开始
 
 飞笺把指定邮箱收到的任务交给本机 OpenCode，再把结果回复给发件人。直接回复邮件即可继续追问。
 
-**[下载 CodePost-1.3.0.zip](https://github.com/sgh6688/CodePost/releases/download/v1.3.0/CodePost-1.3.0.zip)** · [使用手册](文档/使用手册.md)
+**[查看发布包](https://github.com/sgh6688/CodePost/releases)** · [使用手册](文档/使用手册.md)
 
 1. 完整解压，双击 `CodePost.pyw`。加密功能已内置，不用另装组件。
 2. 填写邮箱、允许通信的地址、主题标记和 OpenCode 工作目录，核对收发服务器，点「保存设置」。
@@ -42,7 +42,7 @@ flowchart LR
     C --> E[data/attachments/ 附件文件]
     D --> F[OpenCode 会话]
     F --> G[SMTP 回复与签名]
-    G --> H[原发件人邮箱]
+    G --> H[本轮发件人邮箱]
     D --> I[离线控制台与日志]
 ```
 
@@ -68,6 +68,7 @@ flowchart LR
 | OpenCode 程序路径 | 可选；留空自动查找，桌面版优先使用随附 CLI |
 | 收信间隔（秒） | 默认 30，范围 10–900 |
 | 附件上限（MB） | 单个附件解码后的大小上限，默认 20，范围 1–200；旧配置缺省按 20 MB |
+| 安全中心 → 跨邮箱续接 | 默认关闭。开启后，白名单内其他邮箱可直接回复飞笺答复，保留主题标记并共享上下文。只回本轮发件人。关闭时，换邮箱追问会收到限制说明 |
 | 安全中心 → 邮件加密 | 可设置默认口令，也可让普通来信默认收到加密回复 |
 
 ## 回信附件格式
