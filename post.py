@@ -740,8 +740,13 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             encrypt = REPLY_MODES['是']
         if mode is not None:
             encrypt = int(mode)
-        key = supplied or (sealed.default_key(c['account']) if locked or encrypt else '')
-        source = ('补充口令' if pending else '单次口令') if supplied else '默认口令'
+        # An explicit per-mail password is exclusive: do not read or try the default.
+        if supplied:
+            key = supplied
+            source = '补充口令' if pending else '单次口令'
+        else:
+            key = sealed.default_key(c['account']) if locked or encrypt else ''
+            source = '默认口令'
         incoming = '加密 ZIP' if locked else '普通来信'
         scope = {0:'不加密', 1:'附件和正文均加密', 2:'仅附件加密'}[encrypt]
         if locked:

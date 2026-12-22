@@ -25,9 +25,10 @@ def controls(text):
             lines.append(line)
             continue
         field, value = match[1], match[2].strip()
-        if field.endswith('口令'):
+        # New instructions are at the top; quoted history below must not override them.
+        if field.endswith('口令') and not key:
             key = value
-        else:
+        elif not field.endswith('口令') and mode is None:
             mode = value not in ('否', '不加密', '关闭', 'no')
     return '\n'.join(lines) or None, key, mode
 

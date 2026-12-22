@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 from test_post import C, mail, B
 import post
+import sealed
 import desk
 try:
     import pyzipper
@@ -188,6 +189,20 @@ class Sealed(unittest.TestCase):
         post.step(self.db, cfg, lambda: 's3', lambda *_: f'body\n[[附件: {path}]]', self.sent.append)
         self.assertEqual(len(self.sent), 2)
         self.assertEqual(self.db.execute('SELECT delivery FROM jobs ORDER BY rowid DESC LIMIT 1').fetchone()[0], '投递失败')
+
+    def test_explicit_password_is_exclusive(self):
+        self.keys['zip/default/'+C['account']] = 'must-not-use'
+        with patch.object(sealed, 'default_key', side_effect=AssertionError('默认口令不应被读取')) as fallback:
+            self.check_zip(self.process(mail(text='口令：my-choice\n分析')), 'my-choice')
+            fallback.assert_not_called()
+        self.check_zip(self.process(mail('2', text='口令：first-choice\n分析\n\n口令：must-not-use')), 'first-choice')
+        self.assertNotIn('must-not-use', self.keys)
+
+    def test_explicit_wrong_never_falls_back(self):
+        self.keys['zip/default/'+C['account']] = 'oak-key-997'
+        first = self.process(self.archive('口令：wrong-choice\n请分析'))
+        self.assertFalse(self.asked)
+        self.assertIn('无法解压', first.get_content())
 
     def test_default_and_override(self):
         self.keys['zip/default/'+C['account']] = 'oak-key-997'
