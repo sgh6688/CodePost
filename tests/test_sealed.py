@@ -43,6 +43,55 @@ class Sealed(unittest.TestCase):
             self.assertIn(b'secret response', z.read('reply.txt', pwd=key.encode()))
         self.assertNotIn(key, str(list(self.db.iterdump()))+str(self.asked)+str(self.logs))
 
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_local_history(self):
+        from playwright.sync_api import sync_playwright, expect
+        import audit, os, http.client
+        folder = Path(self.folder)
+        key = 'history-example-<>&'
+        self.keys['zip/default/'+str(C['account'])] = key
+        with patch('sealed.protect', return_value=b'protected-record') as protect:
+            self.process(mail(), dict(C, encrypt_reply='是'))
+            protect.assert_called_once_with(key)
+        self.keys.clear()
+        self.assertNotIn(key, str(list(self.db.iterdump())))
+        with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value=key) as reveal, sync_playwright() as pw:
+            html = audit.publish_console(folder, viewer)
+            snapshot = html.read_text(encoding='utf8')
+            self.assertNotIn('history-example',snapshot)
+            from test_console import Ledger
+            data = Ledger.payload(html)
+            capability = data['jobs'][0]['crypto']['ticket']
+            self.assertNotIn('token',data['viewer'])
+            conn = http.client.HTTPConnection('127.0.0.1',viewer.port,timeout=3)
+            try:
+                conn.request('POST','/',body='1',headers={'Origin':'null'})
+                self.assertEqual(conn.getresponse().status,403)
+                for origin,job in [('https://example.org','1'),('null','2')]:
+                    conn.request('POST','/',body=capability+':'+job,headers={'Origin':origin,'Content-Type':'text/plain'})
+                    self.assertEqual(conn.getresponse().status,403)
+            finally:
+                conn.close()
+            reveal.assert_not_called()
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page = browser.new_page()
+            page.goto(html.as_uri())
+            for tab in ('flow','tasks'):
+                page.click('#t-'+tab)
+                expect(page.locator('#detail')).to_contain_text('附件和正文均加密')
+                expect(page.locator('#detail')).to_contain_text('默认口令')
+                page.get_by_role('button',name='查看口令').click()
+                expect(page.locator('#detail')).to_contain_text(key,timeout=3000)
+                page.get_by_role('button',name='隐藏口令').click()
+                expect(page.locator('#detail')).not_to_contain_text(key)
+            page.click('#t-flow')
+            page.get_by_role('button',name='查看口令').click()
+            expect(page.locator('#detail')).to_contain_text(key)
+            page.click('#t-tasks')
+            expect(page.locator('#detail')).not_to_contain_text(key)
+            reveal.assert_called_with(b'protected-record')
+            browser.close()
+
     def test_reply_password(self):
         msg = self.process(mail(text='回信加密：是\n口令：pine-test-885\n请整理'))
         self.check_zip(msg, 'pine-test-885')
@@ -74,6 +123,51 @@ class Sealed(unittest.TestCase):
         self.assertIn('notes.txt', self.asked[0])
         self.process(mail('5', parent=parent, text='口令：oak-key-997'))
         self.assertEqual(len(self.asked), 1)
+    def test_attachments_only(self):
+        cfg = dict(C, encrypt_reply='仅附件')
+        self.keys['zip/default/'+C['account']] = 'zip-example'
+        plain = self.process(mail(), cfg)
+        self.assertIn('secret response', plain.get_content())
+        self.assertFalse(list(plain.iter_attachments()))
+        path = Path(self.folder)/'report.txt'
+        path.write_bytes(b'private file')
+        post.enqueue(self.db, mail('2'), cfg)
+        def fail(_):
+            raise post.NotSent()
+        post.step(self.db, cfg, lambda: 's2', lambda *_: f'visible body\n[[附件: {path}]]', fail)
+        with self.db:
+            self.db.execute('UPDATE jobs SET due=0')
+        db = post.open_db(Path(self.folder)/'queue.db')
+        self.addCleanup(db.close)
+        post.step(db, C, self.fail, self.fail, self.sent.append)
+        msg = self.sent[-1]
+        self.assertIn('visible body', msg.get_body().get_content())
+        part, = msg.iter_attachments()
+        self.assertEqual(part.get_filename(), 'reply.zip')
+        with pyzipper.AESZipFile(io.BytesIO(part.get_payload(decode=True))) as z:
+            self.assertEqual(z.namelist(), ['01-report.txt'])
+            self.assertEqual(z.infolist()[0].wz_aes_strength, 3)
+            self.assertEqual(z.read('01-report.txt', pwd=b'zip-example'), b'private file')
+        self.assertNotIn('zip-example', str(list(db.iterdump())))
+        self.check_zip(self.process(mail('3', text='回信加密：是\n分析'), cfg), 'zip-example')
+        self.check_zip(self.process(mail('4', text='口令：special-pass\n分析'), cfg), 'special-pass')
+
+    def test_attachments_only_prompt_and_failure(self):
+        cfg = dict(C, encrypt_reply='仅附件')
+        first = self.process(mail(), cfg)
+        self.assertIn('缺少口令', first.get_content())
+        second = self.process(mail('2', parent=str(first['Message-ID']), text='口令：example-key'), C)
+        self.assertIn('secret response', second.get_content())
+        self.assertFalse(self.keys)
+        self.keys['zip/default/'+C['account']] = 'zip-example'
+        path = Path(self.folder)/'report.txt'
+        path.write_bytes(b'private file')
+        post.enqueue(self.db, mail('3'), cfg)
+        self.keys.clear()
+        post.step(self.db, cfg, lambda: 's3', lambda *_: f'body\n[[附件: {path}]]', self.sent.append)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.db.execute('SELECT delivery FROM jobs ORDER BY rowid DESC LIMIT 1').fetchone()[0], '投递失败')
+
     def test_default_and_override(self):
         self.keys['zip/default/'+C['account']] = 'oak-key-997'
         self.check_zip(self.process(self.archive()), 'oak-key-997')
@@ -164,6 +258,14 @@ class MissingProvider(unittest.TestCase):
                 db.close()
 
 class Portable(unittest.TestCase):
+    @unittest.skipUnless(__import__('sys').platform == 'win32', 'requires Windows DPAPI')
+    def test_windows_history(self):
+        import sealed
+        value = '示例-only-123'
+        blob = sealed.protect(value)
+        self.assertNotIn(value.encode(), blob)
+        self.assertEqual(sealed.reveal(blob),value)
+
     def test_private_runtime(self):
         import sys
         import sealed

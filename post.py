@@ -19,6 +19,7 @@ import guard
 import sealed
 
 ADDRESS = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+REPLY_MODES = {"否": 0, "是": 1, "仅附件": 2}  # Preserve legacy envelope values.
 MID = r"<[^<>\s@]+@[^<>\s@]+>"
 SIGNATURE = "--\nCodePost 飞笺\n很惭愧，只做了一点微小的工作"
 MAIL_MB = 20
@@ -106,8 +107,8 @@ def validate(c):
         raise ValueError(f"附件上限：请填写 1–{MAX_MAIL_MB} 之间的整数（MB）")
     if c.get('cross_mail', '否') not in ('是', '否'):
         raise ValueError('跨邮箱续接：请选择是或否')
-    if c.get("encrypt_reply", "否") not in ("是", "否"):
-        raise ValueError("回信加密：请选择是或否")
+    if c.get("encrypt_reply", "否") not in ("是", "否", "仅附件"):
+        raise ValueError("回信加密：请选择否、仅附件或是")
     rate = c.get("rate_limit_pm", RATE_PM)
     if type(rate) is not int or not 1 <= rate <= MAX_RATE_PM:
         raise ValueError(f"发件人限流：请填写 1–{MAX_RATE_PM} 之间的整数（封/分钟）")
@@ -382,6 +383,8 @@ def open_db(path):
     PRAGMA secure_delete=ON;
     CREATE TABLE IF NOT EXISTS jobs(account,owner,mid,parent,subject,question,sid,result,state,delivery,rid,attempt DEFAULT 0,due DEFAULT 0, UNIQUE(account,owner,mid));
     CREATE TABLE IF NOT EXISTS envelopes(job INTEGER PRIMARY KEY, encrypted INTEGER, waiting INTEGER DEFAULT 0, consumed INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS crypto_history(job INTEGER PRIMARY KEY, incoming TEXT, scope TEXT,
+        source TEXT, protected BLOB, actual TEXT);
     CREATE TABLE IF NOT EXISTS cursor(box PRIMARY KEY,uid);
     CREATE TABLE IF NOT EXISTS archive(job INTEGER PRIMARY KEY,question TEXT,answer TEXT,received TEXT);
     CREATE TABLE IF NOT EXISTS timeline(seq INTEGER PRIMARY KEY,job INTEGER,stamp TEXT,stage TEXT,attempt INTEGER);
@@ -627,7 +630,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         if pending['consumed']:
             finish_intake(db, iid, '已忽略', detail='补口令请求已处理，忽略重复回复')
             return
-        q, parent, mode = pending['question'], pending['parent'], bool(pending['encrypted'])
+        q, parent, mode = pending['question'], pending['parent'], pending['encrypted']
     # Freeze denials at intake; step rechecks access before calling OpenCode.
     psid, _, refusal = resolve_parent(db, c, a, parent, subject)
     if refusal:
@@ -696,8 +699,16 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                     raise sealed.InvalidArchive()
                 item['data'] = data
         locked = sealed.inspect_files(mail_files)
-        encrypt = mode if mode is not None else bool(locked or supplied or c.get('encrypt_reply') == '是')
+        # Ordinary-mail preferences must not weaken protected requests.
+        encrypt = REPLY_MODES[c.get('encrypt_reply', '否')]
+        if locked or supplied:
+            encrypt = REPLY_MODES['是']
+        if mode is not None:
+            encrypt = int(mode)
         key = supplied or (sealed.default_key(c['account']) if locked or encrypt else '')
+        source = ('补充口令' if pending else '单次口令') if supplied else '默认口令'
+        incoming = '加密 ZIP' if locked else '普通来信'
+        scope = {0:'不加密', 1:'附件和正文均加密', 2:'仅附件加密'}[encrypt]
         if locked:
             mail_files = sealed.unpack(mail_files, locked, key, limit_bytes)
             requests = [item for item in mail_files if item.get('request')]
@@ -741,6 +752,8 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         with db:
             if pending:
                 db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
+            db.execute('INSERT INTO crypto_history VALUES(?,?,?,?,NULL,?)',
+                       (jid, incoming, scope, '待补口令', '仅发送补口令提示'))
             db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(?,?,1)', (jid, int(encrypt)))
             db.execute("UPDATE jobs SET result=?,state='等待口令',delivery='待投递' WHERE rowid=?", (notice, jid))
         return
@@ -750,6 +763,17 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     except Exception:
         stop_processing('压缩包损坏、格式不支持、路径不安全、超限或原附件缺失，请检查后重发。')
         return
+    protected = None
+    if key and (locked or encrypt):
+        try:
+            protected = sealed.protect(key)
+        except OSError:
+            emit('加密', f'#{jid} 无法保护历史口令，本次不留存口令', 'WARN')
+    else:
+        source = '未使用'
+    with db:
+        db.execute('INSERT INTO crypto_history VALUES(?,?,?,?,?,NULL)',
+                   (jid, incoming, scope, source, protected))
     if encrypt:
         try:
             import pyzipper
@@ -761,7 +785,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 db.execute("UPDATE jobs SET result=? WHERE rowid=?", ('无法准备加密回信，请检查加密组件和口令，未提交任务。', jid))
             return
         with db:
-            db.execute('INSERT INTO envelopes(job,encrypted) VALUES(?,1)', (jid,))
+            db.execute('INSERT INTO envelopes(job,encrypted) VALUES(?,?)', (jid, encrypt))
     if mail_files:
         saved = save_attachments(db, jid, "received", mail_files, emit)
         if len(saved) != len(mail_files):
@@ -800,8 +824,14 @@ def reply(j, attachments=(), note="", encrypted=False):
     if note:
         text = (text.rstrip() + "\n\n" + note).strip()
     if encrypted:
-        data = sealed.pack(sign(text), attachments, j['rid'])
-        m.set_content('答复正文和附件已加密，请解压 reply.zip 并阅读 reply.txt。', cte='base64')
+        only_files = encrypted == REPLY_MODES['仅附件']
+        if only_files and not attachments:
+            m.set_content(sign(text), cte='base64')
+            return m
+        data = sealed.pack(None if only_files else sign(text), attachments, j['rid'])
+        body_text = (sign(text.rstrip() + '\n\n附件已加密，请解压 reply.zip。') if only_files
+                     else '答复正文和附件已加密，请解压 reply.zip 并阅读 reply.txt。')
+        m.set_content(body_text, cte='base64')
         m.add_attachment(data, maintype='application', subtype='zip', filename='reply.zip')
         return m
     m.set_content(sign(text), cte="base64")
@@ -828,7 +858,8 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
     ).fetchone()
     if not j:
         return False
-    encrypted = bool(db.execute('SELECT 1 FROM envelopes WHERE job=? AND encrypted=1 AND waiting=0', (j['rowid'],)).fetchone())
+    envelope = db.execute('SELECT encrypted FROM envelopes WHERE job=? AND waiting=0', (j['rowid'],)).fetchone()
+    encrypted = envelope[0] if envelope else 0
     if j["owner"] not in c["allow"] or c["key"] not in j["subject"]:
         why = "发件人不在授权名单" if j["owner"] not in c["allow"] else "主题标记已变更"
         emit("收件", f"#{j['rowid']} 未回复 · 原因：{why} · 任务已取消", "WARN")
@@ -929,13 +960,20 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
     try:
         emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次 · 收件人 {j['owner']}", "INFO")
         try:
-            message = reply(j, outgoing, note, encrypted=True) if encrypted else reply(j, outgoing, note)
+            message = reply(j, outgoing, note, encrypted=encrypted) if encrypted else reply(j, outgoing, note)
         except Exception:
             if not encrypted:
                 raise
             emit('投递', '回信加密失败，已停止投递，不发送明文', 'ERROR')
             change(db, j, delivery='投递失败')
             return True
+        actual = ('正文和附件加密' if encrypted == 1 and outgoing else
+                  '正文加密' if encrypted == 1 else
+                  '仅附件加密，正文明文' if encrypted and outgoing else
+                  '无附件，正文明文' if encrypted else '明文')
+        with db:
+            db.execute('UPDATE crypto_history SET actual=? WHERE job=? AND source<>?',
+                       (actual, j['rowid'], '待补口令'))
         send(message)
     except NotSent as e:
         n = j["attempt"] + 1

@@ -62,6 +62,7 @@ aside.list button.item.pick{background:#edf5ff;border-color:#a9cbef;box-shadow:i
 .meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 22px;margin:16px 0 4px}
 .meta-item{display:flex;flex-direction:column;gap:2px;min-width:0}
 .meta-item .mk{font-size:12px;color:var(--muted)}
+.key-text{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
 .meta-item .mv{font-size:13px;color:#1b3854;overflow-wrap:anywhere}
 pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;margin:8px 0 4px;background:#f4f7fb;border:1px solid #e6edf5;border-radius:10px;line-height:1.8}
 pre.answer{background:#f2faf6;border-color:#dcefe5}
@@ -312,6 +313,27 @@ function attachmentsSection(parent,title,list){
   el(parent,'span',title,'label');
   for(const a of list)attachmentCard(parent,a);
 }
+function cryptoDetail(parent,c){
+  if(!c){el(parent,'div','无加密记录（旧版或未进入加密处理）','empty-small');return}
+  el(parent,'span','邮件加密','label');
+  metaGrid(parent,[['来信',c.incoming],['回信策略',c.scope],['实际打包',c.actual||'尚未完成'],['口令来源',c.source]]);
+  if(!c.available){if(!['未使用','待补口令'].includes(c.source))el(parent,'div','历史口令未留存','empty-small');return}
+  if(!DATA.viewer){el(parent,'div','从飞笺主窗口打开控制台查看口令','empty-small');return}
+  const row=el(parent,'div','','item-head'),btn=el(row,'button','查看口令','btn small ghost');
+  const value=el(row,'code','','key-text');let timer;
+  function hide(){clearTimeout(timer);value.textContent='';btn.textContent='查看口令'}
+  btn.onclick=async()=>{
+    if(timer){timer=null;hide();return}
+    btn.disabled=true;
+    try{
+      const r=await fetch(`http://127.0.0.1:${DATA.viewer.port}/`,{method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',body:c.ticket+':'+c.job,signal:AbortSignal.timeout(5000)});
+      if(!r.ok)throw Error();
+      value.textContent=await r.text();btn.textContent='隐藏口令';
+      timer=setTimeout(()=>{timer=null;hide()},30000);
+    }catch{value.textContent='请用原 Windows 用户从飞笺重新打开控制台。'}
+    finally{btn.disabled=false}
+  };
+}
 function renderIntakeDetail(parent,i){
   parent.replaceChildren();
   const head=el(parent,'div','','detail-head');
@@ -322,6 +344,7 @@ function renderIntakeDetail(parent,i){
     ['处置结果',i.disposition],['规则编号',i.code],['命中片段',i.detail],['是否回复',replyText(i)],['投递状态',(i.disposition==='限流'?(i.reply||'—'):(i.delivery||'—'))],['投递次数',i.attempt==null?'0':i.attempt],
     ['关联任务',i.job?('#'+i.job):'—'],['会话',i.sid],['回复 Message-ID',i.rid],['回复时间',i.replied]
   ]);
+  if(i.job)cryptoDetail(parent,i.crypto);
   const bad=why(i);if(bad)el(parent,'div','问题原因：'+bad,'note-warn');
   el(parent,'span','正文','label');el(parent,'pre',i.question||'（未提取或未留存正文）');
   el(parent,'span','回复详情','label');el(parent,'pre',i.answer||'（暂无回复内容）','answer');
@@ -345,6 +368,7 @@ function renderTaskDetail(parent,j,group){
     const badTurn=['处理失败','处理未知'].includes(m.state)||['投递失败','投递未知'].includes(m.delivery);
     el(h,'span',`${m.state} / ${m.delivery}`,'tag '+(badTurn?'blocked':'task'));
     el(s,'div',`处理状态：${m.state} · 投递：${m.delivery} · 是否回复：${m.delivery==='SMTP已接收'?'是':m.delivery==='投递未知'?'不确定':'否'} · 失败次数 ${m.attempt}`,'empty-small');
+    cryptoDetail(s,m.crypto);
     el(s,'span','正文','label');el(s,'pre',m.question||'未提取或未留存正文');
     el(s,'span','回复详情 · '+(m.subject||''),'label');el(s,'pre',m.answer||'暂无可显示的回复','answer');
     attachmentsSection(s,'附件',m.attachments);

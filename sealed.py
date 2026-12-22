@@ -1,4 +1,4 @@
-"""Optional AES ZIP transport. Never pass credentials to the model or SQLite."""
+"""Optional AES ZIP transport. Keep plaintext credentials out of model inputs and SQLite."""
 import io
 import re
 import sys
@@ -32,6 +32,37 @@ def controls(text):
     return '\n'.join(lines) or None, key, mode
 
 
+def _dpapi(data, decrypt):
+    """Protect one history value for the current Windows user, without prompting."""
+    import ctypes as ct
+    if sys.platform != 'win32':
+        raise OSError('Windows DPAPI unavailable')
+    class Blob(ct.Structure):
+        _fields_ = [('size', ct.c_uint32), ('data', ct.c_void_p)]
+    buf = ct.create_string_buffer(data)
+    src = Blob(len(data), ct.addressof(buf))
+    purpose = ct.create_string_buffer(b'CodePost:ZIP-history:v1')
+    entropy = Blob(len(purpose.raw), ct.addressof(purpose))
+    dst = Blob()
+    api = ct.WinDLL('crypt32', use_last_error=True)
+    fn = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    # CRYPTPROTECT_UI_FORBIDDEN; deliberately not CRYPTPROTECT_LOCAL_MACHINE.
+    if not fn(ct.byref(src), None, ct.byref(entropy), None, None, 1, ct.byref(dst)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(dst.data, dst.size)
+    finally:
+        ct.windll.kernel32.LocalFree(ct.c_void_p(dst.data))
+
+
+def protect(key):
+    return _dpapi(key.encode('utf8'), False)
+
+
+def reveal(blob):
+    return _dpapi(blob, True).decode('utf8')
+
+
 def default_key(account):
     from desk import credential
     try:
@@ -58,7 +89,8 @@ def pack(text, files, rid):
     with pyzipper.AESZipFile(buf, 'w', compression=pyzipper.ZIP_DEFLATED) as z:
         z.setpassword(task_key(rid).encode())
         z.setencryption(pyzipper.WZ_AES, nbits=256)
-        z.writestr('reply.txt', text.encode())
+        if text is not None:
+            z.writestr('reply.txt', text.encode())
         for i, item in enumerate(files, 1):
             z.writestr(f"{i:02d}-{item['filename']}", Path(item['path']).read_bytes())
     return buf.getvalue()

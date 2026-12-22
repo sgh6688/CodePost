@@ -385,6 +385,24 @@ def gui():
     root.option_add('*TCombobox*Listbox.font',normal)
     style = ttk.Style(root)
     style.theme_use('clam')
+    # Clam's native selected indicator is an X. Draw a DPI-aware tick, not a font glyph.
+    def checkbox_image(checked):
+        n = max(16, round(root.winfo_fpixels('12p')))
+        image = tk.PhotoImage(master=root, width=n+6, height=n)
+        image.put('#086e82' if checked else '#8499ab', to=(0,0,n,n))
+        if not checked:
+            image.put('#ffffff', to=(1,1,n-1,n-1))
+        else:
+            r = max(1, n//15)
+            for x in range(round(n*.2),round(n*.84)):
+                y = round(n*.7 - abs(x-n*.41))
+                image.put('#ffffff', to=(x-r,y-r,x+r+1,y+r+1))
+        return image
+    root.tick_icons = (checkbox_image(False), checkbox_image(True))
+    style.element_create('Tick.indicator', 'image', root.tick_icons[0], ('selected',root.tick_icons[1]))
+    layout = style.layout('TCheckbutton')
+    layout[0][1]['children'][0] = ('Tick.indicator', {'side':'left', 'sticky':'w'})
+    style.layout('TCheckbutton', layout)
     style.configure('.',background='#f1f5f9',foreground='#14324b',font=normal)
     style.configure('TLabelframe',background='#f1f5f9',bordercolor='#cedbe5',relief='solid')
     style.configure('TButton',background='#ffffff',bordercolor='#c8d6e4',padding=(9,5))
@@ -399,7 +417,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.4.0")
+    root.title("CodePost 飞笺    1.5.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -514,7 +532,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.4.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.5.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -664,6 +682,9 @@ def gui():
         # One publisher for explicit opens and changes, even with the window hidden.
         from queue import Empty
         db = None
+        from contextlib import ExitStack
+        resources = ExitStack()
+        viewer = None
         entry = audit.console_dir(home) / 'records.html'
         enabled = entry.is_file()
         published = None
@@ -687,7 +708,12 @@ def gui():
                     # Read before backup: a concurrent commit triggers another pass.
                     version = db.execute('PRAGMA data_version').fetchone()[0]
                     if opening or version != published:
-                        page = audit.publish_console(home)
+                        if opening and viewer is None:
+                            try:
+                                viewer = resources.enter_context(audit.KeyViewer(home))
+                            except OSError:
+                                results.put('本机口令查看不可用，其他控制台功能不受影响。')
+                        page = audit.publish_console(home, viewer)
                         published = version
                         enabled = True
                         if warned:
@@ -711,6 +737,7 @@ def gui():
                 if command == 'stop':
                     return
         finally:
+            resources.close()
             if db is not None:
                 db.close()
 
@@ -1135,29 +1162,46 @@ def gui():
                   wraplength=610, justify='left').pack(anchor='w', pady=10)
         crypto = ttk.LabelFrame(sections, text='④ 邮件加密', padding=12)
         sections.add(crypto, text='邮件加密')
-        draft_mode = tk.StringVar(win, value=v['encrypt_reply'].get())
-        draft_key = tk.StringVar(win)
-        clear_key = tk.BooleanVar(win)
-        ttk.Checkbutton(crypto, text='普通来信也默认加密回信（正文和附件放入 AES-256 ZIP）',
-                        variable=draft_mode, onvalue='是', offvalue='否').pack(anchor='w', pady=6)
-        key_row = ttk.Frame(crypto)
-        key_row.pack(anchor='w', pady=8)
-        ttk.Label(key_row, text='默认口令').pack(side='left')
-        ttk.Entry(key_row, textvariable=draft_key, show='*', width=28).pack(side='left', padx=8)
-        ttk.Checkbutton(key_row, text='清除已存口令', variable=clear_key).pack(side='left')
         import sealed
-        def key_status():
-            return '已设置' if sealed.default_key(v['account'].get().strip()) else '未设置'
-        key_label = ttk.Label(crypto, text='当前邮箱：' + key_status() + '。留空沿用，仅保存在 Windows 凭据管理器。')
-        key_label.pack(anchor='w')
+        account = v['account'].get().strip()
+        saved_key = sealed.default_key(account) if account else ''
+        draft_key = tk.StringVar(win, value=saved_key)
+        clear_key = tk.BooleanVar(win)
+        key_row = ttk.Frame(crypto)
+        key_row.pack(anchor='w', pady=5)
+        ttk.Label(key_row, text='默认 ZIP 口令').pack(side='left')
+        key_entry = ttk.Entry(key_row, textvariable=draft_key, width=30, exportselection=False)
+        key_entry.pack(side='left', padx=8)
+        ttk.Checkbutton(key_row, text='清除已存口令', variable=clear_key,
+                        command=lambda: key_entry.configure(state='disabled' if clear_key.get() else 'normal')).pack(side='left')
+        ttk.Label(crypto, text='口令在此明文显示，请勿共享屏幕。留空沿用原值；清除默认口令不会删除历史记录。',
+                  wraplength=610, foreground='#944500').pack(anchor='w')
+        current_mode = v['encrypt_reply'].get()
+        enabled = tk.BooleanVar(win, value=current_mode != '否')
+        draft_mode = tk.StringVar(win, value='仅附件' if current_mode == '仅附件' else '是')
+        def update_modes():
+            for option in options:
+                option.state(['!disabled' if enabled.get() else 'disabled'])
+        ttk.Checkbutton(crypto, text='普通来信也默认加密回信', variable=enabled,
+                        command=update_modes).pack(anchor='w', pady=(12, 4))
+        options = []
+        for value, label, desc in [('仅附件', '仅附件加密', '正文直接显示；没有附件时不生成压缩包。'),
+                                   ('是', '附件和正文均加密', '打开 reply.zip 中的 reply.txt 阅读答复。')]:
+            row = ttk.Frame(crypto)
+            row.pack(anchor='w', padx=18, pady=3)
+            choice = ttk.Radiobutton(row, text=label, variable=draft_mode, value=value)
+            choice.pack(side='left')
+            options.append(choice)
+            ttk.Label(row, text=desc, foreground='#426079', wraplength=395).pack(side='left', padx=8)
+        update_modes()
         try:
             import pyzipper
             provider = '加密组件可用'
         except (ImportError, OSError):
             provider = '加密组件不可用：请确认使用 x64 Python 并完整解压正式发布包。'
-        for hint in (provider, '收到加密 ZIP 自动解压并默认加密回复。正文单独写「回信加密：是」或「回信加密：否」可指定本次方式。',
-                     '单独一行「口令：临时口令」优先于默认口令。邮件中口令可见，建议事先约定默认口令。标题与本地归档不加密。'):
-            ttk.Label(crypto, text=hint, wraplength=620, justify='left').pack(anchor='w', pady=(10, 0))
+        for hint in (provider, '启用后请先设置默认口令，否则会先提示补口令。收到加密 ZIP 或临时口令时，默认保护正文和附件。',
+                     '单独写「回信加密：是」可指定全部加密，「回信加密：否」指定明文。「口令：临时口令」仅用于本次。'):
+            ttk.Label(crypto, text=hint, wraplength=610, justify='left').pack(anchor='w', pady=(6, 0))
 
         sharing = ttk.LabelFrame(sections, text='⑤ 跨邮箱续接', padding=12)
         sections.add(sharing, text='跨邮箱续接')
@@ -1183,17 +1227,23 @@ def gui():
             win.destroy()
 
         def do_save():
+            nonlocal saved_key
             prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply','cross_mail')}
             v['cross_mail'].set(draft_cross.get())
-            v['encrypt_reply'].set(draft_mode.get())
+            v['encrypt_reply'].set(draft_mode.get() if enabled.get() else '否')
             v['rate_limit_pm'].set(draft_rate.get())
             v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))
             v['guard_prompt'].set(prompt_text.get('1.0', 'end-1c'))
             try:
-                save_settings(draft_key.get().strip(), clear_key.get())
-                draft_key.set('')
+                if account != v['account'].get().strip():
+                    raise ValueError('邮箱已变更，请重新打开安全中心。')
+                new_key = draft_key.get().strip()
+                clear = clear_key.get()
+                save_settings('' if clear or new_key == saved_key else new_key, clear)
+                saved_key = '' if clear else (new_key or saved_key)
+                draft_key.set(saved_key)
                 clear_key.set(False)
-                key_label.config(text='当前邮箱：' + key_status() + '。留空沿用，仅保存在 Windows 凭据管理器。')
+                key_entry.configure(state='normal')
             except ValueError as e:
                 for k,value in prior.items(): v[k].set(value)
                 status.config(text='未保存 · ' + str(e))

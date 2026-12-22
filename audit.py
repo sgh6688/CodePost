@@ -95,7 +95,74 @@ PAGE_JOBS = 2000
 PAGE_CHARS = 4_000_000
 
 
-def publish_console(folder):
+class KeyViewer:
+    """Local-only, per-process viewer. No password in URLs, HTML or access logs."""
+    def __init__(self, folder):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import secrets
+        from threading import Thread
+        import sealed
+        import hmac
+        secret = secrets.token_bytes(32)
+        def ticket(job, rid):
+            return hmac.digest(secret, f'{job}:{rid}'.encode('utf8'), 'sha256').hex()
+        self.ticket = ticket
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(3)
+
+            def do_POST(self):
+                if (self.path != '/' or self.headers.get('Origin') != 'null' or
+                        self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or
+                        self.headers.get_content_type() != 'text/plain'):
+                    return self.send_error(403)
+                try:
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 1 <= size <= 100:
+                        raise ValueError()
+                    auth, job = self.rfile.read(size).decode('ascii').split(':')
+                    if len(auth)!=64 or not job.isdecimal() or len(job)>18:
+                        raise ValueError()
+                except ValueError:
+                    return self.send_error(403)
+                try:
+                    with closing(sqlite3.connect((folder/'queue.db').as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+                        row = db.execute('SELECT h.protected,j.rid FROM crypto_history h JOIN jobs j ON j.rowid=h.job WHERE h.job=?', (int(job),)).fetchone()
+                    if not row or not row[0] or not secrets.compare_digest(auth, ticket(job, row[1])):
+                        return self.send_error(403)
+                    value = sealed.reveal(row[0]).encode('utf8')
+                except (OSError, ValueError, sqlite3.Error):
+                    return self.send_error(403)
+                self.send_response(200)
+                self.send_header('Content-Type','text/plain; charset=utf-8')
+                self.send_header('Access-Control-Allow-Origin','null')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('X-Content-Type-Options','nosniff')
+                self.send_header('Content-Length',str(len(value)))
+                self.end_headers()
+                self.wfile.write(value)
+
+        self.server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.server.server_port
+        self.info = dict(port=self.port)
+        self.thread = Thread(target=self.server.serve_forever, args=(.1,), daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+def publish_console(folder, viewer=None):
     from tempfile import TemporaryDirectory
 
     console = console_dir(folder)
@@ -110,7 +177,7 @@ def publish_console(folder):
                 if remaining and time.monotonic() > deadline:
                     raise TimeoutError('控制台快照超时')
             src.backup(dst,pages=128,progress=limit,sleep=.05)
-        first = _render(staging, staging, full=True, attachments=folder / 'attachments')
+        first = _render(staging, staging, full=True, attachments=folder / 'attachments', viewer=viewer)
         fresh = {page.name for page in staging.glob('*.html')}
         for page in list(staging.glob('*.html')):
             page.replace(console / page.name)
@@ -310,7 +377,7 @@ def _intake_dict(row, attachments_root):
     return item
 
 
-def _render(folder, console, end=None, *, full=False, attachments=None):
+def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None):
     from panel import PAGE
     from datetime import datetime
 
@@ -335,6 +402,26 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
             stats=stats,
         )
+        if full and viewer:
+            payload['viewer'] = viewer.info
+            PAGE = PAGE.replace("default-src 'none';", f"default-src 'none'; connect-src http://127.0.0.1:{viewer.port};")
+        has_crypto = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_history'").fetchone()
+        def add_crypto(items, field):
+            if not has_crypto:
+                return
+            ids = [i[field] for i in items if i.get(field)]
+            records = {}
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start+500]
+                marks = ','.join('?' for _ in batch)
+                for record in rows('SELECT h.job,h.incoming,h.scope,h.source,h.actual,h.protected IS NOT NULL AS available,j.rid '
+                                   f'FROM crypto_history h JOIN jobs j ON j.rowid=h.job WHERE h.job IN ({marks})', batch):
+                    rid = record.pop('rid')
+                    if full and viewer and record['available']:
+                        record['ticket'] = viewer.ticket(record['job'], rid)
+                    records[record['job']] = record
+            for item in items:
+                item['crypto'] = records.get(item.get(field))
         task_body = 'a.question,a.answer' if full else 'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer'
         has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
@@ -358,6 +445,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
             timeline, _, files = _event_rows(db, jids, [], files_root)
             for job in items:
                 job['attachments'] = [f for f in files if f['job'] == job['id']]
+            add_crypto(items, 'id')
             return items, timeline
 
         intake_sql = """SELECT i.*,j.state,j.delivery,j.attempt,j.sid,
@@ -378,6 +466,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None):
                 if item.get('job') in sent:
                     item['replied'] = sent[item['job']]
                 item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
+            add_crypto(items, 'job')
             return items, timeline, intake_events
 
         if not full:
@@ -481,6 +570,8 @@ def settings(folder, old, new, mail_pw, api_pw):
         brief.append("变更字段：" + ", ".join(changed))
     if old.get('cross_mail', '否') != new.get('cross_mail', '否'):
         brief.append('跨邮箱续接：' + ('开启' if new.get('cross_mail') == '是' else '关闭'))
+    if old.get('encrypt_reply','否') != new.get('encrypt_reply','否'):
+        brief.append('普通来信回信：' + {'是':'附件和正文均加密','否':'不加密','仅附件':'仅附件加密'}[new.get('encrypt_reply','否')])
     if mail_pw:
         brief.append("邮箱密码已更新")
     if api_pw:
