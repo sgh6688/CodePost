@@ -143,6 +143,7 @@ class Service:
         self.last = 0
         self._lock = RLock()
         self._active = 0
+        self._probing = False
 
     def __enter__(self):
         return self
@@ -209,7 +210,8 @@ class Service:
                     detail += f' · 系统错误码 {number}'
             elapsed = round((time.monotonic() - started) * 1000)
             self.emit('OpenCode', f'{stage}失败 · {elapsed} ms · {detail} · '
-                      f'stderr={output["stderr"]} · stdout={output["stdout"]}', 'ERROR')
+                      f'stderr={output["stderr"]} · stdout={output["stdout"]}',
+                      'INFO' if self._probing else 'ERROR')
             raise
         self.api = api
         self.last = time.monotonic()
@@ -285,7 +287,19 @@ class Service:
                 self.close()
                 if attempt:
                     raise
-                self.emit('OpenCode','启动未成功，重试一次','WARN')
+                self.emit('OpenCode', '启动未成功，重试一次', 'INFO' if self._probing else 'WARN')
+
+    def probe(self):
+        with self._lock:
+            # Pool owns the outage alert, not each nested launch attempt.
+            self._probing = True
+            try:
+                if self._active and self.api:
+                    self.api.check()
+                else:
+                    self.ready()
+            finally:
+                self._probing = False
 
     def check(self, mark):
         mark('检查自动启动及认证')
@@ -298,7 +312,12 @@ class Service:
             execution = scheduler.current()
             if execution:
                 execution.check()
-            api = self.api if self._active and self.api else self.ready()
+            try:
+                api = self.api if self._active and self.api else self.ready()
+            except Exception as exc:
+                if execution:
+                    raise post.Unavailable() from exc
+                raise
             self._active += 1
         try:
             if execution:

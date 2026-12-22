@@ -280,6 +280,11 @@ class Pool:
         self.threads = []
         self.through = 0
         self.error = None
+        self.health_lock = Lock()
+        self.down = False
+        self.smtp_down = False
+        self.retry_at = 0
+        self.recheck_requested = Event()
 
     def start(self, db):
         _context.polling = True
@@ -291,6 +296,61 @@ class Pool:
             thread = Thread(target=self._run, args=(lane,), daemon=True)
             thread.start()
             self.threads.append(thread)
+
+    def recheck(self):
+        with self.health_lock:
+            self.retry_at = 0
+            self.recheck_requested.set()
+
+    def probe(self):
+        try:
+            self.api.probe()
+        except Exception as exc:
+            raise post.Unavailable('probe') from exc
+        with self.health_lock:
+            if not self.down:
+                self.emit('OpenCode', '本机检查通过', 'INFO')
+            elif self.down == 'probe':
+                self._recovered()
+
+    def unavailable(self, *, probe=False):
+        with self.health_lock:
+            self.retry_at = time.monotonic() + 30
+            self.emit('OpenCode', '本机通道不可用 · 未提交任务保留排队', 'INFO' if self.down else 'ERROR')
+            # A passing probe alone cannot clear repeated create/launch failures.
+            if not self.down or not probe:
+                self.down = 'probe' if probe else 'submit'
+
+    def _recovered(self):
+        self.emit('OpenCode', '本机通道恢复', 'INFO')
+        self.down = False
+        self.retry_at = 0
+
+    def available(self):
+        with self.health_lock:
+            if self.down:
+                self._recovered()
+
+    def send_answer(self, message):
+        outcome = '投递未知'
+        try:
+            self.send(message)
+            outcome = 'SMTP已接收'
+        except post.NotSent:
+            outcome = '未发送'
+            raise
+        finally:
+            with self.health_lock:
+                failed = outcome != 'SMTP已接收'
+                level = 'ERROR' if failed and not self.smtp_down else 'INFO'
+                self.smtp_down = failed
+                self.emit('SMTP', outcome, level)
+
+    def work(self, db, lane):
+        if lane == 'model' and time.monotonic() < self.retry_at:
+            return False
+        return post.step(db, self.c, self.api.create, self.api.ask, self.send_answer, self.emit,
+                         lane=lane, through=self.through, channel=self)
 
     def publish(self, db):
         if self.error:
@@ -309,6 +369,13 @@ class Pool:
                 while not self.stop.is_set():
                     if lane == 'idle':
                         self.api.tick()
+                        if self.recheck_requested.is_set() or (
+                                self.down == 'probe' and time.monotonic() >= self.retry_at):
+                            self.recheck_requested.clear()
+                            try:
+                                self.probe()
+                            except post.Unavailable:
+                                self.unavailable(probe=True)
                         self.stop.wait(3)
                         continue
                     if lane == 'progress':
@@ -318,8 +385,7 @@ class Pool:
                     if lane == 'rate':
                         worked = _rate(db, self.c, self.send, self.emit)
                     else:
-                        worked = post.step(db, self.c, self.api.create, self.api.ask, self.send, self.emit,
-                                           lane=lane, through=self.through)
+                        worked = self.work(db, lane)
                     if not worked:
                         self.stop.wait(.25)
         except Exception as exc:

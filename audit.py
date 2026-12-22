@@ -753,11 +753,15 @@ def _observations(db, tables):
                 f'SELECT stamp,area,detail,level FROM {table} ORDER BY id DESC LIMIT 5000'):
             key = (area or '').lower()
             if kind == 'system' and key in health:
-                if key == 'imap' and (detail or '').startswith(('轮询完成', '收信中断')):
+                if key == 'imap' and (detail or '').startswith(('轮询完成', '收信中断', '收信恢复')):
                     if not poll:
                         poll = dict(stamp=stamp, text=detail[:4])
                 elif not health[key]['stamp']:
-                    if level == 'ERROR':
+                    if key == 'opencode' and detail in ('本机检查通过', '本机通道恢复', '本机通道不可用 · 未提交任务保留排队'):
+                        health[key] = dict(stamp=stamp, text=detail)
+                    elif key == 'smtp' and detail in ('未发送', '投递未知', 'SMTP已接收'):
+                        health[key] = dict(stamp=stamp, text=detail)
+                    elif level == 'ERROR':
                         health[key] = dict(stamp=stamp, text='检查失败')
                     elif re.fullmatch(r'通过 · [0-9]+ ms', detail or ''):
                         health[key] = dict(stamp=stamp, text='自检通过')

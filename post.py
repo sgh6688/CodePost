@@ -1569,14 +1569,14 @@ def reason(exc):
     return ' · '.join([type(exc).__name__, *codes])
 
 
-def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None):
+def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None, channel=None):
     import scheduler
     validate(c)
     j = scheduler.claim(db, c, lane, through)
     if j is None:
         return False
     try:
-        return _process(db, c, create, ask, send, emit, j, lane)
+        return _process(db, c, create, ask, send, emit, j, lane, channel)
     finally:
         scheduler.release(db, j['rowid'])
 
@@ -1603,7 +1603,7 @@ def _timed_send(db, j, send, message, emit):
             emit('投递', f"#{j['rowid']} 耗时记录失败", 'WARN')
 
 
-def _process(db, c, create, ask, send, emit, j, lane):
+def _process(db, c, create, ask, send, emit, j, lane, channel=None):
     import scheduler
 
     emit('队列', f"#{j['rowid']} 取出任务 · {j['state']} / {j['delivery']} · 已失败 {j['attempt']} 次", 'INFO')
@@ -1672,7 +1672,20 @@ def _process(db, c, create, ask, send, emit, j, lane):
                     f"#{j['rowid']} " + ("续接会话" if sid else "创建会话"),
                     "INFO",
                 )
-                sid = sid or execution.invoke(db, create)
+                def prepare():
+                    if channel:
+                        channel.probe()
+                    try:
+                        return sid or create()
+                    except Exception as exc:
+                        # A standalone caller may reject invalid input permanently.
+                        if channel is None and isinstance(exc, ValueError):
+                            raise
+                        # Neither probe nor session creation carries a question.
+                        raise Unavailable() from exc
+
+                if channel or not sid:
+                    sid = execution.invoke(db, prepare)
                 if db.execute(
                     "SELECT 1 FROM jobs WHERE account=? AND sid=? AND state IN ('处理未知','处理失败')",
                     (c['account'], sid),
@@ -1697,6 +1710,8 @@ def _process(db, c, create, ask, send, emit, j, lane):
                 if temp:
                     question += f'\n\n【本轮临时目录】\n{temp}\n请将临时文件保存在此目录，不要覆盖原件。'
                 result = execution.invoke(db, ask, sid, question, final=True)
+                if channel:
+                    channel.available()
                 result, specs = split_reply_attachments(result)
                 attach_issues = []
                 attached = False
@@ -1723,6 +1738,17 @@ def _process(db, c, create, ask, send, emit, j, lane):
                     "INFO",
                 )
                 state = "已有答复"
+            except Unavailable as exc:
+                # A launch/connect race may follow the durable submission fence.
+                # Roll back only on positive evidence that no question was sent.
+                with db:
+                    db.execute("UPDATE jobs SET state='已收到',sid=? WHERE rowid=?",
+                               (j['sid'], j['rowid']))
+                if channel:
+                    channel.unavailable(probe=exc.args == ('probe',))
+                else:
+                    emit('OpenCode', '本机通道不可用 · 未提交任务保留排队', 'ERROR')
+                return False
             except scheduler.Stopped as exc:
                 failure = exc.args[0]
                 if state == '未提交':
@@ -1812,6 +1838,10 @@ def _process(db, c, create, ask, send, emit, j, lane):
     return True
 
 
+class Unavailable(Exception):
+    """Only before the question could have reached OpenCode."""
+
+
 class ChannelError(RuntimeError):
     """Controlled diagnostics only, never CLI output."""
 
@@ -1856,7 +1886,10 @@ class API:
         try:
             if url.endswith('/message'):
                 execution = scheduler.current()
-                conn.connect()
+                try:
+                    conn.connect()
+                except OSError as exc:
+                    raise Unavailable() from exc
                 if execution:
                     execution.check()
                 conn.sock.settimeout(execution.seconds if execution else self.timeout)

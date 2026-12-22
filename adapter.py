@@ -69,8 +69,14 @@ class Channel(managed.Service):
         if win:
             command = [sys.executable, '-I', '-c', _GATE, *managed._windows_args(command)]
             opts = dict(creationflags=subprocess.CREATE_NO_WINDOW)
-        with subprocess.Popen(command, cwd=self.directory, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **opts) as proc:
+        try:
+            process = subprocess.Popen(command, cwd=self.directory, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **opts)
+        except OSError as exc:
+            if execution:
+                raise post.Unavailable() from exc
+            raise
+        with process as proc:
             def kill():
                 nonlocal release
                 if proc.poll() is not None:
@@ -90,7 +96,12 @@ class Channel(managed.Service):
 
             try:
                 if win:
-                    release = managed.windows_job(proc)
+                    try:
+                        release = managed.windows_job(proc)
+                    except OSError as exc:
+                        if execution:
+                            raise post.Unavailable() from exc
+                        raise
                 if execution:
                     with execution.lock:
                         execution.check()
@@ -158,6 +169,11 @@ class Channel(managed.Service):
         if not self.v2:
             return super().check(mark)
         mark('验证独立进程和会话列表接口')
+        self.probe()
+
+    def probe(self):
+        if not self.v2:
+            return super().probe()
         try:
             data = json.loads(self.call('session.list',['api','--standalone','session.list','--param','limit=1']))
             if not isinstance(data['data'],list):

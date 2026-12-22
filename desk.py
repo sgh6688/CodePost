@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from time import time as wall_clock
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -325,12 +326,14 @@ def worker(preflight=False):
         stop = home / "stop"
         cfg = home / "settings.json"
 
-        def report(text):
+        def report(text, *, log=True):
             text = f"PID {os.getpid()} · " + text
             if not status.exists() or status.read_text(encoding="utf8") != text:
                 tmp = status.with_suffix('.new')
                 tmp.write_text(text, encoding='utf8')
                 tmp.replace(status)
+                if not log:
+                    return
                 record(
                     "后台",
                     text,
@@ -373,26 +376,45 @@ def worker(preflight=False):
             report('首次收信 · 正在建立收件进度')
             delay = c['poll_seconds']
             due = 0
+            interrupted = False
+            woke = False
             pool = scheduler.Pool(home, c, api, lambda m: p.smtp(c, pw, m, lambda step: record('SMTP', step)), record)
             pool.start(db)
             last_version = None
+
+            def poll_log(area, text, level='INFO'):
+                nonlocal interruption
+                if area == 'IMAP' and text.startswith('收信中断'):
+                    interruption = text
+                else:
+                    record(area, text, level)
+
             while not stop.exists():
                 if load(cfg) != c:
                     report("配置已变，请重启")
                     return
                 if time.monotonic() >= due:
+                    interruption = None
                     try:
-                        status_in = audit.capacity(home) or p.poll(db, c, pw, record)
+                        paused = audit.capacity(home)
+                        status_in = paused or p.poll(db, c, pw, poll_log)
+                        if interrupted and not paused:
+                            interrupted = False
+                            record('IMAP', '收信恢复', 'INFO')
+                            if not woke:
+                                pool.recheck()
                         delay = c['poll_seconds']
                         if '暂停' in status_in:
                             report(status_in)
                         else:
                             report('收信：' + status_in + f' · 约每 {delay} 秒检查一次')
                     except Exception as e:
-                        record("收件", "本轮失败 · " + p.reason(e), "ERROR")
+                        record('IMAP', interruption or '收信中断 · ' + p.reason(e),
+                               'INFO' if interrupted else 'ERROR')
+                        interrupted = True
                         status_in = "收信失败 · " + p.reason(e)
                         delay = min(900, delay * 2)
-                        report(status_in + f' · {delay} 秒后重试')
+                        report(status_in + f' · {delay} 秒后重试', log=False)
                     due = time.monotonic() + delay
                 if stop.exists():
                     break
@@ -401,7 +423,12 @@ def worker(preflight=False):
                 if version != last_version:
                     snapshot()
                     last_version = version
+                before, wall = time.monotonic(), wall_clock()
                 time.sleep(3)
+                woke = max(time.monotonic() - before, wall_clock() - wall) >= 15
+                if woke:
+                    due = 0
+                    pool.recheck()
             pool.close()
             pool = None
             api.close()
