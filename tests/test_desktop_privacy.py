@@ -53,3 +53,19 @@ class DesktopPrivacy(unittest.TestCase):
             self.assertNotIn('SECRET', desk.log_text(self.home, kind))
             self.assertNotIn('SECRET', audit.log_path(self.home, kind).read_text(encoding='utf8'))
         self.assertNotIn('SECRET', str(audit.export_logs(self.home, {})))
+
+    def test_safe_failure_labels(self):
+        for text, label in [
+            ('连接 失败 · 未找到 OpenCode CLI，请在「服务器与 OpenCode」选择 SECRET', '未找到 OpenCode CLI'),
+            ('连接 失败 · 所选程序文件不存在或不是绝对路径 · C:\\SECRET\\x.exe', 'OpenCode 程序路径无效'),
+            ('连接 失败 · 已选桌面主程序，但未找到随附 CLI · C:\\SECRET', '桌面版缺少随附 CLI'),
+            ('连接 失败 · 文件名或批处理路径不受支持 · SECRET', '不支持该程序文件'),
+            ('连接 失败 · OpenCode 服务提前退出 · 退出码 1 · SECRET', 'OpenCode 服务提前退出'),
+            ('连接 失败 · OpenCode · 健康检查未就绪 · SECRET', '健康检查未就绪'),
+            ('迁移数据失败 · 目标目录不是空目录 · SECRET', '目标目录不是空目录'),
+            ('迁移数据失败 · ValueError', 'ValueError'),
+        ]:
+            summary = desk.diagnostic_summary('OpenCode', text, 'ERROR')
+            self.assertIn(label, summary)
+            self.assertNotIn('SECRET', summary)
+        self.assertEqual('异常', desk.diagnostic_summary('OpenCode', '模型错误 · SECRET', 'ERROR'))

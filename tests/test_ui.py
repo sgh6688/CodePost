@@ -124,7 +124,8 @@ class Desktop(unittest.TestCase):
                 root.update_idletasks();items=list(walk(root))
                 labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
                 self.assertIn('很惭愧，只做了一点微小的工作',labels)
-                self.assertIn('2.1.0', root.title())
+                self.assertNotIn('italic', str(labels['很惭愧，只做了一点微小的工作'].cget('font')))
+                self.assertIn('2.1.1', root.title())
                 account = next(w for w in items if isinstance(w,ttk.Entry) and w.get()==C['account'])
                 labels['隐私模式'].invoke()
                 root.after(750,root.quit); root.tk.mainloop()
@@ -275,7 +276,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  2.1.0', labels)
+                self.assertIn('  2.1.1', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
@@ -331,6 +332,42 @@ class Desktop(unittest.TestCase):
             tray=Mock();tray.events=[];tray.available=True;tray.secondary=False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True),patch('desk.snapshot',return_value=True):
                 desk.gui()
+    @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
+    def test_changelog_window_style(self):
+        import tkinter as tk
+        def walk(w):
+            yield w
+            for child in w.winfo_children():
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / 'data'; folder.mkdir()
+            desk.save(folder / 'settings.json', dict(C, workspace=str(Path(t) / 'work')))
+            def inspect(root):
+                root.update_idletasks()
+                labels = {str(x.cget('text')): x for x in walk(root) if 'text' in x.keys()}
+                labels['更新日志'].invoke(); root.update_idletasks()
+                win = next(x for x in root.winfo_children() if isinstance(x, tk.Toplevel))
+                notes = next(x for x in walk(win) if isinstance(x, tk.Text))
+                text = notes.get('1.0', 'end')
+                self.assertIn('•  ', text)
+                self.assertNotIn('**', text)
+                self.assertNotIn('`', text)
+                self.assertNotIn('[Keep a Changelog](', text)
+                self.assertGreater(root.winfo_pixels(notes.tag_cget('item', 'lmargin2')),
+                                   root.winfo_pixels(notes.tag_cget('item', 'lmargin1')))
+                self.assertIn('bold', notes.tag_cget('heading', 'font'))
+                self.assertLess(abs(win.winfo_rootx() + win.winfo_width() / 2 - root.winfo_rootx() - root.winfo_width() / 2), 30)
+                self.assertLess(abs(win.winfo_rooty() + win.winfo_height() / 2 - root.winfo_rooty() - root.winfo_height() / 2), 45)
+                self.assertLessEqual(win.winfo_rooty() + win.winfo_height(), root.winfo_screenheight())
+                win.destroy()
+                root.tk.call(root.protocol('WM_DELETE_WINDOW')); root.update()
+            tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t) / 'profile')}), \
+                 patch.object(desk, 'home', folder), patch.object(tk.Tk, 'mainloop', inspect), \
+                 patch('tray.Tray', return_value=tray, create=True), \
+                 patch.object(desk, 'credential', return_value='test'), patch('desk.snapshot', return_value=True):
+                desk.gui()
+
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
     def test_log_layout_and_required_key(self):
         import tkinter as tk

@@ -126,6 +126,34 @@ ERROR_TYPES = {'TimeoutError', 'ValueError', 'RuntimeError', 'OSError', 'Permiss
                'SMTPAuthenticationError', 'SMTPRecipientsRefused', 'SMTPResponseException', 'SMTPDataError',
                'SMTPServerDisconnected', 'OperationalError', 'IntegrityError', 'HttpFailure', 'NotSent',
                'ServiceExit', 'UIDError', 'ChannelError', 'BadZipFile', 'TimeoutExpired', 'error', 'abort'}
+# Fixed, user-actionable labels for failures whose free-form details must not be logged.
+SAFE_LABELS = (
+    ('未找到 OpenCode CLI', '未找到 OpenCode CLI'),
+    ('所选程序文件不存在或不是绝对路径', 'OpenCode 程序路径无效'),
+    ('已选桌面主程序，但未找到随附 CLI', '桌面版缺少随附 CLI'),
+    ('文件名或批处理路径不受支持', '不支持该程序文件'),
+    ('无法识别 CLI 版本', '无法识别 CLI 版本'),
+    ('session.list 返回格式异常', 'OpenCode 接口异常'),
+    ('session.create 未返回有效会话编号', 'OpenCode 接口异常'),
+    ('OpenCode 服务提前退出', 'OpenCode 服务提前退出'),
+    ('健康检查未就绪', '健康检查未就绪'),
+    ('API版本不兼容', 'API 版本不兼容'),
+    ('不安全的批处理路径或参数', '批处理路径不安全'),
+    ('stderr=未识别', 'OpenCode 启动未识别错误'),
+    ('目标目录不是空目录', '目标目录不是空目录'),
+    ('目标目录已有数据', '目标目录已有数据'),
+    ('目录位于程序目录内', '目录位于程序目录内'),
+    ('目录与原目录重叠', '目录与原目录重叠'),
+    ('非本机绝对路径', '非本机绝对路径'),
+    ('磁盘不可用', '磁盘不可用'),
+    ('数据目录已变更', '数据目录已变更'),
+    ('原数据库不可用', '原数据库不可用'),
+    ('请先停止后台', '请先停止后台'),
+    ('复制校验失败', '复制校验失败'),
+    ('数据库完整性校验失败', '数据库完整性校验失败'),
+    ('附件校验失败', '附件校验失败'),
+    ('数据含链接', '数据含链接或重解析点'),
+)
 
 
 def diagnostic_row(kind, stamp, area, detail, level):
@@ -160,8 +188,9 @@ def diagnostic_row(kind, stamp, area, detail, level):
         prefix = re.match(r'(?:(?:回复失败 · 是否回复：否|回复状态未知 · 是否回复：不确定|处理异常|处理压缩包失败|'
                           r'无法准备回信密钥|本轮失败|调度中断|回信加密失败，已停止投递，不发送明文|'
                           r'提醒未发送，不重试|提醒提交状态未知，不重试|附件保存失败|'
-                          r'收信中断 · 阶段：[^·]{1,40}|[^·]{1,30} 失败) · )?(?:原因：)?', text)
-        name, *codes = text[prefix.end():].split(' · ', 6)
+                          r'收信中断 · 阶段：[^·]{1,40}|[^·]{1,30} ?失败) · )?(?:原因：)?', text)
+        remainder = text[prefix.end():]
+        name, *codes = remainder.split(' · ', 6)
         if name in ERROR_TYPES:
             row['error_type'] = name
             for code in codes:
@@ -169,6 +198,10 @@ def diagnostic_row(kind, stamp, area, detail, level):
                 if not match:
                     break
                 context[match[1]] = int(match[2])
+        else:
+            label = next((out for mark, out in SAFE_LABELS if mark in text), None)
+            if label:
+                row['error_type'] = label
     return row
 
 

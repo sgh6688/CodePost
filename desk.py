@@ -576,7 +576,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.1.0")
+    root.title("CodePost 飞笺    2.1.1")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -743,22 +743,71 @@ def gui():
             messagebox.showwarning('更新日志','无法读取 CHANGELOG.md，请检查安装目录。',parent=root)
             return
         win = tk.Toplevel(root)
+        win.withdraw()
+        win.transient(root)
         win.title('飞笺 · 更新日志')
-        view = ScrolledText(win, wrap='word', width=76, height=26, padx=18, pady=14, spacing3=5, font=normal)
+        win.configure(background='#ffffff')
+        view = ScrolledText(win, wrap='word', width=78, height=26, padx=22, pady=16,
+                            spacing3=0, font=normal, background='#ffffff',
+                            relief='flat', highlightthickness=0, bd=0)
         view.pack(fill='both', expand=True)
-        view.tag_configure('heading', font=(face,14,'bold'), foreground='#086e82', spacing1=12)
-        for line in content.splitlines():
-            view.insert('end', line.lstrip('# ').replace('**','').replace('`','')+'\n', 'heading' if line.startswith('#') else 'body')
+        view.tag_configure('title', font=(face,15,'bold'), foreground='#086e82', spacing3=8)
+        view.tag_configure('heading', font=(face,13,'bold'), foreground='#086e82', spacing1=16, spacing3=6)
+        view.tag_configure('subheading', font=(face,11,'bold'), foreground='#14324b', spacing1=8, spacing3=4)
+        view.tag_configure('intro', foreground='#4a6278', spacing3=4, lmargin1=4, lmargin2=4)
+        view.tag_configure('body', spacing3=4, lmargin1=4, lmargin2=4)
+        view.tag_configure('item', spacing3=5, lmargin1=20, lmargin2=34)
+
+        def markdown_plain(text):
+            text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+            text = re.sub(r'`([^`]*)`', r'\1', text)
+            return text.replace('**', '')
+
+        first = True
+        for raw in content.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith('### '):
+                tag, text = 'subheading', markdown_plain(line[4:])
+            elif line.startswith('## '):
+                tag, text = 'heading', markdown_plain(line[3:])
+            elif line.startswith('# '):
+                tag, text = 'title', markdown_plain(line[2:])
+            elif line.startswith(('- ', '* ')):
+                tag, text = 'item', '•  ' + markdown_plain(line[2:])
+            elif re.match(r'^\d+[.)]\s+', line):
+                tag, text = 'item', markdown_plain(line)
+            elif line.startswith('> '):
+                tag, text = 'intro', markdown_plain(line[2:])
+            else:
+                tag, text = ('intro' if first and not content.startswith('# ') else 'body'), markdown_plain(line)
+            if not first:
+                view.insert('end', '\n', tag)
+            view.insert('end', text, tag)
+            first = False
         view.configure(state='disabled')
+        win.bind('<Escape>', lambda e: win.destroy())
+        win.update_idletasks()
+        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+        max_height = max(360, root.winfo_screenheight() - 160)
+        height = min(height, max_height)
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - height) // 2
+        win.geometry(f'{width}x{height}+{max(0,x)}+{max(0,y)}')
+        win.deiconify()
+        view.see('1.0')
+        win.focus_set()
         record('面板','查看更新日志')
         win.bind('<Destroy>',lambda e: record('面板','关闭更新日志') if e.widget is win else None)
     tools = ttk.Frame(header)
     tools.pack(side='right')
     ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
     ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
-    ttk.Label(header,text='  2.1.0',foreground='#597489').pack(side='left')
-    ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#086e82',
-              font=(face,12,'bold italic')).pack(side='left',padx=(14,0))
+    ttk.Label(header,text='  2.1.1',foreground='#597489').pack(side='left')
+    footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',
+                         font=(face,11))
+    footnote.pack(side='left',padx=(14,0))
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -907,9 +956,26 @@ def gui():
             location.set(str(home))
             defaults['data_dir'] = str(home)
         except Exception as exc:
-            record('设置', '迁移数据失败 · ' + p.reason(exc), 'ERROR')
+            raw = str(exc)
+            label = next((name for key, name in (
+                ('请选择空目录', '目标目录不是空目录'),
+                ('目标已有数据或日志', '目标目录已有数据'),
+                ('数据目录必须在程序目录之外', '目录位于程序目录内'),
+                ('数据目录不能与原目录、日志或控制台重叠', '目录与原目录重叠'),
+                ('请选择本机绝对路径', '非本机绝对路径'),
+                ('请选择可用的本机磁盘', '磁盘不可用'),
+                ('数据目录不可用', '数据目录不可用'),
+                ('数据目录已变更', '数据目录已变更'),
+                ('原数据库不可用', '原数据库不可用'),
+                ('请先停止后台', '请先停止后台'),
+                ('文件复制校验失败', '复制校验失败'),
+                ('数据库完整性校验失败', '数据库完整性校验失败'),
+                ('附件缺失或校验失败', '附件校验失败'),
+                ('链接或重解析点', '数据含链接或重解析点'),
+            ) if key in raw), type(exc).__name__)
+            record('设置', '迁移数据失败 · ' + label, 'ERROR')
             msg.set('迁移失败，仍使用原目录。')
-            messagebox.showerror('迁移失败', f'仍使用原目录。请核对目标、权限和空间。\n{exc}', parent=root)
+            messagebox.showerror('迁移失败', f'仍使用原目录。\n{raw}', parent=root)
         else:
             record('设置', '数据已校验并切换，原目录保留')
             msg.set('已迁移，原目录保留。请重新打开控制台。')
