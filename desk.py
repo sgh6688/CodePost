@@ -757,8 +757,8 @@ def gui():
     ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
     ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
     ttk.Label(header,text='  2.1.0',foreground='#597489').pack(side='left')
-    ttk.Label(base,text='很惭愧，只做了一点微小的工作',foreground='#086e82',
-              font=(face,15,'bold italic'),anchor='center').pack(fill='x',pady=(3,0))
+    ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#086e82',
+              font=(face,12,'bold italic')).pack(side='left',padx=(14,0))
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
