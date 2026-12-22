@@ -112,7 +112,7 @@ def prompt(question, files=(), guard_text=None):
         "- 把给用户的最终答复写在本轮回答中，由 CodePost 飞笺发送；不要自行调用发信工具。",
         "- 仅当本轮任务明确要求发送邮件，或多次、多轮、分批回复时例外，按任务要求执行。",
         "- 按描述找材料时，结合用途、时间、版本和已授权会话检索，阅读候选内容核对；名称可能记错，不要求文件名或共同关键词。",
-        "- 本轮要原件时，优先直接选最符合的工程目录内办公文档，简述选择依据并用下述附件标记引用真实路径。默认一份，明确要多份时按指定范围选。",
+        "- 本轮要原件时，优先直接选最符合的工程目录内办公文档，简述选择依据并用下述附件标记引用真实路径。默认一份，明确要多份时按指定范围选。只标记最终选定的文件，不把备选项列为附件。",
         "- 若无法区分候选，只说明日期、用途或版本差异并问一个关键问题，不附猜测的文件。只查找、摘要、比较或禁止发送时不要附原件。",
         "- 如需随回复发送附件，在最终回答末尾单独写 `[[附件: 绝对路径 | 显示文件名]]`，每行一个；飞笺会作为附件发送并从正文移除该行。",
         "\n【本轮任务】",
@@ -584,6 +584,7 @@ def _sensitive(path):
 ATTACHMENT_REASONS = {
     'sensitive': '敏感文件名、类型或目录，请改用不含凭据的普通业务文件',
     'content': '敏感内容，不能发送私钥或数据库，请导出脱敏业务资料',
+    'selection_count': '候选材料超过请求份数，未自动挑选；请回复说明要哪一版，或注明需要几份',
     'origin': '无法确认本轮归属，新成果请放入本轮成果目录；既有文档请说明材料用途、时间或版本并注明发回原件；工程目录外请指定完整路径',
     'path': '路径或链接不合规，请使用本机普通文件的绝对路径，不要使用链接',
     'missing': '文件不存在或不是绝对路径，请确认文件仍在并指定完整路径',
@@ -664,7 +665,7 @@ def _requested(question, path, workspace, incoming=False):
     candidates = [str(path)]
     if workspace and path.is_relative_to(workspace):
         candidates.append(str(path.relative_to(workspace)))
-    send = r'发送|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
+    send = r'发送|发给我|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
     for clause in re.split(r'[。；;！？\n，,]', question):
         if (not re.search(send, clause, re.I)
                 or re.search(r'不要|不必|无需|禁止|不得|不可|别发|不发|不回传|do not|don.t|never', clause, re.I)):
@@ -682,25 +683,6 @@ def _requested(question, path, workspace, incoming=False):
                 continue
             if re.search(send, before, re.I) or re.match(r'^[\s”」\'"）)】]*(?:作为附件|原样)?(?:' + send + r')', after, re.I):
                 return True
-    return False
-
-
-def _named_request(question, path):
-    """A send clause that names the file by its own words (e.g. 述职/报告)."""
-    stem = path.stem.casefold()
-    words = re.findall(r'[a-z][a-z0-9_-]{2,}', stem)
-    runs = re.findall(r'[\u4e00-\u9fff]{2,}', stem)
-    grams = {run[i:i + 2] for run in runs for i in range(len(run) - 1)} - {
-        '文件', '附件', '邮件', '发送', '发我', '给我', '回复', '格式', '加密', '密码', '口令',
-        '报告', '清单', '文档', '材料', '年度', '月度', '季度', '汇总', '明细', '报表', '记录'}
-    send = r'发送|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
-    for clause in re.split(r'[。；;！？\n，,]', question):
-        if (not re.search(send, clause, re.I)
-                or re.search(r'不要|不必|无需|禁止|不得|不可|别发|不发|不回传|do not|don.t|never', clause, re.I)):
-            continue
-        low = clause.casefold()
-        if any(gram in low for gram in grams) or any(word in low for word in words):
-            return True
     return False
 
 
@@ -763,9 +745,8 @@ def prepare_outgoing(specs, emit, job, limit, *, root, output, received, questio
                 and Path(raw).is_relative_to(workspace) and not Path(raw).is_relative_to(root.parent)
                 and Path(raw).suffix.casefold() in BUSINESS_DOCS and not _sensitive(Path(raw))}
     allowance = _selection_limit(question)
-    # When the model proposes too many, retain a unique topic match rather
-    # than sending every version. Exact path requests are handled separately.
-    topics = {p for p in selected if allowance and _named_request(question, p)}
+    # The agent selects documents. Never rank or trim its choices by filename.
+    included = set()
     infer = 0 < len(selected) <= allowance
     denied = _no_original(question)
     for index, (raw, display) in enumerate(specs, 1):
@@ -788,10 +769,15 @@ def prepare_outgoing(specs, emit, job, limit, *, root, output, received, questio
                 if denied or path.is_relative_to(root.parent):
                     raise AttachmentRejected('origin')
                 ordinary = path in selected
-                if _requested(question, path, workspace) or (path in topics and len(topics) <= allowance):
+                if _requested(question, path, workspace):
                     origin = 'explicit'
                 elif ordinary and infer:
+                    if path in included:
+                        continue
+                    included.add(path)
                     origin = 'inferred'
+                elif ordinary and allowance:
+                    raise AttachmentRejected('selection_count')
                 else:
                     raise AttachmentRejected('origin')
             data = _read_verified(path, limit, source['sha256'] if source else None)

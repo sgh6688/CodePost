@@ -615,7 +615,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.4.0")
+    root.title("CodePost 飞笺    2.4.1")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -846,7 +846,7 @@ def gui():
     tools.pack(side='right')
     ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
     ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
-    ttk.Label(header,text='  2.4.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  2.4.1',foreground='#597489').pack(side='left')
     footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',
                          font=(face,11))
     footnote.pack(side='left',padx=(14,0))

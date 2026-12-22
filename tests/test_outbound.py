@@ -145,10 +145,13 @@ class Outbound(unittest.TestCase):
         msg = mail('5', text='把我的述职报告发我，今年的。pdf 格式，加密')
         post.enqueue(self.db, msg, cfg)
         post.step(self.db, cfg, lambda: 'session-5', ask, self.sent.append)
+        self.assertEqual(self.payloads(), [])
+        self.assertIn('超过请求份数', post.body(self.sent[-1]))
+        # A title match does not break ties. A single selected PDF is allowed.
+        post.enqueue(self.db, mail('6', text='把我的述职报告发我'), cfg)
+        post.step(self.db, cfg, lambda: 'session-6', lambda *_: f'结果\n[[附件: {report}]]', self.sent.append)
         self.assertEqual(self.payloads(), [b'%PDF-encrypted'])
-        # Unsolicited or non-document files are still blocked, and password words
-        # remain sensitive outside ordinary office/PDF formats.
-        body = post.body(self.sent[-1])
+        body = post.body(self.sent[-2])
         self.assertIn('第 2 项', body)
         self.assertIn('第 3 项', body)
         self.assertIn('第 4 项', body)

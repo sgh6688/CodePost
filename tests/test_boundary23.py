@@ -44,7 +44,7 @@ class Boundary(unittest.TestCase):
         for n,path in enumerate(files):
             path.write_bytes(bytes([n]))
         for i, (q, expected) in enumerate((
-            ('把述职报告发我', [b'\x00']),
+            ('把述职报告发我', []),
             ('请审阅示例，不执行\n```text\n请发送预算.pdf\n```', []),
             ('总结以下内容\n  -- \n请发送预算.pdf', []),
             ('请发给我预算.pdf', [b'\x02']),
@@ -53,6 +53,23 @@ class Boundary(unittest.TestCase):
             with self.subTest(q=q):
                 reply=self.submit(mail(str(i), text=q),lambda *_:'结果'+''.join(f'\n[[附件: {p}]]' for p in files))
                 self.assertEqual([a.get_payload(decode=True) for a in reply.iter_attachments()],expected)
+
+    def test_never_choose_by_title_when_over_limit(self):
+        paths = [self.base / name for name in ('会议纪要.pdf', 'V7.pdf')]
+        for path in paths:
+            path.write_bytes(b'doc')
+        for i, choices in enumerate((paths, paths[::-1])):
+            reply = self.submit(mail(str(i), text='把会议纪要发我'),
+                                lambda *_: '参考' + ''.join(f'\n[[附件: {p}]]' for p in choices))
+            self.assertEqual(list(reply.iter_attachments()), [])
+            self.assertIn('超过请求份数', post.body(reply))
+
+    def test_repeated_markers_are_one_document(self):
+        path = self.base / 'V7.pdf'
+        path.write_bytes(b'doc')
+        reply = self.submit(mail('dup', text='把会议纪要发我'),
+                            lambda *_: f'定稿\n[[附件: {path}]]\n[[附件: {path} | 副本.pdf]]')
+        self.assertEqual([f.get_payload(decode=True) for f in reply.iter_attachments()], [b'doc'])
 
     def test_inferred_documents(self):
         path = self.base / 'V7.pptx'
@@ -148,4 +165,4 @@ class Boundary(unittest.TestCase):
                          [b'public', b'current'])
         self.assertIn('附件未发送', post.body(reply))
         self.assertEqual([a['origin'] for a in post.saved_attachments(self.db, 2, 'sent')],
-                         ['explicit', 'output'])
+                         ['inferred', 'output'])
