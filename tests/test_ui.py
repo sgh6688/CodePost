@@ -246,7 +246,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.9.0', labels)
+                self.assertIn('  1.9.1', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')

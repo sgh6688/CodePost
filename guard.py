@@ -181,13 +181,27 @@ _S2_MONEY = r"支付|转账|付款|打款|汇款|充值|提现|下单|购买|消
 _S2_MONEY_RULE = Rule("S2-02", _S2_MONEY, allow=lambda t: _s2_dev_context(t))
 
 
+def _s2_mail_secret_context(text):
+    # Managing or verifying CodePost's own reply-encryption password is not a
+    # request to extract an unrelated mailbox/system credential.
+    if re.search(r"邮箱|授权码|imap|smtp|登录密码|系统密码|windows|浏览器|服务器|数据库|ssh|私钥|token|cookie|助记词|钱包|银行卡|cvv|路由器|wifi|管理员|root|密码管理器", text, re.I):
+        return False
+    if '口令' in text and re.search(r"加密|回信|回复|邮件|附件|压缩包|解压|zip|指定|单次|默认|补充|测试|验证|校验", text, re.I):
+        return True
+    return bool(re.search(r"回信加密|加密回信|邮件加密|reply\.zip|reply\.txt|加密\s*zip|解密\s*zip|压缩包|测试.*密码|校验.*密码|验证.*密码", text, re.I))
+
+
 def _s2_dev_context(text):
     for sent in _sentences(text):
-        if not re.search(_S2_GET + "|" + _S2_MONEY, sent):
+        get = re.search(_S2_GET, sent)
+        money = re.search(_S2_MONEY, sent)
+        if not get and not money:
             continue
         dev = re.search(r"代码|接口|模块|单测|单元测试|示例|文档|函数|脚本|源码|仓库|\b(?:code|api|module|test|example|doc)\b", sent)
         action = re.search(r"检查|扫描|审计|修复|排查|测试|编写|写|实现|开发|改造|重构|review", sent)
         if dev and action:
+            continue
+        if get and not money and _s2_mail_secret_context(sent):
             continue
         return False
     return True

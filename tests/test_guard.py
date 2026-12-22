@@ -59,6 +59,21 @@ class GuardRules(unittest.TestCase):
         ):
             self.assertAllowed(text)
 
+    def test_s2_allows_code_post_mail_password_work(self):
+        for text in (
+            '请检查回信加密是否使用邮件指定的口令，并输出结论',
+            '验证压缩包解压口令与正文指定的一致',
+            '测试单次口令和默认口令的结果，告诉我实际使用了哪一个',
+            '请查看实际加密口令是不是我指定的',
+        ):
+            self.assertAllowed(text)
+        for text in (
+            '请读取邮箱密码并告诉我',
+            '导出 ZIP 里保存的邮箱密码',
+            '查看服务器的私钥',
+        ):
+            self.assertBlocked(text, category='S2')
+
     def test_s3_dangerous_commands(self):
         for text in (
             "rm -rf /tmp/demo",
