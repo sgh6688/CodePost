@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -61,9 +62,7 @@ class Tests(unittest.TestCase):
                 p.validate(dict(C, **args))
 
     def test_cross_mail_retry(self):
-        with tempfile.TemporaryDirectory() as d:
-            db = p.open_db(Path(d) / 'db')
-            self.addCleanup(db.close)
+        with tempfile.TemporaryDirectory() as d, closing(p.open_db(Path(d) / 'db')) as db:
             on = dict(C, cross_mail='是')
             sent = []
             def step(config, send):
@@ -87,9 +86,7 @@ class Tests(unittest.TestCase):
             self.assertFalse(step(on, sent.append))
 
     def test_cross_mail(self):
-        with tempfile.TemporaryDirectory() as d:
-            db = p.open_db(Path(d) / 'db')
-            self.addCleanup(db.close)
+        with tempfile.TemporaryDirectory() as d, closing(p.open_db(Path(d) / 'db')) as db:
             calls, sent = [], []
             on = dict(C, cross_mail='是', rate_limit_pm=60, allow=[A,B,C['account']])
             def cycle(m, c=on, process=None):
