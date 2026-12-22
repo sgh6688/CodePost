@@ -37,7 +37,13 @@ h1{font-size:22px;line-height:1.3;margin:0;color:#112b47}
 .filter-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin-bottom:20px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px}
 .filter-row{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
 .filter-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);min-width:138px}
-.filter-field select,.filter-field input[type=date],#logJob{border:1px solid #d5e1ee;border-radius:8px;padding:8px 10px;background:#fff;color:#1a3653;font-size:13px;font-family:inherit}
+.filter-row>*,.filter-row select{max-width:100%;min-width:0}
+.filter-row select,.filter-field input[type=date],#logJob,#q{height:38px}
+.filter-row select{appearance:none;cursor:pointer;padding-right:34px!important;background-image:linear-gradient(45deg,transparent 50%,#446487 50%),linear-gradient(135deg,#446487 50%,transparent 50%)!important;background-position:right 18px center,right 12px center!important;background-size:6px 6px!important;background-repeat:no-repeat!important}
+.filter-row select:hover{border-color:#7fb0ea}
+.filter-row select:focus-visible{outline:3px solid #b4d6fc;border-color:#2769ac}
+@media(forced-colors:active){.filter-row select{appearance:auto;background-image:none!important}}
+.filter-row select,.filter-field input[type=date],#logJob{border:1px solid #d5e1ee;border-radius:8px;padding:8px 10px;background:#fff;color:#1a3653;font-size:13px;font-family:inherit}
 .search-wrap{flex:1 1 320px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
 #q{border:1px solid #d5e1ee;border-radius:9px;padding:9px 13px;font-size:14px;background:#fbfdff;width:100%;font-family:inherit;color:#1a3653}
 #q:focus{outline:2px solid #c5dcf8;border-color:#7fb0ea}
@@ -169,6 +175,7 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 <section id="manualInbox" class="filter-card" hidden>
   <div class="filter-row">
     <button class="btn" id="scanInbox">扫描未处理邮件</button>
+    <button class="btn ghost" id="closeInbox" hidden>关闭扫描结果</button>
     <button class="btn" id="olderInbox" hidden>更早 30 封</button>
     <button class="btn" id="queueSelected" disabled>收取所选</button>
     <span class="sub" id="inboxHint" role="status">每次只读扫描 30 封，含已读邮件；不移动自动收信起点。</span>
@@ -183,8 +190,9 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
     <div class="filter-actions"><button id="bad" class="btn ghost">仅看异常</button><button id="reset" class="btn ghost">重置筛选</button></div>
   </div>
   <div class="filter-row">
+    <label id="f-favorite" hidden><input type="checkbox" id="favorites"> 仅收藏</label>
     <label class="filter-field" id="f-kind" hidden><span>日志类别</span><select id="logKind"><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
-    <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option></select></label>
+    <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option><option>只读查询</option></select></label>
     <label class="filter-field" id="f-resolution" hidden><span>处理标记</span><select id="resolution"><option value="">全部标记</option><option value="open">待处理</option><option value="resolved">已处理</option><option value="deferred">暂不处理</option></select></label>
     <label class="filter-field" id="f-issue" hidden><span>异常分类</span><select id="issueKind"><option value="">全部分类</option></select></label>
     <label class="filter-field" id="f-sender"><span>发件人</span><select id="sender"><option value="">全部发件人</option></select></label>
@@ -290,7 +298,14 @@ function repaintStats(){
   const y=scrollY,top=$('statsView').scrollTop;
   if([scope,JSON.stringify(stats),masked].join('|')===statsKey&&$('statsView').children.length)return;
   statsKey=[scope,JSON.stringify(stats),masked].join('|');
-  renderStats($('statsView'));$('statsView').scrollTop=top;scrollTo(0,y);
+  const open=new Set([...document.querySelectorAll('#stages details[open]')].map(d=>d.dataset.stage));
+  const focused=document.activeElement.closest('#stages details')?.dataset.stage;
+  renderStats($('statsView'));
+  for(const d of document.querySelectorAll('#stages details')){
+    if(open.has(d.dataset.stage))d.open=true;
+    if(focused===d.dataset.stage)d.querySelector('summary').focus({preventScroll:true});
+  }
+  $('statsView').scrollTop=top;scrollTo(0,y);
 }
 window.addEventListener('storage',e=>{if(e.key==='CodePost.shield'){masked=e.newValue==='1';shield();render()}});
 function copyText(btn,text,kind,ref){
@@ -346,6 +361,19 @@ function renderStats(container){
     }
     el(rates,'small','投递与通知只计 SMTP 接收，不代表收件人收到或已读。');
   }
+  const stages=el(container,'div','','panel');stages.id='stages';
+  el(stages,'h3','分阶段耗时 · '+SCOPE[scope]);
+  el(stages,'p','按收件时间筛选；轮询按完成时间统计，间隔不是单封等待。排队：入队至处理中；模型执行：处理中至结果落库（含本机准备与整理）；端到端：收件至 SMTP 接收。未知不计均值。','sub');
+  for(const [name,g] of Object.entries(s.stages||{})){
+    const d=el(stages,'details');d.dataset.stage=name;
+    const labels=['<30 秒','30 秒至不足 2 分','2 至不足 10 分','≥10 分','未知'];
+    el(d,'summary',`${name} · 平均 ${g.avg_ms==null?'未知':msText(g.avg_ms)} · `+labels.map((l,n)=>`${l} ${g.counts[n]}`).join(' / '));
+    el(d,'p','按阶段起点：'+['0–6 时','6–12 时','12–18 时','18–24 时','未知'].map((l,n)=>`${l} ${g.hours[n]}`).join(' / '));
+    el(d,'p','样本 · 每档最多 5 条','sub');
+    for(const x of g.samples)el(d,'p',`${x.ref} · ${x.begin} → ${x.end} · ${x.ms==null?'未知':msText(x.ms)} · ${x.outcome||''}`);
+    d.querySelector('summary').onclick=()=>auditAction(d.open?'collapse':'expand');
+  }
+  if(!stages.querySelector('details'))el(stages,'p','暂无样本');
   renderTrend(container);
   const panels=el(container,'div','','charts');
   bars(panels,'处置结果分布',(s.by_disposition||[]).map(x=>({label:x.name,n:x.n,color:x.name==='安全拦截'?'#ed8428':x.name==='限流'?'#059e82':'#2373d7'})));
@@ -428,7 +456,7 @@ function groupJobs(){
   for(const j of jobs.slice().sort((a,b)=>(b.received||'').localeCompare(a.received||'')||b.id-a.id)){
     const key=groupKey(j);if(!latest.has(key))latest.set(key,[]);latest.get(key).push(j);
   }
-  return [...latest.values()];
+  return [...latest.values()].sort((a,b)=>Number(!!b[0].label?.pinned)-Number(!!a[0].label?.pinned));
 }
 function renderHome(){
   const box=$('workbench');box.replaceChildren();
@@ -465,7 +493,8 @@ function renderHomeStats(){
   for(const [label,val,sub] of items){const d=el(box,'div','','kpi');el(d,'span',label,'k');el(d,'b',String(val));if(sub)el(d,'span',sub,'s')}
   const go=el(box,'button','查看完整统计 →','link-btn');go.onclick=()=>switchTab('stats');
 }
-function repliedIntake(i){return (i.disposition==='限流'&&i.reply==='SMTP已接收')||(i.disposition!=='限流'&&i.delivery==='SMTP已接收')}
+function intakeDelivery(i){return ['限流','只读查询'].includes(i.disposition)?i.reply:i.delivery}
+function repliedIntake(i){return intakeDelivery(i)==='SMTP已接收'}
 function intakeBad(i){return (i.categories||[]).length>0}
 function statusTag(parent,item){el(parent,'span',item.status||'状态待更新','tag '+(item.tone||'task'))}
 const ISSUE_NOTES={
@@ -476,12 +505,15 @@ const ISSUE_NOTES={
   '处理未知':'执行结果未知，可能已有部分操作生效；请人工核实，不要直接重复提交。',
   '未提交':'任务未调用模型，具体原因见回复详情；修正后重新发送即可。',
   '已撤销':'发件人授权、主题标记或会话权限已变化，任务已取消，无需处理。',
+  '查询回复未发送':'查询未发出，请检查 SMTP 连接。',
+  '查询回复未知':'请先核对查询回信的投递记录。',
+  '附件未发送':'按附件提示核对文件，重投已有答复不会补上被拦截的附件。',
   '限流提醒未发送':'发件人限流提示未能发出，请查看运行日志确认 SMTP 原因。',
   '限流提醒未知':'发件人限流提示的投递状态未知，请先核对发件箱或服务器记录。'
 };
 const GUARD_CATEGORIES={'S1':'删除与清理','S2':'凭据与资金','S3':'危险命令','S4':'涉黄/涉暴/涉政','S5':'自我修改','W':'附加屏蔽词'};
 function replyText(i){
-  if(i.disposition==='限流')return i.reply==='SMTP已接收'?'是':i.reply==='未知'?'不确定':'否';
+  if(['限流','只读查询'].includes(i.disposition))return i.reply==='SMTP已接收'?'是':i.reply==='未知'?'不确定':'否';
   return i.delivery==='SMTP已接收'?'是':i.delivery==='投递未知'?'不确定':'否';
 }
 function why(i){
@@ -501,7 +533,7 @@ function why(i){
 function timeline(parent,i,j){
   const d=el(parent,'details');d.open=!j;el(d,'summary','处理轨迹与邮件标识 · 收件流水事件');
   const job=j?.id||i?.job;
-  const history=[...ievents.filter(e=>i&&e.intake===i.id),...events.filter(e=>job&&e.job===job)];
+  const history=[...ievents.filter(e=>i&&e.intake===i.id),...(hit&&hit.job===j?hit.events:events).filter(e=>job&&e.job===job)];
   for(const r of i?.diagnostics||j?.diagnostics||[]){
     const stage=r.outcome==='运行中'?'后台心跳（非工具活动）':r.stage;
     const detail=[r.outcome,r.error_type].filter(Boolean).join(' · ');
@@ -583,10 +615,11 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.1.2 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.2.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
+  for(const a of i.attachment_issues||[])result.push(`第 ${a.position} 项附件未发送：${a.reason}`);
   for(const r of rows){
     const context=Object.entries(r.context||{}).filter(([k,v])=>k!=='uid'&&Number.isFinite(v)).map(([k,v])=>k+'='+v);
     result.push([r.time,r.stage,r.level,r.outcome,r.error_type,...context].filter(Boolean).join(' · '));
@@ -640,7 +673,7 @@ function renderIntakeDetail(parent,i){
   el(head,'span','#流水 '+i.id,'tag task');statusTag(head,i);
   metaGrid(parent,[
     ['收件时刻',i.stamp],['发件人',i.owner],['通道收件人',i.account],['Message-ID',i.mid],['IMAP UID',i.uid],['邮箱世代',i.box],
-    ['当前状态',i.status],['处置结果',i.disposition],['规则编号',i.code],['命中片段',i.detail],['是否回复',replyText(i)],['投递状态',(i.disposition==='限流'?(i.reply||'—'):(i.delivery||'—'))],['投递次数',i.attempt==null?'0':i.attempt],
+    ['当前状态',i.status],['处置结果',i.disposition],['规则编号',i.code],['命中片段',i.detail],['是否回复',replyText(i)],['投递状态',intakeDelivery(i)||'—'],['投递次数',i.attempt==null?'0':i.attempt],
     ['关联任务',i.job?('#'+i.job):'—'],['会话',i.sid],['回复 Message-ID',i.rid],['回复时间',i.replied]
   ]);
   if(i.job&&jobs.some(j=>j.id===i.job))el(head,'button','定位会话轮次','btn small').onclick=()=>openJob(i.job);
@@ -690,13 +723,28 @@ function markdown(parent,text,id){
 }
 function renderTaskDetail(parent,j,group){
   parent.replaceChildren();
-  const head=el(parent,'div','','detail-head');el(head,'h2',j.subject||'（无主题）');
+  const head=el(parent,'div','','detail-head');el(head,'h2',j.label?.title||j.subject||'（无主题）');
   el(head,'small',`${[...new Set(group.map(m=>m.owner))].join("、")} → ${j.account} · ${j.sid||'未建立会话'} · ${complete?'跨页':'本页'} ${group.length} 轮`,'sub');
   const rounds=group.slice().sort((a,b)=>(a.received||'').localeCompare(b.received||'')||a.id-b.id);
   const tools=el(parent,'div','','chat-tools');
   const transcript=m=>`#${m.id} 提问：${m.question||''}\n回复：${m.answer||''}`;
+  if(local&&j.sid){
+    for(const [field,name] of [['pinned','置顶'],['favorite','收藏'],['title','改名']]){
+      const btn=el(tools,'button',field!=='title'&&j.label?.[field]?'取消'+name:name,'btn small');
+      btn.onclick=async()=>{
+        const value=field==='title'?prompt('本机会话名（最多 80 字，留空恢复主题）',j.label?.title||''):!j.label?.[field];
+        if(value===null)return;
+        btn.disabled=true;auditAction(field,j.id);
+        try{
+          const label=await consoleRequest('label',{id:j.id,field,value});
+          for(const x of [...jobs,j])if(groupKey(x)===groupKey(j))x.label=label;
+          render();refreshFacts();
+        }catch{btn.disabled=false;auditAction('labelError',j.id);alert('无法保存，请检查名称或重新打开控制台。')}
+      };
+    }
+  }
   if(j.sid)copyChat(tools,'复制会话编号',j.sid,j.id);
-  copyChat(tools,'复制整段会话',rounds.map(transcript).join('\n\n'),j.id);
+  if(hit?.job!==j)copyChat(tools,'复制整段会话',rounds.map(transcript).join('\n\n'),j.id);
   for(const m of rounds){
     const s=el(parent,'section','','detail');s.dataset.ref=m.id;
     const h=el(s,'div','','item-head');
@@ -722,10 +770,10 @@ function matches(s,q){return String(s??'').toLowerCase().includes(q)}
 const dateOk=t=>(!$('start').value||t&&String(t).slice(0,10)>=$('start').value)&&(!$('end').value||t&&String(t).slice(0,10)<=$('end').value);
 function renderScope(){
   const s=$('scope');s.replaceChildren();if(!full)return;
-  const n=mode==='flow'?intakes.length:mode==='tasks'?jobs.length:0;
+  const n = mode==='flow'?intakes.length:mode==='tasks'?jobs.length:0;
   let text;
   if(mode==='flow')text=`本页 ${n} 条收件流水`;
-  else if(mode==='tasks')text=`本页 ${n} 条任务记录（按会话归并）`;
+  else if(mode==='tasks')text=roundFilter()?'跨页检索 · 每批最多 30 轮':`本页 ${n} 条任务记录（按会话归并）`;
   else if(mode==='home')text='收件流水按信查看，异常是流水筛选；会话任务按轮次阅读。';
   else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
   else if(mode==='security')text='只读 · 读取本机已保存的设置，不含未保存的草稿。停止后台后可在飞笺面板修改。';
@@ -738,7 +786,7 @@ function renderScope(){
     if(!DATA.log_urls[selected])el(s,'span','暂无任务文件 · 系统日志：');
     const link=el(s,'a','打开日志文件','pager-link');link.onclick=e=>{auditAction('log');if(location.protocol==='http:'){e.preventDefault();consoleRequest('log',{kind:DATA.log_urls[selected]?selected:'system'}).catch(()=>alert('日志打开失败，请核对文件。'))}};link.href=logUrl;link.target='_blank';link.rel='noopener';
   }
-  if(complete||mode!=='tasks'&&mode!=='flow')return;
+  if(complete||roundFilter()||mode!=='tasks'&&mode!=='flow')return;
   for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+'#'+(mode==='flow'&&bad?'failed':mode)}
 }
 function activeTab(){
@@ -751,6 +799,7 @@ function activeTab(){
   $('manualInbox').hidden=!(full&&mode==='flow'&&location.protocol==='http:'&&DATA.viewer);
   $('securityView').hidden=mode!=='security';
   $('filters').hidden=!(full&&!['home','stats','security'].includes(mode));
+  $('f-favorite').hidden=mode!=='tasks';
   $('f-disp').hidden=mode!=='flow';
   $('f-issue').hidden=$('f-resolution').hidden=mode!=='flow'||!bad;
   $('f-kind').hidden=$('logTools').hidden=mode!=='diag';
@@ -868,13 +917,21 @@ async function refreshFacts(){
     const changed=next!==revision||!live;
     if(complete&&changed){const ids=new Set(intakes.map(i=>i.id));receivedCount+=data.intakes.filter(i=>!ids.has(i.id)).length}
     ({intakes,jobs,events=[],intake_events:ievents=[],issues=[],stats,health={}}=data);
-    lastStamp=data.stamp||new Date().toLocaleString();live=complete=true;revision=next;
-    if(changed){bindFilters();repaint();drawQueue()}
+    extraOwners=[];lastStamp=data.stamp||new Date().toLocaleString();live=complete=true;revision=next;
+    if(changed){bindFilters();if(!searchActive())repaint();drawQueue()}
     $('sync').textContent='实时 · 数据时间 '+lastStamp+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
   }catch{
     if(id!==requestId)return;
     live=false;$('sync').textContent='连接中断 · 数据时间 '+lastStamp+' · 正在重连，当前为历史数据';
-    repaint();
+    if(!searchActive())repaint();
+    // Oversize facts fall back to one snapshot page. Fetch only the missing
+    // selector data, without replacing an active search or its focused row.
+    try{
+      const {owners}=await consoleRequest('search',{ownersOnly:true});
+      if(id===requestId&&JSON.stringify(owners)!==JSON.stringify(extraOwners)){
+        extraOwners=owners;bindFilters();
+      }
+    }catch{} // Keep snapshot options while disconnected.
   }finally{if(id===requestId)factsTimer=setTimeout(refreshFacts,3000)}
 }
 function filterQueue(kind){
@@ -940,13 +997,18 @@ async function refreshQueue(){
 }
 function bindInbox(){
   const scan=$('scanInbox'),older=$('olderInbox'),send=$('queueSelected'),list=$('inboxList'),hint=$('inboxHint');
+  const close=$('closeInbox');
   let before=null;
+  close.onclick=()=>{
+    auditAction('closeInbox');before=null;list.replaceChildren();hint.textContent='';
+    older.hidden=close.hidden=send.disabled=true;scan.focus();
+  };
   const selected=()=>Array.from(list.querySelectorAll('input:checked'),n=>n.value);
   list.onchange=()=>{send.disabled=!selected().length};
   async function request(action,data){
     scan.disabled=older.disabled=send.disabled=true;
-    list.replaceChildren();older.hidden=true;
-    hint.textContent=action==='scan'?'正在读取邮件头…':'正在核对并收取所选邮件…';
+    list.replaceChildren();older.hidden=close.hidden=true;
+    hint.textContent=action==='scan'?'正在只读扫描邮件…':'正在核对并收取所选邮件…';
     try{
       const result=await consoleRequest(action,data);
       if(action==='enqueue'){
@@ -955,19 +1017,80 @@ function bindInbox(){
       }
       before=result.before;older.hidden=!before;
       hint.textContent=result.items.length?'只收取本页勾选项，仍执行授权、安全与限流检查。翻页会清空选择。':'这批邮件中没有可收取的未处理邮件。';
+      if(result.failed)hint.textContent+=` 另有 ${result.failed} 封邮件头读取失败。`;
       for(const item of result.items){
-        const row=el(list,'label','','preview-row');
+        const row=el(list,'div','','preview-row');
         const choice=el(row,'input','');choice.type='checkbox';choice.value=item.ticket;
-        el(row,'span',`UID ${item.uid} · ${item.sender} · ${item.subject}`);
+        choice.id='uid-'+item.uid;
+        const box=el(row,'div','');
+        el(box,'label',`UID ${item.uid} · ${item.sender} · ${item.subject} · 附件 ${item.files??'未知'}`).htmlFor=choice.id;
+        el(box,'p',item.summary||'（无正文）');
+        const more=el(box,'button','查看详情','btn small');
+        more.onclick=async()=>{
+          const shown=box.querySelector('pre');
+          if(shown){shown.remove();more.textContent='查看详情';return}
+          more.disabled=true;auditAction('preview');
+          try{
+            const data=await consoleRequest('preview',{ticket:item.ticket});
+            if(data.error)throw Error();
+            el(box,'pre',data.body||'（无正文）');more.textContent='收起详情';
+          }catch{auditAction('previewError');el(box,'pre','详情读取失败，请重新扫描或在邮箱核对。');more.textContent='收起提示'}
+          finally{more.disabled=false}
+        };
       }
     }catch{hint.textContent='操作未完成。请核对邮箱设置和收件流水，再重新扫描。'}
-    finally{scan.disabled=older.disabled=false}
+    finally{scan.disabled=older.disabled=close.hidden=false}
   }
-  scan.onclick=()=>request('scan',{});
-  older.onclick=()=>request('scan',{before});
+  scan.onclick=()=>request('scan',{preview:true});
+  older.onclick=()=>request('scan',{before,preview:true});
   send.onclick=()=>request('enqueue',{selected:selected()});
 }
-function render(){
+let searchVersion=0,searchKey='',cursors=[],hit=null,extraOwners=[];
+function roundFilter(){
+  return local&&mode==='tasks'&&(bad||$('favorites').checked||['q','sender','start','end'].some(k=>$(k).value.trim()));
+}
+// Search is a separate paged snapshot. A facts tick must not cancel its
+// pending request, reset keyboard focus or replace the selected round.
+function searchActive(){return mode==='tasks'&&searchKey&&!masked}
+$('favorites').onchange=()=>{auditAction('favorite');render()};
+async function searchRounds(list,view,params,restoreId){
+  const key=JSON.stringify(params),version=searchVersion;
+  if(key!==searchKey){cursors=[];hit=null;searchKey=key}
+  view.replaceChildren();
+  if(hit){
+    const job=hit.job;
+    const goBack=()=>{hit=null;render(job.id)};
+    el($('scope'),'button','返回原筛选','btn small').onclick=goBack;
+    el(list,'button',`匹配轮次 #${job.id} · 返回原筛选`,'item pick').onclick=goBack;
+    renderTaskDetail(view,job,[job]);return;
+  }
+  el($('scope'),'button','刷新检索','btn small').onclick=()=>{auditAction('q');cursors=[];render()};
+  el(view,'div','正在跨页检索…','empty');
+  try{
+    const data=await consoleRequest('search',{...params,before:cursors.at(-1)});
+    if(version!==searchVersion)return;
+    view.replaceChildren();
+    el(view,'div',data.items.length?'请选择匹配轮次，查看本轮原文与回答。':'跨页暂无匹配轮次。','empty');
+    if(cursors.length)el(list,'button','上一批','btn').onclick=()=>{auditAction('searchPage');cursors.pop();render()};
+    for(const j of data.items){
+      const b=el(list,'button',`匹配轮次 #${j.id} · ${j.subject}`,'item');
+      el(b,'div',`${j.owner} · ${j.received||'未知'}`,'item-meta');
+      if(j.id===restoreId&&document.activeElement===document.body)b.focus();
+      b.onclick=async()=>{
+        auditAction('job',j.id);
+        const seq=++searchVersion;
+        try{
+          const result=await consoleRequest('round',{id:j.id});
+          if(seq!==searchVersion)return;
+          hit=result;back=null;render();view.scrollIntoView({block:'start'});
+        }catch{if(seq===searchVersion)view.textContent='轮次读取失败，请重试。'}
+      };
+    }
+    if(data.before)el(list,'button','下一批','btn').onclick=()=>{auditAction('searchPage');cursors.push(data.before);render()};
+  }catch{if(version===searchVersion)view.textContent='跨页检索失败，请缩短搜索范围或重新打开控制台。'}
+}
+function render(restoreId){
+  searchVersion++;
   const query=$('q').value.trim().toLowerCase(),who=$('sender').value,dispV=$('disp').value;
   activeTab();if(!full)return;
   if(masked){shield();return}
@@ -993,7 +1116,7 @@ function render(){
       const b=el(list,'button','',String(i.id)===focusFlow?'item pick':'item');
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
       statusTag(h,i);if(intakeBad(i))el(h,'span',markLabel[mark(i)],'tag');
-      const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.disposition==='限流'?('提醒：'+(i.reply||'—')):('投递：'+(i.delivery||'—')));
+      const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.disposition==='限流'?('提醒：'+(i.reply||'—')):('投递：'+(intakeDelivery(i)||'—')));
       if(i.disposition==='安全拦截')el(m,'span','命中 '+(i.code||'—'));
       b.onclick=()=>{auditAction('intake',i.id);focusFlow=String(i.id);render()};
     }
@@ -1001,7 +1124,12 @@ function render(){
     return;
   }
   if(mode==='tasks'){
-    const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
+    const favorite=$('favorites').checked;
+    if(roundFilter()){
+      searchRounds(list,view,{q:query,owner:who,start:$('start').value,end:$('end').value,bad,favorite},restoreId);return;
+    }
+    hit=null;searchKey='';
+    const allowed=jobs.filter(j=>(!favorite||j.label?.favorite)&&dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
     const keys=new Set(allowed.map(groupKey)),groups=new Map();
     for(const g of groupJobs()){
       const key=groupKey(g[0]);if(keys.has(key))groups.set(key,g);
@@ -1010,7 +1138,7 @@ function render(){
     if(!groups.has(focusTasks))focusTasks=groups.keys().next().value||'';
     for(const [id,g] of groups){
       const j=g[0];const b=el(list,'button','',id===focusTasks?'item pick':'item');
-      const h=el(b,'div','','item-head');el(h,'b',j.subject||'（无主题）');statusTag(h,j);
+      const h=el(b,'div','','item-head');el(h,'b',(j.label?.pinned?'置顶 · ':'')+(j.label?.favorite?'★ ':'')+(j.label?.title||j.subject||'（无主题）'));statusTag(h,j);
       if(g.some(x=>x.retryable)&&!j.retryable)el(h,'span','历史可重投','tag warn');
       const m=el(b,'div','','item-meta');el(m,'span',[...new Set(g.map(x=>x.owner))].join('、')||'—');el(m,'span',`${g.slice().map(x=>x.received).filter(Boolean).sort().at(-1)||'历史记录'} · ${g.length} 轮`+(g.filter(x=>(x.categories||[]).length).length?` · 异常 ${g.filter(x=>(x.categories||[]).length).length} 轮`:''));
       b.onclick=()=>{auditAction('job',j.id);focusTasks=id;render()};
@@ -1022,7 +1150,7 @@ function render(){
 function bindFilters(){
   const sender=$('sender'),kind=$('issueKind'),who=sender.value,cat=kind.value;
   sender.options.length=kind.options.length=1;
-  const people=[...new Set(intakes.concat(jobs).map(j=>j.owner).filter(Boolean))].sort();
+  const people=[...new Set(intakes.concat(jobs).map(j=>j.owner).concat(extraOwners,who).filter(Boolean))].sort();
   for(const p of people)sender.add(new Option(p,p));
   const counts=new Map();for(const x of issues)for(const c of x.categories||[])counts.set(c,(counts.get(c)||0)+1);
   for(const [c,n] of [...counts].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],'zh'))) $('issueKind').add(new Option(`${c}（${n}）`,c));
@@ -1054,7 +1182,7 @@ $('exportLogs').onclick=async()=>{
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
 };
-$('reset').onclick=()=>{auditAction('reset');$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
+$('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
 if(!full){
   $('nav').parentElement.hidden=true;$('filters').hidden=true;$('grid').hidden=true;$('homeStats').hidden=true;$('statsView').hidden=false;
   $('pageTitle').textContent='统计分析';

@@ -51,6 +51,8 @@ class Outbound(unittest.TestCase):
         post.step(self.db, C, self.fail, self.fail, self.sent.append)
         self.assertEqual(self.payloads(), [b'incoming'])
         self.assertIn('副本', post.body(self.sent[-1]))
+        self.assertIn('文件变化', post.body(self.sent[-1]))
+        self.assertTrue(self.db.execute("SELECT 1 FROM attachment_issues WHERE job=1 AND code='changed'").fetchone())
 
     def test_job_specific_output(self):
         paths = []
@@ -152,3 +154,38 @@ class Outbound(unittest.TestCase):
         self.assertIn('第 4 项', body)
         self.assertTrue(post._sensitive(Path('/x/密码.txt')))
         self.assertFalse(post._sensitive(report))
+
+    def test_classified_rejections(self):
+        prompts = []
+        def ask(sid, prompt):
+            prompts.append(prompt)
+            out = Path(prompt.split('【本轮成果目录】\n')[1].splitlines()[0])
+            report = out / '加密口令.pdf'
+            report.write_bytes(b'%PDF')
+            disguised = out / '内部文件.pdf'
+            disguised.write_bytes(b'SQLite format 3\x00')
+            files = [report, out/'id_rsa', self.base/'私人资料.pdf', Path('relative.pdf'), disguised, out/'不存在.pdf']
+            return '结果' + ''.join(f'\n[[附件: {f}]]' for f in files)
+        self.submit('生成报告', ask)
+        self.assertEqual(self.payloads(), [b'%PDF'])
+        body = post.body(self.sent[-1])
+        for category in ('敏感文件', '无法确认本轮归属', '路径或链接', '敏感内容', '文件不存在'):
+            self.assertIn(category, body)
+            self.assertIn(category, str(self.events))
+        self.assertIn('本轮成果目录', body)
+        self.assertIn('不要在回信正文复述', prompts[0])
+        self.assertIn('文件名', prompts[0])
+        rows = self.db.execute('SELECT position,code,reason FROM attachment_issues WHERE job=1 ORDER BY position').fetchall()
+        self.assertEqual([r['code'] for r in rows], ['sensitive','origin','path','content','missing'])
+        self.assertNotRegex(str([tuple(r) for r in rows])+str(self.events), '私人资料|内部文件|id_rsa|relative.pdf')
+
+    def test_rejection_does_not_echo_discovered_password_name(self):
+        work = self.base / 'work'
+        work.mkdir()
+        path = work / '加密报告-密码123456.pdf'
+        path.write_bytes(b'SQLite format 3\x00')
+        cfg = dict(C, workspace=str(work))
+        post.enqueue(self.db, mail(text='请发送加密报告'), cfg)
+        post.step(self.db, cfg, lambda:'sid', lambda *_: f'结果\n[[附件: {path}]]', self.sent.append)
+        self.assertIn('敏感内容', post.body(self.sent[-1]))
+        self.assertNotIn('123456', post.body(self.sent[-1]))

@@ -98,7 +98,12 @@ class Desktop(unittest.TestCase):
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
                 path = desk.save_profile(cfg)
                 self.assertEqual(path, profile / 'settings.json')
-                self.assertEqual(desk.load(path), dict(cfg, concurrency='3', timeout_minutes='60'))
+                self.assertEqual(desk.load(path), dict(cfg, concurrency='3', timeout_minutes='60', progress_notice='关闭'))
+                for mode in ('关闭', '5分钟', '5和30分钟'):
+                    desk.save_profile(dict(cfg, progress_notice=mode))
+                    self.assertEqual(desk.load(path)['progress_notice'], mode)
+                with self.assertRaises(ValueError):
+                    desk.save_profile(dict(cfg, progress_notice=5))
                 self.assertNotIn('password', path.read_text(encoding='utf8'))
                 desk.save(old / 'data' / 'settings.json', old_cfg)
                 self.assertEqual(desk.history_settings(old), old / 'data' / 'settings.json')
@@ -125,7 +130,7 @@ class Desktop(unittest.TestCase):
                 labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
                 self.assertIn('很惭愧，只做了一点微小的工作',labels)
                 self.assertNotIn('italic', str(labels['很惭愧，只做了一点微小的工作'].cget('font')))
-                self.assertIn('2.1.2', root.title())
+                self.assertIn('2.2.0', root.title())
                 account = next(w for w in items if isinstance(w,ttk.Entry) and w.get()==C['account'])
                 labels['隐私模式'].invoke()
                 root.after(750,root.quit); root.tk.mainloop()
@@ -276,7 +281,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  2.1.2', labels)
+                self.assertIn('  2.2.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
@@ -407,24 +412,39 @@ class Desktop(unittest.TestCase):
                 self.assertIsNot(labels['启动'].master,labels['保存设置'].master)
                 self.assertTrue(all(b.winfo_ismapped() for b in controls))
                 self.assertGreater(log.winfo_rooty(), max(b.winfo_rooty() for b in controls))
-                initial_h = root.winfo_height()
+                def heights():
+                    return root.winfo_height(), log.winfo_height()
+                initial = heights()
+                self.assertIn(int(log['height']), range(10, 13))
+                line = log.dlineinfo('1.0')[3]
+                self.assertGreaterEqual(initial[1], line * 10)
+                self.assertLess(initial[1], line * 13)
                 for i in range(25):
                     audit.log(folder, '后台', f'增长日志-{i}')
                 root.after(800, root.quit); root.tk.mainloop()
-                grown_h = root.winfo_height()
-                cap = root.winfo_screenheight() - 90
-                self.assertLessEqual(grown_h, cap)
-                self.assertGreaterEqual(int(log.cget('height')), 10)
-                self.assertGreaterEqual(root.winfo_height(), initial_h)
+                self.assertEqual(heights(), initial)
+                # Make room even on screens where Tk caps the starting height.
+                root.geometry(f'{root.winfo_width()}x{initial[0]-60}')
+                root.update()
+                smaller = heights()
+                root.geometry(f'{root.winfo_width()}x{initial[0]}')
+                root.update()
+                manual = heights()
+                self.assertGreater(manual[1], smaller[1])
+                for kind in (0, 1):
+                    selector.current(kind)
+                    selector.event_generate('<<ComboboxSelected>>')
+                    root.update()
+                    self.assertEqual(heights(), manual)
                 for i in range(100):
                     audit.log(folder, '后台', f'封顶日志-{i}')
                 root.after(800, root.quit); root.tk.mainloop()
-                self.assertLessEqual(root.winfo_height(), cap)
-                self.assertGreaterEqual(int(log.cget('height')), 10)
+                self.assertEqual(heights(), manual)
                 labels['清屏'].invoke()
                 root.update_idletasks()
                 shown = log.get('1.0', 'end')
                 self.assertIn('已清屏', shown)
+                self.assertEqual(heights(), manual)
                 self.assertNotIn('增长日志', shown)
                 self.assertIn('增长日志-0', audit.log_path(folder).read_text(encoding='utf8'))
                 audit.log(folder, '后台', '清屏后的新日志')
@@ -432,6 +452,7 @@ class Desktop(unittest.TestCase):
                 shown = log.get('1.0', 'end')
                 self.assertIn('清屏后的新日志', shown)
                 self.assertNotIn('增长日志-0', shown)
+                self.assertEqual(heights(), manual)
                 self.assertNotIn('封顶日志', shown)
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
@@ -456,7 +477,7 @@ class Desktop(unittest.TestCase):
             (old / 'data').mkdir(parents=True)
             shared_cfg = dict(C, key='[NEW]', workspace=str(base / 'work-new'), poll_seconds=47, mail_limit_mb=20)
             old_cfg = dict(C, account='old@example.org', allow=['old@example.org'], key='[OLD]',
-                           workspace=str(base / 'work-old'), poll_seconds=61, mail_limit_mb=20)
+                           workspace=str(base / 'work-old'), progress_notice='5和30分钟', poll_seconds=61, mail_limit_mb=20)
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
                 desk.save_profile(shared_cfg)
                 desk.save(old / 'data' / 'settings.json', old_cfg)
@@ -476,13 +497,28 @@ class Desktop(unittest.TestCase):
                                 texts.append(str(root.getvar(var)))
                     self.assertIn('已载入上次保存的配置', '\n'.join(texts))
                     self.assertIn(str(profile / 'settings.json'), '\n'.join(texts))
+                    self.assertIn('旧版安装目录', '\n'.join(labels))
+                    with patch('tkinter.filedialog.askdirectory', return_value=str(base)) as picker, \
+                         patch('tkinter.messagebox.showwarning') as warning:
+                        labels['从历史版本加载'].invoke()
+                        self.assertIn('旧版安装目录', picker.call_args.kwargs['title'])
+                        self.assertIn('settings.json', picker.call_args.kwargs['title'])
+                        reason = warning.call_args.args[1]
+                        for part in (str(base / 'data' / 'settings.json'), str(base / 'settings.json'), '上一层', '下一层'):
+                            self.assertIn(part, reason)
                     with patch('tkinter.filedialog.askdirectory', return_value=str(old)):
                         labels['从历史版本加载'].invoke()
                     root.update_idletasks()
                     entries = {x.get() for x in items if isinstance(x, ttk.Entry)}
                     self.assertIn('[OLD]', entries)
+                    notice = next(x for x in items if isinstance(x, ttk.Combobox) and x.get() == '5和30分钟')
+                    self.assertEqual(tuple(notice['values']), ('关闭', '5分钟', '5和30分钟'))
+                    self.assertIn('编号、阶段、耗时和上限', '\n'.join(labels))
+                    notice.current(1)
                     self.assertIn('old@example.org', entries)
-                    self.assertIn('已从历史版本加载配置', '\n'.join(
+                    self.assertFalse((folder / 'settings.json').exists())
+                    self.assertEqual(desk.load(profile / 'settings.json')['key'], '[NEW]')
+                    self.assertIn('只填表、不含密码，不导入历史记录', '\n'.join(
                         str(root.getvar(str(x.cget('textvariable'))))
                         for x in items if 'textvariable' in x.keys() and str(x.cget('textvariable'))))
                     pw = next(x for x in items if isinstance(x, ttk.Entry) and str(x.cget('show')) == '*')
@@ -491,6 +527,7 @@ class Desktop(unittest.TestCase):
                     labels['保存设置'].invoke()
                     root.update_idletasks()
                     saved = desk.load(folder / 'settings.json')
+                    self.assertEqual(saved['progress_notice'], '5分钟')
                     self.assertEqual(saved['key'], '[OLD]')
                     self.assertEqual(saved['account'], 'old@example.org')
                     self.assertEqual(saved['allow'], ['old@example.org'])

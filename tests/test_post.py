@@ -426,7 +426,7 @@ class Tests(unittest.TestCase):
             f = Path(d) / "settings.json"
             desk.save(f, dict(C, password="private", api_password="private"))
             self.assertNotIn("private", f.read_text())
-            self.assertEqual(desk.load(f), dict(C,concurrency='3',timeout_minutes='60',poll_seconds=30,mail_limit_mb=20,guard_words='',guard_prompt=guard.DEFAULT_PROMPT,rate_limit_pm=6))
+            self.assertEqual(desk.load(f), dict(C,concurrency='3',timeout_minutes='60',progress_notice='关闭',poll_seconds=30,mail_limit_mb=20,guard_words='',guard_prompt=guard.DEFAULT_PROMPT,rate_limit_pm=6))
             for n in (0, 201, '20'):
                 with self.assertRaises(ValueError):
                     p.validate(dict(C, mail_limit_mb=n))

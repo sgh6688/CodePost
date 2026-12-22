@@ -7,6 +7,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from post import ATTACHMENT_REASONS
+
 ROOT = Path(__file__).resolve().parent
 
 
@@ -127,7 +129,7 @@ ERROR_TYPES = {'TimeoutError', 'ValueError', 'RuntimeError', 'OSError', 'Permiss
                'SMTPServerDisconnected', 'OperationalError', 'IntegrityError', 'HttpFailure', 'NotSent',
                'ServiceExit', 'UIDError', 'ChannelError', 'BadZipFile', 'TimeoutExpired', 'error', 'abort'}
 # Fixed, user-actionable labels for failures whose free-form details must not be logged.
-SAFE_LABELS = (
+SAFE_LABELS = tuple((reason, reason.split('，')[0]) for reason in ATTACHMENT_REASONS.values()) + (
     ('未找到 OpenCode CLI', '未找到 OpenCode CLI'),
     ('所选程序文件不存在或不是绝对路径', 'OpenCode 程序路径无效'),
     ('已选桌面主程序，但未找到随附 CLI', '桌面版缺少随附 CLI'),
@@ -260,6 +262,8 @@ LIVE_BODY_LIMIT = 64 * 1024 * 1024
 
 # Only fixed action identifiers and numeric references cross the browser boundary.
 ACTIONS = {
+    'pinned':'调整置顶','favorite':'调整收藏','title':'修改会话名','searchPage':'翻页检索','labelError':'整理会话失败',
+    'closeInbox':'关闭扫描结果','preview':'查看候选正文','previewError':'候选正文读取失败',
     'stopJob':'确认终止任务','keepJob':'取消终止','stopAccepted':'已受理终止请求','stopDenied':'未受理终止请求',
     'logKind':'切换日志类别','logJob':'日志任务筛选','logLevel':'日志级别筛选',
     'exportLogs':'请求导出诊断','exportReady':'诊断下载已请求','exportError':'诊断导出失败',
@@ -583,6 +587,8 @@ def _issue_categories(disposition, state, delivery, attempt=0, reply=None):
         cats.append('等待重试')
     if state in ('处理失败', '处理未知', '未提交', '已撤销'):
         cats.append(state)
+    if disposition == '只读查询' and reply in ('未发送', '未知'):
+        cats.append('查询回复' + reply)
     if disposition == '限流':
         if reply == '未发送':
             cats.append('限流提醒未发送')
@@ -613,6 +619,8 @@ def _derive_status(disposition=None, state=None, delivery=None, attempt=0, reply
                    result_ready=False):
     """Latest observable lifecycle stage; updated on every new snapshot."""
     attempt = int(attempt or 0)
+    if disposition == '只读查询':
+        return '只读查询 · ' + (reply or '待回复')
     if disposition == '已忽略':
         return '已忽略'
     if disposition == '限流':
@@ -668,7 +676,7 @@ def _status_tone(disposition, state, delivery, attempt=0, reply=None, categories
     categories = categories if categories is not None else _issue_categories(
         disposition, state, delivery, attempt, reply)
     if categories:
-        if any(x in ('处理未知', '投递未知', '限流提醒未知') for x in categories):
+        if any(x in ('处理未知', '投递未知', '限流提醒未知', '查询回复未知') for x in categories):
             return 'warn'
         return 'error'
     if disposition == '安全拦截' or state == '安全拦截':
@@ -689,14 +697,28 @@ def _status_tone(disposition, state, delivery, attempt=0, reply=None, categories
 _NOTICE_SQL = "(j.state='已有答复' AND j.sid IS NULL AND j.question IS NULL)"
 
 
-def _enrich_status(item):
+def _attachment_warnings(db):
+    warnings = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_issues'").fetchone():
+        for job, position, code in db.execute('SELECT job,position,code FROM attachment_issues ORDER BY job,position'):
+            if isinstance(position, int):
+                warnings.setdefault(job, []).append(dict(position=position, reason=ATTACHMENT_REASONS.get(code, '附件未发送')))
+    return warnings
+
+
+def _enrich_status(item, warnings=None):
     state = '未提交' if item.get('premodel') else item.get('state')
     attempt = item.get('attempt') or 0
     cats = _issue_categories(item.get('disposition'), state, item.get('delivery'),
                              attempt, item.get('reply'))
+    if warnings:
+        item['attachment_issues'] = warnings
+        cats.append('附件未发送')
     item['categories'] = cats
     item['status'] = _derive_status(item.get('disposition'), state, item.get('delivery'),
                                     attempt, item.get('reply'), bool(item.get('result_ready')))
+    if warnings:
+        item['status'] += ' · 附件未发送'
     item['tone'] = _status_tone(item.get('disposition'), state, item.get('delivery'),
                                 attempt, item.get('reply'), cats)
     return item
@@ -713,6 +735,8 @@ def _outcome(item):
                  '已收到': '排队中'}.get(state, '未执行')
     if (item.get('exception') or {}).get('code', '').startswith('timeout'):
         execution = '执行超时 · ' + execution
+    if item.get('disposition') == '只读查询':
+        return '未调用模型', '查询回复'
     notice = state in ('已有答复', '未提交', '处理失败', '处理未知', '等待口令', '安全拦截') or (
         item.get('disposition') == '限流' and item.get('reply'))
     return execution, '处理提示' if notice else ''
@@ -753,28 +777,101 @@ def _observations(db, tables):
     return health, diagnostics
 
 
+def _timing_sources(db):
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    attempts, windows, polls = {}, {}, []
+    if 'delivery_times' in tables:
+        for row in db.execute('SELECT job,attempt,started,finished,kind,outcome FROM delivery_times ORDER BY job,attempt'):
+            attempts.setdefault(row['job'], []).append(row)
+    if 'timeline' in tables:
+        for job, stamp, stage in db.execute("SELECT job,stamp,stage FROM timeline ORDER BY seq"):
+            state = (stage or '').split(' / ')[0]
+            if state == '处理中':
+                windows.setdefault(job, [_parse_stamp(stamp), None])
+            elif job in windows and state in ('已有答复','处理失败','处理未知') and not windows[job][1]:
+                # A recovery or timeout is not an observed model completion.
+                if state != '处理未知':
+                    windows[job][1] = _parse_stamp(stamp)
+    if 'ops' in tables:
+        polls = [_parse_stamp(r[0]) for r in db.execute(
+            "SELECT stamp FROM ops WHERE area='IMAP' AND detail LIKE '轮询完成%' ORDER BY id")]
+    return attempts, windows, polls
+
+
+def _elapsed(begin, end):
+    if begin is not None and end is not None and end >= begin:
+        return round((end-begin).total_seconds()*1000)
+
+
+def _stages(selected, polls, threshold):
+    groups = {}
+    def add(name, begin, end, ref, outcome=''):
+        group = groups.setdefault(name, dict(counts=[0]*5, hours=[0]*5, samples=[], total=0))
+        group['hours'][begin.hour//6 if begin else 4] += 1
+        ms = _elapsed(begin, end)
+        bucket = 4 if ms is None else 0 if ms < 30000 else 1 if ms < 120000 else 2 if ms < 600000 else 3
+        group['counts'][bucket] += 1
+        group['total'] += ms or 0
+        if group['counts'][bucket] <= 5:
+            group['samples'].append(dict(ref=ref, begin=str(begin or '未知'), end=str(end or '未知'),
+                                         ms=ms, outcome=outcome))
+
+    for n in reversed(range(len(polls))):
+        if not threshold or polls[n] and polls[n]>=threshold:
+            add('轮询间隔', polls[n-1] if n else None, polls[n], '相邻轮询完成')
+    for item in reversed(selected):
+        ref = item['ref']
+        if item['disp']=='已建任务':
+            begin,end = item['window']
+            add('排队', item['queued'], begin, ref)
+            add('模型执行', begin, end, ref, item['execution'])
+        for attempt,begin,end,kind,outcome in item['sends']:
+            label = '首次投递' if attempt==1 else '重试投递'
+            add(kind+' · '+label, begin, end, ref+f' · 第 {attempt} 次', outcome)
+        if item['kind']:
+            if not item['sends']:
+                add(item['kind']+' · 投递次数未知', None, None, ref)
+            add(item['kind']+' · 端到端', item['start'], item['sent'], ref, item['execution'])
+    for group in groups.values():
+        n = sum(group['counts'][:4])
+        total = group.pop('total')
+        group['avg_ms'] = round(total/n) if n else None
+    return groups
+
+
 def _stats(db, now=None):
     import datetime
     now = now or datetime.datetime.now()
+    attempts, windows, polls = _timing_sources(db)
+    def local_time(seconds):
+        try:
+            return datetime.datetime.fromtimestamp(seconds)
+        except (TypeError,ValueError,OverflowError,OSError):
+            return None
     try:
         rows = db.execute(f"""
-            SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,
+            SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,a.received,
                    j.rowid AS job,j.state,j.delivery,j.attempt,j.sid,s.sent,{_NOTICE_SQL} premodel
             FROM intake i
             LEFT JOIN jobs j ON j.rowid=i.job
+            LEFT JOIN archive a ON a.job=j.rowid
             LEFT JOIN (SELECT job,MIN(stamp) sent FROM timeline WHERE stage LIKE '%SMTP已接收%' GROUP BY job) s ON s.job=j.rowid
             ORDER BY i.id""").fetchall()
     except sqlite3.Error:
         rows = []
 
     outcomes = dict(tasks=0, success=0, business=0, sent=0, notices=0, notified=0)
+    exceptions = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exceptions'").fetchone():
+        exceptions = {job: dict(code=code or '') for job, code in db.execute('SELECT job,code FROM exceptions')}
+    warnings = _attachment_warnings(db)
     prepared = []
     for r in rows:
         start = _parse_stamp(r['stamp'])
         disp = r['disposition'] or ''
         reply_ok = (disp in ('已建任务', '安全拦截') and r['delivery'] == 'SMTP已接收') or (
-            disp == '限流' and r['reply'] == 'SMTP已接收')
-        execution, kind = _outcome(dict(r))
+            disp in ('限流', '只读查询') and r['reply'] == 'SMTP已接收')
+        execution, kind = _outcome(dict(r, exception=exceptions.get(r['job'])))
         outcomes['tasks'] += disp == '已建任务'
         outcomes['success'] += execution == '执行成功'
         if kind == '业务回信':
@@ -785,13 +882,22 @@ def _stats(db, now=None):
             outcomes['notified'] += reply_ok
         errors = (_issue_categories(disp, '未提交' if r['premodel'] else r['state'], r['delivery'], r['attempt'], r['reply'])
                   if r['job'] is not None else
-                  (_issue_categories(disp, None, None, 0, r['reply']) if disp == '限流' else []))
-        duration = None
-        if reply_ok and start:
-            sent = _parse_stamp(r['sent'] if r['job'] is not None else r['replied'])
-            if sent:
-                duration = max(0.0, (sent - start).total_seconds() * 1000)
+                  (_issue_categories(disp, None, None, 0, r['reply']) if disp in ('限流', '只读查询') else []))
+        job = r['job']
+        if job in warnings:
+            errors.append('附件未发送')
+        sends = [(t['attempt'],local_time(t['started']),local_time(t['finished']),
+                  {'business':'业务回信','notice':'处理提示'}.get(t['kind'],'类型未知'), t['outcome'])
+                 for t in attempts.get(job,())]
+        sent = None
+        if reply_ok:
+            sent = next((finish for _,_,finish,k,status in sends if k==kind and status=='SMTP已接收'), None)
+            if not sends:
+                sent = _parse_stamp(r['sent'] if job is not None else r['replied'])
+        duration = _elapsed(start, sent)
         prepared.append(dict(
+            ref=f'任务 #{job}' if job else f"流水 #{r['id']}", kind=kind, execution=execution,
+            queued=_parse_stamp(r['received']), window=windows.get(job,(None,None)), sends=sends, sent=sent,
             stamp=r['stamp'], start=start, owner=r['owner'] or '', disp=disp,
             code=r['code'] or '', reply_ok=reply_ok, errors=errors, duration=duration,
         ))
@@ -808,7 +914,7 @@ def _stats(db, now=None):
         data = dict(total=0, tasks=0, blocked=0, limited=0, replied=0, reply_rate=0.0,
                     blocked_rate=0.0, abnormal=0, avg_ms=None, dur_buckets=[0, 0, 0, 0],
                     by_disposition=[], by_security=[], by_error=[], top_senders=[])
-        disp = {'已建任务': 0, '安全拦截': 0, '限流': 0}
+        disp = {'已建任务': 0, '安全拦截': 0, '限流': 0, '只读查询': 0}
         security = {}
         errors = {}
         senders = {}
@@ -844,7 +950,7 @@ def _stats(db, now=None):
                 sender['blocked'] += 1
             if item['duration'] is not None:
                 sender['durs'].append(item['duration'])
-        expected = data['tasks'] + data['blocked'] + data['limited']
+        expected = sum(disp.values())
         data['reply_rate'] = round(data['replied'] * 100.0 / expected, 1) if expected else 0.0
         data['blocked_rate'] = round(data['blocked'] * 100.0 / data['total'], 1) if data['total'] else 0.0
         data['avg_ms'] = round(sum(durations) / len(durations)) if durations else None
@@ -865,6 +971,7 @@ def _stats(db, now=None):
     for name, threshold in scopes:
         selected = [x for x in prepared if threshold is None or (x['start'] and x['start'] >= threshold)]
         result['scopes'][name] = summarize(selected)
+        result['scopes'][name]['stages'] = _stages(selected, polls, threshold)
 
     days = {}
     start_day = (now - datetime.timedelta(days=89)).date()
@@ -903,7 +1010,14 @@ def _intake_dict(row, attachments_root):
     return item
 
 
-def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None, live=False):
+def labels(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='session_labels'").fetchone():
+        return {}
+    return {(a, s): dict(title=t, pinned=bool(p), favorite=bool(f)) for a,s,t,p,f in
+            db.execute('SELECT account,sid,title,pinned,favorite FROM session_labels')}
+
+
+def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None, live=False, round_id=None):
     from panel import PAGE
     from datetime import datetime
 
@@ -924,7 +1038,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         def rows(sql, args=()):
             return [dict(row) for row in db.execute(sql, args)]
 
-        if live:
+        if live and round_id is None:
             cost = total = 0
             for table, fields, allowance in (
                     ('intake', ('email_text', 'question'), 1000),
@@ -939,7 +1053,8 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                 cost += size or 0
                 if cost > LIVE_BODY_LIMIT:
                     return {'error': '流水过大，请从桌面重新打开分页快照。'}
-        stats = _stats(db, now)
+        stats = {} if round_id else _stats(db, now)
+        prefs = labels(db)
         files_root = attachments or (folder / 'attachments')
         payload = dict(
             full=full,
@@ -994,7 +1109,9 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         task_body = 'a.question,a.answer' if full else 'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer'
         has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
-        if full:
+        warnings = _attachment_warnings(db)
+        rejected = 'OR j.rowid IN (SELECT job FROM attachment_issues)' if warnings else ''
+        if full and not round_id:
             issues = []
             if has_jobs:
                 for issue in rows(f"""SELECT j.rowid AS id,j.rowid AS job,i.id AS intake_id,{_NOTICE_SQL} premodel,
@@ -1005,16 +1122,16 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                     LEFT JOIN intake i ON i.id=(SELECT MAX(i2.id) FROM intake i2 WHERE i2.job=j.rowid)
                     WHERE {_NOTICE_SQL} OR j.state IN ('处理失败','处理未知','未提交','已撤销')
                        OR j.delivery IN ('投递失败','投递未知')
-                       OR (j.delivery='待投递' AND j.attempt>0)
+                       OR (j.delivery='待投递' AND j.attempt>0) {rejected}
                     ORDER BY j.rowid DESC"""):
-                    _enrich_status(issue)
+                    _enrich_status(issue, warnings.get(issue['job']))
                     issue['retryable'] = issue.get('delivery') == '投递失败' and bool(issue.get('result_ready'))
                     issues.append(issue)
             if has_intake:
                 for issue in rows("""SELECT i.id AS intake_id,i.account,i.owner,
                     substr(i.subject,1,256) subject,i.stamp AS received,i.disposition,i.reply
                     FROM intake i LEFT JOIN jobs j ON j.rowid=i.job
-                    WHERE j.rowid IS NULL AND i.disposition='限流' AND i.reply IN ('未发送','未知')"""):
+                    WHERE j.rowid IS NULL AND i.disposition IN ('限流','只读查询') AND i.reply IN ('未发送','未知')"""):
                     cats = _issue_categories(issue.get('disposition'), None, None, 0, issue.get('reply'))
                     if not cats:
                         continue
@@ -1050,10 +1167,17 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             timeline, _, files = _event_rows(db, jids, [], files_root)
             for job in items:
                 job['attachments'] = [f for f in files if f['job'] == job['id']]
-                _enrich_status(job)
+                _enrich_status(job, warnings.get(job['id']))
                 describe(job, job['id'])
+                job['label'] = prefs.get((job['account'],job['sid']))
             add_crypto(items, 'id')
             return items, timeline
+
+        if round_id:
+            items, timeline = task_page(1, 0, round_id)
+            if not items or items[0]['id'] != round_id:
+                raise ValueError()
+            return dict(job=items[0], events=timeline)
 
         intake_sql = f"""SELECT i.*,j.state,j.delivery,j.attempt,j.sid,{_NOTICE_SQL} premodel,
             (j.result IS NOT NULL) result_ready,
@@ -1074,7 +1198,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                 if item.get('job') in sent:
                     item['replied'] = sent[item['job']]
                 item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
-                _enrich_status(item)
+                _enrich_status(item, warnings.get(item.get('job')))
                 describe(item, item.get('job'), item['id'])
             add_crypto(items, 'job')
             return items, timeline, intake_events
@@ -1185,7 +1309,7 @@ def settings(folder, old, new, mail_pw, api_pw):
             "rate_limit_pm",
             "encrypt_reply",
             "cross_mail",
-            "concurrency", "timeout_minutes", "data_dir",
+            "concurrency", "timeout_minutes", "data_dir", "progress_notice",
             "guard_words",
             "guard_prompt",
         )

@@ -72,6 +72,85 @@ class Manual(unittest.TestCase):
             return 'OK', [(b'', self.messages[int(uid)].as_bytes())]
         box.uid.side_effect = command
 
+    def test_isolated_scan_failure(self):
+        self.mailbox()
+        self.messages[1] = mail('1', text='正文\n    缩进\n> 口令：not-visible')
+        original = post.fetch_headers
+        def broken(box, uid):
+            if uid == b'2':
+                raise ValueError('private failure')
+            return original(box,uid)
+        with patch.object(post, 'fetch_headers', broken):
+            scanned = self.api('scan', {'preview': True})
+        self.assertEqual(scanned['failed'], 1)
+        item, = scanned['items']
+        self.assertNotIn('not-visible', item['summary'])
+        body = self.api('preview', {'ticket':item['ticket']})['body']
+        self.assertIn('    缩进', body)
+        self.assertNotIn('not-visible', body)
+
+    def test_conflicting_password_reply(self):
+        self.mailbox()
+        rid, other = '<prompt@example.org>', '<other@example.org>'
+        with self.db as db:
+            db.executemany("""INSERT INTO jobs(account,owner,mid,rid,subject,question,state,delivery)
+                VALUES(?,?,?,?,'主题','任务','已有答复','SMTP已接收')""",
+                [(C['account'], C['allow'][0], str(n), r) for n,r in enumerate((rid, other))])
+            db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(1,1,1)')
+        for n, (parent, tail) in enumerate(((rid, other), (other, rid)), 1):
+            self.messages[n] = mail(str(n), parent=parent, References=tail, text='bare-never-show')
+        items = self.api('scan', {'preview': True})['items']
+        self.assertEqual(len(items), 2)
+        for item in items:
+            with self.subTest(uid=item['uid']):
+                self.assertIn('已隐藏', item['summary'])
+                self.assertIn('已隐藏', self.api('preview', {'ticket':item['ticket']})['body'])
+        for n in (1,2):
+            post.enqueue(db, self.messages[n], C)
+        self.assertNotIn('bare-never-show', '\n'.join(db.iterdump()))
+        self.assertEqual(tuple(db.execute('SELECT waiting,consumed FROM envelopes').fetchone()), (1,0))
+        self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
+
+    def test_preview_password_reply(self):
+        self.mailbox()
+        rid = '<prompt@example.org>'
+        with self.db as db:
+            db.execute("""INSERT INTO jobs(account,owner,mid,rid,subject,question,state,delivery)
+                VALUES(?,?,'original',?,'主题','任务','已有答复','SMTP已接收')""",
+                       (C['account'], C['allow'][0], rid))
+            db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(1,1,1)')
+        self.messages[2] = mail('2', parent=rid, text='bare-never-show\n> 请回复口令')
+        self.messages[1] = mail('1', References=rid, text='bare-never-show')
+        items = self.api('scan', {'preview': True})['items']
+        self.assertEqual(len(items), 2)
+        for item in items:
+            body = self.api('preview', {'ticket': item['ticket']})['body']
+            for text in (item['summary'], body):
+                self.assertNotIn('bare-never-show', text)
+                self.assertIn('已隐藏', text)
+        self.assertEqual(tuple(db.execute('SELECT waiting,consumed FROM envelopes').fetchone()), (1,0))
+        self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
+        for table in ('intake', 'cursor'):
+            self.assertFalse(db.execute('SELECT * FROM ' + table).fetchall())
+        self.assertNotIn('bare-never-show', str([row[0] for row in db.execute('SELECT detail FROM ops')]))
+
+    def test_preview(self):
+        self.mailbox()
+        self.messages[2] = mail('2', text='口令：never-show\n正文  内容' + '中'*300 + '末尾')
+        self.messages[1].add_attachment(b'abc', maintype='application', subtype='pdf', filename='a.pdf')
+        first, second = self.api('scan', {'preview': True})['items']
+        self.assertNotIn('never-show', str(first))
+        self.assertIn('正文 内容', first['summary'])
+        self.assertNotIn('末尾', first['summary'])
+        self.assertEqual(second['files'], 1)
+        self.messages[1] = mail('changed')
+        self.assertIn('error', self.api('preview', {'ticket': second['ticket']}))
+        body = self.api('preview', {'ticket': first['ticket']})['body']
+        self.assertIn('末尾', body)
+        self.assertNotIn('never-show', body)
+        for table in ('jobs', 'cursor', 'intake'):
+            self.assertFalse(self.db.execute('SELECT * FROM ' + table).fetchall())
+
     def test_scan_and_select(self):
         self.mailbox()
         result = self.api('scan')
@@ -103,9 +182,25 @@ class Manual(unittest.TestCase):
             self.assertEqual(choices.count(), 2)
             self.assertTrue(page.is_disabled('#queueSelected'))
             choices.first.check()
+            self.assertIn('private-body', page.inner_text('#inboxList'))
+            page.locator('#inboxList button').first.click()
+            page.locator('#inboxList pre').first.wait_for()
+            self.assertFalse(self.db.execute('SELECT * FROM intake').fetchall())
+            page.click('#privacy')
+            self.assertFalse(page.is_visible('#closeInbox'))
+            self.assertFalse(page.is_visible('#inboxList pre'))
+            page.click('#privacy')
+            page.click('#closeInbox')
+            self.assertEqual(page.inner_text('#inboxHint'), '')
+            self.assertEqual(choices.count(), 0)
+            self.assertTrue(page.is_disabled('#queueSelected'))
+            page.click('#scanInbox')
+            choices.first.wait_for()
+            self.assertFalse(choices.first.is_checked())
+            choices.first.check()
             page.click('#queueSelected')
             page.get_by_text('新增流水 1 条', exact=False).first.wait_for()
-            self.assertEqual(self.reads, [2])
+            self.assertEqual(self.reads, [2, 1, 2, 2, 1, 2])
             browser.close()
 
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')

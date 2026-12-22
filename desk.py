@@ -45,11 +45,15 @@ def save_profile(c):
     return path
 
 
+def history_candidates(folder):
+    return Path(folder) / 'data' / 'settings.json', Path(folder) / 'settings.json'
+
+
 def history_settings(folder):
     folder = Path(folder)
     if folder.is_file() and folder.name == "settings.json":
         return folder
-    for path in (folder / "data" / "settings.json", folder / "settings.json"):
+    for path in history_candidates(folder):
         if path.is_file():
             return path
     raise FileNotFoundError("未找到历史版本配置 data/settings.json")
@@ -110,7 +114,10 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes data_dir".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice data_dir".split()
+
+
+NOTICE_MODES = ('关闭', '5分钟', '5和30分钟')
 
 
 def save(path, c):
@@ -130,6 +137,7 @@ def load(path):
     c=json.loads(path.read_text(encoding="utf8"))
     c.setdefault('concurrency','3')
     c.setdefault('timeout_minutes','60')
+    c.setdefault('progress_notice','关闭')
     c.setdefault("poll_seconds",30)
     c.setdefault("mail_limit_mb",20)
     c.setdefault("guard_words","")
@@ -576,7 +584,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.1.2")
+    root.title("CodePost 飞笺    2.2.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -586,7 +594,7 @@ def gui():
     stop = home / "stop"
     status = home / "status.txt"
     defaults = dict(
-        concurrency='3', timeout_minutes='60',
+        concurrency='3', timeout_minutes='60', progress_notice='关闭',
         poll_seconds=30,
         mail_limit_mb=20,
         imap_port=993,
@@ -670,11 +678,14 @@ def gui():
     def field(box, row, col, key, label):
         caption(box,row,col,key,label)
         var = v[key] = tk.StringVar(value=defaults.get(key, ""))
-        if key.endswith("_mode"):
+        choices = ('TLS', 'STARTTLS') if key.endswith('_mode') else None
+        if key == 'progress_notice':
+            choices = NOTICE_MODES
+        if choices:
             e = ttk.Combobox(
                 box,
                 textvariable=var,
-                values=("TLS", "STARTTLS"),
+                values=choices,
                 state="readonly",
                 width=10,
             )
@@ -686,7 +697,7 @@ def gui():
                 show="*" if "password" in key else "",
             )
         observe_edit(e, label.replace('\n',' '))
-        inputs.append((e, "readonly" if key.endswith("_mode") else "normal"))
+        inputs.append((e, "readonly" if choices else "normal"))
         e.grid(row=row, column=col + 1, sticky="ew", padx=5)
 
         return e
@@ -804,7 +815,7 @@ def gui():
     tools.pack(side='right')
     ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
     ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
-    ttk.Label(header,text='  2.1.2',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  2.2.0',foreground='#597489').pack(side='left')
     footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',
                          font=(face,11))
     footnote.pack(side='left',padx=(14,0))
@@ -869,6 +880,12 @@ def gui():
     users.insert("1.0", "\n".join(defaults.get("allow", [])))
     observe_edit(users,'允许通信的邮箱')
     inputs.append((users,'normal'))
+    field(main, 3, 0, 'progress_notice', '进度提醒')
+    ttk.Label(main, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。').grid(row=3,column=2,columnspan=2)
+
+    ttk.Label(main, foreground='#315674',
+              text=r'从历史版本加载：选旧版安装目录（含 CodePost.pyw 和 data\settings.json），或含 settings.json 的用户配置目录。'
+              ).grid(row=4, column=0, columnspan=4, sticky='w', padx=5)
 
     def fill(c):
         nonlocal saved_for
@@ -930,9 +947,15 @@ def gui():
     data_page = ttk.Frame(tabs, padding=12)
     tabs.add(data_page, text='数据存储')
     location = tk.StringVar(value=str(home))
-    ttk.Label(data_page, text='当前数据目录（队列、附件及运行记录）').pack(anchor='w')
+    storage_state = tk.StringVar()
+    ttk.Label(data_page, textvariable=storage_state, foreground='#075963').pack(anchor='w')
     ttk.Entry(data_page, textvariable=location, state='readonly').pack(fill='x', pady=6)
-    ttk.Label(data_page, text='请先停止后台，再选择程序目录外的本机空目录。复制校验完成后切换，原数据保留。').pack(anchor='w')
+    ttk.Label(data_page, justify='left', text=(
+        r'当前目录由 %APPDATA%\CodePost\settings.json 的 data_dir 指定，保存队列、附件及运行记录。' '\n'
+        '首次启动自动兼容程序旁的旧 data；「从历史版本加载」只填表，不迁移数据。\n\n'
+        '更换目录：① 停止后台  ② 在程序目录外准备本机空目录  ③ 点「迁移数据」选择该目录。\n'
+        '④ 复制校验成功后自动保存路径并切换，保留原目录，无需重启。⑤ 如需查看，请重新打开控制台。'
+    )).pack(anchor='w')
 
     def choose_storage():
         global home
@@ -955,6 +978,7 @@ def gui():
             cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
             location.set(str(home))
             defaults['data_dir'] = str(home)
+            update_storage_state('后台已停止，可迁移')
         except Exception as exc:
             raw = str(exc)
             label = next((name for key, name in (
@@ -986,6 +1010,10 @@ def gui():
             console_requests = Queue()
             publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
             publisher.start()
+
+    def update_storage_state(condition):
+        kind = '默认目录' if home == profile_folder() / 'data' else '自定义目录'
+        storage_state.set(f'当前数据目录（{kind}） · {condition}')
 
     migrate = ttk.Button(data_page, text='迁移数据', command=choose_storage)
     migrate.pack(anchor='w', pady=8)
@@ -1429,7 +1457,8 @@ def gui():
     def from_history():
         initial = Path(audit.ROOT).resolve().parent
         folder = filedialog.askdirectory(
-            title="选择历史版本文件夹（如 CodePost-0.7.0）", initialdir=str(initial)
+            title=r"选择旧版安装目录（含 CodePost.pyw 和 data\settings.json）或含 settings.json 的用户配置目录",
+            initialdir=str(initial), parent=root, mustexist=True
         )
         if not folder:
             record('设置','取消加载历史配置')
@@ -1439,12 +1468,14 @@ def gui():
         except Exception as exc:
             record("设置", "从历史版本加载失败 · "+p.reason(exc), "WARN")
             messagebox.showwarning(
-                "从历史版本加载", "所选文件夹中没有可用的历史版本配置。", parent=root
+                "从历史版本加载", "未找到可用配置。查找路径：\n" +
+                "\n".join(map(str, history_candidates(folder))) +
+                "\n请尝试选择上一层或下一层目录；文件存在时请检查内容和读取权限。", parent=root
             )
             return
         fill(c)
         record("设置", "从历史版本加载配置（不含密码）")
-        msg.set("已从历史版本加载配置（不含密码）；请核对后点「保存设置」。")
+        msg.set("已从历史版本加载配置：只填表、不含密码，不导入历史记录。请核对后点「保存设置」。")
 
     def save_settings(zip_key="", clear_key=False):
         c = form()
@@ -1954,25 +1985,6 @@ def gui():
     last_log = None
     log_kind = 'task'
     cleared = {}
-    log_lines = 10
-    log_line_h = 20
-
-    def fit_log_height(shrink=False):
-        nonlocal log_lines
-        history.update_idletasks()
-        count = history.count('1.0', 'end-1c', 'displaylines')
-        total = int(count[0]) if count else 0
-        current_h = max(root.winfo_height(), 1)
-        room = max(0, (sh - 90 - current_h) // max(1, log_line_h))
-        desired = min(30, max(10, total + 1))
-        want = desired if shrink else min(desired, log_lines + room)
-        if want == log_lines or (not shrink and want < log_lines):
-            return
-        new_h = max(root.minsize()[1], min(sh - 90, current_h + (want - log_lines) * log_line_h))
-        history.configure(height=want)
-        if new_h != current_h:
-            root.geometry(f'{root.winfo_width()}x{new_h}')
-        log_lines = want
 
     def switch_logs(event):
         nonlocal log_kind, last_log
@@ -1991,7 +2003,6 @@ def gui():
         history.delete('1.0', 'end')
         history.insert('end', '已清屏 · 新日志会继续显示；历史仍保存在 log/' + audit.log_path(home, log_kind).name)
         history.configure(state='disabled')
-        fit_log_height(shrink=True)
 
     def update_log():
         nonlocal last_log
@@ -2014,7 +2025,6 @@ def gui():
             else:
                 history.yview_moveto(pos)
             last_log = full
-            fit_log_height()
         finally:
             history.configure(state='disabled')
 
@@ -2084,6 +2094,12 @@ def gui():
         stopping = stop.exists() and (starting or active)
         label = start_label(active,starting,stopping,raw)
         locked = active or starting or busy or closing_app
+        if active or starting:
+            update_storage_state('后台未停止，不可迁移')
+        elif locked:
+            update_storage_state('正在关闭，不可迁移' if closing_app else '诊断中，不可迁移')
+        else:
+            update_storage_state('后台已停止，可迁移')
         for widget,normal_state in inputs:
             target = 'disabled' if locked else normal_state
             if str(widget.cget('state')) != target:
@@ -2144,7 +2160,6 @@ def gui():
     w,h=min(sw-24,root.winfo_reqwidth()),min(sh-90,root.winfo_reqheight()+18)
     root.minsize(min(w,750),min(h,530))
     root.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-12)}')
-    log_line_h = font.Font(root=root, font=normal).metrics('linespace')
     refresh()
     root.deiconify()
     bind_window_icon(root,icon)

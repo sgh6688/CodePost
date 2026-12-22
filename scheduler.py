@@ -212,10 +212,55 @@ def _rate(db, c, send, emit):
         if not row:
             return False
         db.execute("UPDATE intake SET reply='提醒发送中' WHERE id=?", (row['id'],))
+    if row['disposition'] == '只读查询':
+        post._query_notice(db, c, row, send, emit)
+        return True
     allowed = row['owner'] in c['allow'] and c['key'] in row['subject']
     post._rate_notice(db, c, row['id'], row['owner'], row['subject'], row['mid'], row['rid'],
                       send if allowed else None, emit)
     return True
+
+
+def _progress(db, c, send, emit, stop):
+    # Only live model claims qualify. Never drain a backlog after interruption.
+    thresholds = {'5分钟': (5,), '5和30分钟': (5, 30)}.get(c.get('progress_notice'), ())
+    if not thresholds:
+        return False
+    active = """SELECT x.job,x.started,x.minutes,j.account,j.owner,j.subject
+        FROM claims x JOIN jobs j ON j.rowid=x.job WHERE x.phase='model' AND x.cancelled=0
+        AND j.state='处理中' AND j.account=?"""
+    for row in db.execute(active, (c['account'],)).fetchall():
+        if row['owner'] not in c['allow'] or c['key'] not in row['subject']:
+            continue
+        elapsed = int(time.time() - row['started'])
+        if elapsed >= row['minutes'] * 60 or elapsed // 60 not in thresholds:
+            continue
+        job, minute = row['job'], elapsed // 60
+        def still_due():
+            live = db.execute(active + ' AND x.job=? AND x.started=?',
+                              (c['account'], job, row['started'])).fetchone()
+            return bool(live and not stop.is_set() and (time.time()-row['started']) // 60 == minute)
+        msg = post.ProgressMessage(row, elapsed, still_due)
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if not still_due() or not db.execute('INSERT OR IGNORE INTO progress_notices VALUES(?,?,?,?)',
+                    (job, minute, msg['Message-ID'], '发送中')).rowcount:
+                continue
+        outcome = '未发送'
+        try:
+            if still_due():
+                send(msg)
+                outcome = 'SMTP已接收'
+        except post.NotSent:
+            pass
+        except Exception:
+            outcome = '未知'
+        with db:
+            db.execute('UPDATE progress_notices SET outcome=? WHERE job=? AND threshold=?',
+                       (outcome, job, minute))
+        emit('投递', f'#{job} 进度提醒 · {minute} 分钟 · {outcome}', 'INFO' if outcome == 'SMTP已接收' else 'WARN')
+        return True
+    return False
 
 
 class Pool:
@@ -231,7 +276,10 @@ class Pool:
     def start(self, db):
         _context.polling = True
         self.publish(db)
-        for lane in ['model'] * int(self.c.get('concurrency', 3)) + ['send', 'send', 'rate', 'idle']:
+        lanes = ['model'] * int(self.c.get('concurrency', 3)) + ['send', 'send', 'rate', 'idle']
+        if self.c.get('progress_notice', '关闭') != '关闭':
+            lanes.append('progress')
+        for lane in lanes:
             thread = Thread(target=self._run, args=(lane,), daemon=True)
             thread.start()
             self.threads.append(thread)
@@ -255,6 +303,10 @@ class Pool:
                         self.api.tick()
                         self.stop.wait(3)
                         continue
+                    if lane == 'progress':
+                        if not _progress(db, self.c, self.send, self.emit, self.stop):
+                            self.stop.wait(1)
+                        continue
                     if lane == 'rate':
                         worked = _rate(db, self.c, self.send, self.emit)
                     else:
@@ -263,6 +315,9 @@ class Pool:
                     if not worked:
                         self.stop.wait(.25)
         except Exception as exc:
+            if lane == 'progress':
+                self.emit('投递', f'进度提醒中断 · {type(exc).__name__}', 'WARN')
+                return
             self.error = exc
             self.stop.set()
             self.emit('队列', f'调度中断 · {type(exc).__name__}', 'ERROR')
