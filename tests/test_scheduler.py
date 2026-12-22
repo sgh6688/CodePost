@@ -116,7 +116,13 @@ class SchedulerTests(unittest.TestCase):
         clock = Mock()
         clock.monotonic.return_value = 0
         def advance(seconds):
-            time.sleep(.04)
+            # Advance the simulated poll interval only after the independent
+            # delivery completes. Real SQLite commits vary across runners.
+            if clock.monotonic.return_value == 0:
+                for event in (long, smtp, short):
+                    if not event.wait(8):
+                        release.set()
+                        break
             clock.monotonic.return_value += seconds
         clock.sleep.side_effect = advance
         long, short, smtp, release = (threading.Event() for _ in range(4))
@@ -135,17 +141,18 @@ class SchedulerTests(unittest.TestCase):
         def ask(sid, question):
             if 'long' in question:
                 long.set()
-                release.wait(2)
+                if not release.wait(15):
+                    release.set()
             return 'answer'
         def send(msg):
             if 'rate@' in msg['In-Reply-To']:
                 smtp.set()
-                release.wait(2)
-                release.set()
+                if not release.wait(15):
+                    release.set()
             if 'short@' in msg['In-Reply-To']:
                 short.set()
         api = Mock()
-        api.tick.side_effect = lambda: release.wait(5) or release.set()
+        api.tick.side_effect = lambda: release.wait(15) or release.set()
         api.create.side_effect = iter(['ses_a','ses_b','ses_c'])
         api.ask.side_effect = ask
         with patch.object(desk,'home',self.folder), patch.object(desk,'time',clock), patch.object(desk,'record'), \
