@@ -60,6 +60,10 @@ class Tests(unittest.TestCase):
         quirky = message_from_bytes(raw, policy=policy.default)
         self.assertTrue(quirky['From'].defects)
         self.assertEqual(p.admit(quirky, C), A)
+        raw2 = ('From: "=?utf-8?B?5byg5LiJ?=" <a@example.org>, bad <b@example.org>\r\n'
+                'To: bot@example.org\r\nSubject: [OC] 验收入口\r\n'
+                'Message-ID: <two-from@example.org>\r\n\r\nhello').encode()
+        self.assertIsNone(p.admit(message_from_bytes(raw2, policy=policy.default), C))
         for args in (
             dict(key=" "),
             dict(allow=[]),
