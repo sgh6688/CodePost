@@ -182,6 +182,9 @@ def credential(name, value=""):
         return value
     ptr = ct.POINTER(Cred)()
     if not lib.CredReadW(ct.c_wchar_p(target), 1, 0, ct.byref(ptr)):
+        code = ct.get_last_error()
+        if name.startswith('zip/default/') and code != 1168:
+            raise ct.WinError(code)
         raise ValueError("请输入密码：" + name)
     try:
         return ct.string_at(ptr.contents.blob, ptr.contents.size).decode("utf-16-le")
@@ -444,7 +447,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.6.0")
+    root.title("CodePost 飞笺    1.6.1")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -562,7 +565,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.6.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.6.1',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -1214,8 +1217,20 @@ def gui():
         sections.add(crypto, text='邮件加密')
         import sealed
         account = v['account'].get().strip()
-        saved_key = sealed.default_key(account) if account else ''
-        draft_key = tk.StringVar(win, value=saved_key)
+        if readonly:
+            try:
+                saved_key = credential('zip/default/' + account) if account else ''
+            except (OSError, AttributeError, UnicodeError) as exc:
+                saved_key = '读取失败，请检查 Windows 凭据'
+                record('安全中心','默认 ZIP 口令读取失败 · '+checks.reason(exc),'WARN')
+            except ValueError:
+                saved_key = ''
+            else:
+                if saved_key:
+                    record('安全中心','默认 ZIP 口令读取成功 · 只读')
+        else:
+            saved_key = sealed.default_key(account) if account else ''
+        draft_key = tk.StringVar(win, value=saved_key or ('未设置' if readonly else ''))
         clear_key = tk.BooleanVar(win)
         key_row = ttk.Frame(crypto)
         key_row.pack(anchor='w', pady=5)
@@ -1320,6 +1335,8 @@ def gui():
                 record('安全中心','已保存')
                 status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
 
+        # Read-only windows have no Save callback to keep Tcl variables alive.
+        win.security_vars = (draft_rate, draft_key, clear_key, enabled, draft_mode, draft_cross)
         if readonly:
             def freeze(parent):
                 for w in parent.winfo_children():

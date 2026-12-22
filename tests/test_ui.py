@@ -246,7 +246,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.6.0', labels)
+                self.assertIn('  1.6.1', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
@@ -521,7 +521,7 @@ class Desktop(unittest.TestCase):
                 yield from walk(child)
         with tempfile.TemporaryDirectory() as t:
             folder = Path(t) / 'data'; folder.mkdir()
-            desk.save(folder / 'settings.json', dict(C, workspace=str(Path(t) / 'work')))
+            desk.save(folder / 'settings.json', dict(C, workspace=str(Path(t) / 'work'), rate_limit_pm=17, cross_mail='是', encrypt_reply='仅附件'))
             (folder / 'status.txt').write_text(
                 'PID 1 · 暂停收信 · 主库 queue.db 达到 512 MiB 容量阈值（当前 512.0 MiB）；请点「停止」后备份整个 data，按使用手册第 7 节处理，不要删除 queue.db',
                 encoding='utf8')
@@ -545,6 +545,21 @@ class Desktop(unittest.TestCase):
                 buttons['安全中心'].invoke()
                 root.update_idletasks()
                 win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                import gc
+                gc.collect()
+                tabs=next(w for w in walk(win) if isinstance(w,ttk.Notebook))
+                tabs.select(3)
+                root.update_idletasks()
+                field=next(w for w in walk(win) if isinstance(w,ttk.Entry) and int(w.cget('width'))==30)
+                self.assertEqual(field.get(),'test')
+                self.assertEqual(next(w.get() for w in walk(win) if isinstance(w,ttk.Entry) and int(w.cget('width'))==6),'17')
+                selected=[w.cget('text') for w in walk(win) if isinstance(w,(ttk.Checkbutton,ttk.Radiobutton)) and w.instate(['selected'])]
+                self.assertIn('仅附件加密',selected)
+                self.assertIn('普通来信也默认加密回信',selected)
+                self.assertTrue(any('跨邮箱续接' in label for label in selected))
+                self.assertEqual(str(field.cget('show')),'')
+                field.delete(0,'end')
+                self.assertEqual(field.get(),'test')
                 self.assertIn('只读',win.title())
                 for widget in walk(win):
                     if isinstance(widget,tk.Text): self.assertEqual(str(widget.cget('state')),'disabled')
@@ -553,6 +568,13 @@ class Desktop(unittest.TestCase):
                     if isinstance(widget,ttk.Button) and widget.cget('text') in ('保存','恢复默认'):
                         self.assertTrue(widget.instate(['disabled']))
                 win.destroy()
+                for error, label in [(ValueError(), '未设置'), (OSError(), '读取失败')]:
+                    with patch.object(desk,'credential',side_effect=error):
+                        buttons['安全中心'].invoke()
+                        dialog=next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                        entry=next(w for w in walk(dialog) if isinstance(w,ttk.Entry) and int(w.cget('width'))==30)
+                        self.assertIn(label,entry.get())
+                        dialog.destroy()
                 self.assertIn('收信暂停', buttons)
                 self.assertTrue(buttons['收信暂停'].instate(['disabled']))
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
