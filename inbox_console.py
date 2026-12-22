@@ -341,10 +341,23 @@ class Console:
             goal = goal['rid']
         else:
             sid, _, refusal = post.resolve_parent(db, c, row['owner'], parent, row['subject'])
-            if not sid and not refusal:
-                return refuse('原引用仍未匹配可用会话，请人工选择本人已完成任务作为锚点。')
-            if refusal or not sid:
+            if refusal:
                 return refuse('会话授权或引用检查未通过，未重新排队。')
+            if not sid:
+                ref = post.reference_state(db, c, row['owner'], parent, row['job'])
+                if ref and ref[0] == 'waiting':
+                    pred = db.execute('SELECT rid FROM jobs WHERE rowid=? AND account=? AND owner=?',
+                                      (ref[1], c['account'], row['owner'])).fetchone()
+                    if not pred or not pred['rid']:
+                        return refuse('前序任务缺少回复标识，暂时无法自动续接。')
+                    goal = pred['rid']
+                elif ref:
+                    labels = {'failed': '前序任务处理失败', 'unknown': '前序任务结果未知',
+                              'cancelled': '前序任务已取消', 'incomplete': '前序任务尚未完成',
+                              'unusable': '前序邮件未形成可续接的会话'}
+                    return refuse(labels.get(ref[0], '前序任务不可用') + '，无法重新排队；请先处理前序任务。')
+                else:
+                    return refuse('原引用仍未匹配可用会话，未重新排队。')
         # Reconstruct only from the verified live IMAP message, never from
         # archived plaintext or attachments. Ordinary attachments and normal
         # reply-encryption envelopes are handled by the usual admission path.

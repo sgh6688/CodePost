@@ -630,7 +630,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.2.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.2.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -669,15 +669,7 @@ function outcome(parent,i){
     const retry=el(buttons,'button','重新排队','btn small');
     retry.onclick=()=>{
       if(masked||submitting.has(i.id))return;
-      const input=prompt(`任务 #${i.job} 尚未执行。留空将重新匹配原引用；也可输入本人已完成的前序任务编号，指定续接会话。取消则不操作。`,'');
-      if(input===null)return;
-      const target=input.trim().replace(/^#/,'');
-      if(input.trim()&&(!/^[1-9]\d*$/.test(target)||!Number.isSafeInteger(Number(target)))){
-        hint.textContent='请输入有效的前序任务编号。';return;
-      }
-      if(target&&!confirm(`将任务 #${i.job} 的原请求接到任务 #${target} 所在会话，确认重新排队执行？`))return;
-      if(!target&&!confirm(`重新核对任务 #${i.job} 的原邮件和会话，通过后会调用模型并回信。确认继续？`))return;
-      submit('recover',{intake:i.id,action:'retry',confirmed:true,...(target?{anchor:Number(target)}:{})});
+      submit('recover',{intake:i.id,action:'retry',confirmed:true});
     };
   }
   const hint=el(box,'div',messages.get(i.id)||'标记不改变实际执行或投递状态。','sub');hint.role='status';

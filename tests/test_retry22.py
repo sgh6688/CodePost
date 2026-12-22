@@ -88,8 +88,26 @@ class Retry(unittest.TestCase):
 
     def test_original_reference_still_missing_needs_anchor(self):
         self.lost()
-        self.assertIn('锚点', self.retry()['error'])
+        self.assertIn('原引用仍未匹配', self.retry()['error'])
         self.assertEqual(self.db.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
+
+    def test_retry_waits_on_still_active_original_predecessor(self):
+        import scheduler
+        msg = mail('2', parent='<1@example.org>', text='继续整理')
+        self.box.uid.return_value = ('OK', [(b'BODY[]', msg.as_bytes())])
+        post.enqueue(self.db, msg, C, meta=dict(uid=7, box=json.dumps([C['account'], C['imap'], 12])))
+        legacy = ('已收到你的邮件，但本次任务未执行。\n\n飞笺找不到这封邮件对应的可用会话。'
+                  '如果你回复的是旧版飞笺的邮件，可能是升级后未迁移历史会话记录。')
+        with self.db:
+            self.db.execute("UPDATE jobs SET state='未提交',sid=NULL,delivery='SMTP已接收',result=?,question=NULL WHERE rowid=2", (legacy,))
+            self.db.execute('UPDATE jobs SET result=NULL WHERE rowid=2')
+            self.db.execute("UPDATE jobs SET state='处理中',sid='own',delivery='待投递' WHERE rowid=1")
+            self.db.execute("INSERT INTO claims(job,phase,sid) VALUES(1,'model','own')")
+        result = self.retry()
+        self.assertTrue(result.get('ok'), result)
+        self.assertEqual(result['job'], 3)
+        self.assertEqual(self.db.execute('SELECT parent FROM jobs WHERE rowid=3').fetchone()[0], self.rid)
+        self.assertIsNone(scheduler.claim(self.db, self.config, 'model'))
 
     def test_anchor_validation(self):
         self.lost()

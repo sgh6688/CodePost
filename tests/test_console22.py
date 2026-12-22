@@ -225,13 +225,12 @@ class Browser(unittest.TestCase):
             sent.append(route.request.post_data_json)
             route.fulfill(json={'ok':True,'job':3,'message':'已重新排队 · 任务 #3'})
         p.route('**/recover', on_retry)
-        p.once('dialog',lambda d:d.dismiss())
-        button.click()
-        self.assertFalse(sent)
-        p.on('dialog',lambda d:d.accept())
+        dialogs=[]
+        p.on('dialog',lambda d:(dialogs.append(d.type),d.dismiss()))
         button.click()
         self.expect(p.locator('#detail')).to_contain_text('已重新排队 · 任务 #3')
         self.assertEqual(sent,[dict(action='retry',confirmed=True,intake=2)])
+        self.assertEqual(dialogs,[])
         p.locator('#list .item').last.click()
         self.expect(button).not_to_be_visible()
 
