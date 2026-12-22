@@ -38,7 +38,7 @@ class Documentation(unittest.TestCase):
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
         self.assertIn('v2.2.0', read(ROOT / 'README.md'))
-        self.assertIn('## [2.2.0] - 未发布', read(ROOT / 'CHANGELOG.md'))
+        self.assertIn('## [2.2.0] - 2026-12-22', read(ROOT / 'CHANGELOG.md'))
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
             self.assertIn('**产品版本：2.2.0**', read(DOCS / (name + '.md')), name)
         self.assertIn('CodePost-2.2.0.zip', read(DOCS / '使用手册.md'))
@@ -59,17 +59,17 @@ class Documentation(unittest.TestCase):
         matrix = read(DOCS / '验证与验收记录.md').split('## 2. 按需求编号追溯')[1].split('## 3.')[0]
         rules, acceptance = spec.split('## 11. 验收用例')
         ids = re.findall(r'^(?:\| |\*\*|- (?:\*\*)?|### )R(\d+)(?![\d–])', rules, re.M)
-        self.assertEqual(list(map(int, ids)), list(range(1, 100)))
-        self.assertEqual(cases(acceptance), list(range(1, 160)))
+        self.assertEqual(list(map(int, ids)), list(range(1, 102)))
+        self.assertEqual(cases(acceptance), list(range(1, 162)))
         self.assertEqual(cases(matrix), cases(acceptance))
-        for number in range(66, 100):
+        for number in range(66, 102):
             self.assertIn(f'R{number}（A{number + 60}）', rules)
         for r, issue in enumerate([21, 22, 24, 25, 34, 35, 36, 37, 38, 39, 40], 89):
             self.assertIn(f'| A{r+60} | R{r} · #{issue} ', matrix)
         docs = {name: read(DOCS / (name + '.md'))
                 for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录')}
         aliases = {'需求书': '需求规格说明', '技术设计': '技术设计说明'}
-        acceptance_ids = set(range(1, 160))
+        acceptance_ids = set(range(1, 162))
         sections = {name: {m for m in re.findall(r'^#{2,4} (\d+(?:\.\d+)?)[.\s]', text, re.M)}
                     for name, text in docs.items()}
         for name, text in docs.items():

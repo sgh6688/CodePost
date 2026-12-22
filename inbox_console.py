@@ -54,6 +54,20 @@ class Console:
                                      live=True, round_id=job)
             with closing(scheduler.connect(folder)) as db, db:
                 return self.label(db, job, data)
+        if action == 'recover' and data.get('action') == 'retry' and data.get('confirmed') is True:
+            import scheduler
+            iid = data.get('intake')
+            if type(iid) is not int or not 0 < iid < 2**63:
+                raise ValueError()
+            if not self.lock.acquire(blocking=False):
+                return {'error': '正在收取或重排邮件，请稍后重试。'}
+            try:
+                with closing(scheduler.connect(folder)) as db:
+                    if not db.execute('SELECT 1 FROM intake WHERE id=?', (iid,)).fetchone():
+                        raise ValueError()
+                    return self.recover(db, iid, data)
+            finally:
+                self.lock.release()
         if action in ('resolution', 'recover'):
             import scheduler
             iid = data.get('intake')
@@ -180,6 +194,8 @@ class Console:
             FROM intake i LEFT JOIN jobs j ON j.rowid=i.job AND j.account=i.account
             AND j.mid=i.mid AND j.owner=i.owner WHERE i.id=?""", (iid,)).fetchone()
         state, delivery, job = row['state'], row['delivery'], row['job']
+        if state == '未提交' and action == 'retry':
+            return self.retry_unsubmitted(db, iid, data)
         if delivery == '投递未知' or row['reply'] == '未知':
             return {'error': '投递未知，请先核对 SMTP 记录及收件人反馈，不自动重发。'}
         if state == '处理未知':
@@ -219,6 +235,161 @@ class Console:
         if not post.retry(db, c, job):
             return {'error': '状态或授权已变化，未重投。'}
         return {'ok': True}
+
+    def retry_unsubmitted(self, db, iid, data):
+        """Re-admit the original message into one deterministically linked new task.
+
+        Only an ordinary, never-dispatched reference miss is recoverable.  The
+        original intake, job and archive remain byte-for-byte unchanged.
+        """
+        import copy
+        import hashlib
+        from email import message_from_bytes, policy
+        row = db.execute('''SELECT i.account,i.owner,i.mid,i.subject,i.box,i.uid,
+            i.disposition,i.reply,i.job,j.state,j.delivery,j.attempt,j.sid,j.parent,
+            coalesce(a.answer,j.result) AS result,j.result AS pending_result,j.rid,
+            i.question AS saved_question,j.question AS pending_question
+            FROM intake i JOIN jobs j ON
+            j.rowid=i.job AND j.account=i.account AND j.mid=i.mid AND j.owner=i.owner
+            LEFT JOIN archive a ON a.job=j.rowid WHERE i.id=?''', (iid,)).fetchone()
+        anchor = data.get('anchor')
+        if anchor is not None and (type(anchor) is not int or not 0 < anchor < 2**63):
+            raise ValueError()
+        refuse = lambda why: {'error': why}
+        if (not row or row['disposition'] != '已建任务' or row['reply'] not in (None, '')
+                or row['state'] != '未提交' or row['delivery'] != 'SMTP已接收'
+                or row['attempt'] != 0 or row['sid'] or row['pending_question'] is not None
+                or not row['box'] or type(row['uid']) is not int
+                or not row['parent'] or row['parent'] == '?'
+                or (row['pending_result'] is not None and not row['pending_result'].startswith(
+                    '已收到你的邮件，但本次任务未执行。'))
+                or not (row['result'] or '').startswith('已收到你的邮件，但本次任务未执行。')
+                or '飞笺找不到这封邮件对应的可用会话' not in (row['result'] or '')
+                or db.execute('SELECT 1 FROM claims WHERE job=?', (row['job'],)).fetchone()
+                or db.execute('SELECT 1 FROM envelopes WHERE job=? AND waiting=1', (row['job'],)).fetchone()):
+            return refuse('仅支持明确从未执行、因引用未匹配而未提交的普通追问；无法保证还原时请新建邮件重新发送。')
+        timeline = {r[0] for r in db.execute('SELECT stage FROM timeline WHERE job=?', (row['job'],))}
+        if any(stage.startswith(('处理中', '处理未知', '处理失败')) for stage in timeline):
+            return refuse('任务可能已执行，不重新排队。')
+        try:
+            c = desk.load(self.folder / 'settings.json')
+            post.validate(c)
+        except Exception:
+            return refuse('当前配置无效，未重新排队。')
+        if row['account'] != c['account'] or row['owner'] not in c['allow']:
+            return refuse('当前账号或发件人授权不匹配，未重新排队。')
+        try:
+            saved = json.loads(row['box'])
+        except (TypeError, ValueError):
+            return refuse('原收件位置不完整，无法重取原信。')
+        try:
+            context = post.inbox(c, desk.credential(c['account']))
+            with context as box:
+                try:
+                    validity, _ = post.mailbox_ids(box, defer_search=True)
+                except Exception:
+                    return refuse('无法核对原邮箱，未重新排队。')
+                if (saved != [c['account'], c['imap'], validity] or c['key'] not in row['subject']):
+                    return refuse('邮箱世代或主题标记已变化，无法确认原信，未重新排队。')
+                try:
+                    original = post.fetch(box, str(row['uid']).encode(), c)
+                except Exception:
+                    return refuse('原信无法只读重取，未重新排队。')
+        except Exception:
+            return refuse('无法只读连接原邮箱，未重新排队。')
+        if (not original or post.admit(original, c) != row['owner']
+                or post._message_id(original) != row['mid']
+                or str(original['Subject']) != row['subject']):
+            return refuse('原信身份、发件人或主题与流水不一致，未重新排队。')
+        parent, candidates = post._reply_reference(db, c['account'], row['owner'], original,
+                                                    row['subject'], lambda *a: None)
+        if candidates != {row['parent']} or parent != row['parent']:
+            return refuse('原信引用已变化或存在冲突，请核对后由原邮箱重发。')
+        try:
+            raw = post.body(original)
+            q, supplied, mode = sealed.controls(raw)
+        except (ValueError, LookupError):
+            return refuse('原信正文无法可靠还原，未重新排队。')
+        if supplied or mode is not None or sealed.unparsed_key(raw):
+            return refuse('原信包含口令或加密控制，不能从控制台重排。')
+        if (q or '')[:2000] != row['saved_question']:
+            return refuse('原信正文与存档不一致，未重新排队。')
+        if db.execute('SELECT 1 FROM intake WHERE account=? AND rid=?',
+                      (c['account'], row['rid'])).fetchone():
+            return refuse('原流水关联信息已被占用，未重新排队。')
+        if post.QUERY.fullmatch(raw.strip()) or post.FRESH_TASK.match(q):
+            return refuse('只有普通追问可重新排队；新建会话或只读查询请直接重新发送。')
+        if db.execute("SELECT 1 FROM jobs j JOIN envelopes e ON e.job=j.rowid WHERE j.account=?"
+                      " AND j.rid=? AND e.waiting=1", (c['account'], parent)).fetchone():
+            return refuse('原引用涉及待补口令会话，不能从控制台重排。')
+        if post.guard.check(q, post.guard_words(c)):
+            return refuse('原信命中安全拦截规则，不能重新排队。')
+        if (row['owner'],) == (c['account'],) and not db.execute(
+                'SELECT 1 FROM jobs WHERE account=? AND rid=?', (c['account'], parent)).fetchone():
+            return refuse('单邮箱防回环检查未通过，未重新排队。')
+        goal = None
+        if anchor is not None:
+            goal = db.execute('''SELECT rowid,rid,sid FROM jobs WHERE rowid=? AND account=?
+                AND owner=? AND state='已有答复' AND delivery='SMTP已接收' AND sid<>''
+                AND sid IS NOT NULL AND rid IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM envelopes e WHERE e.job=jobs.rowid AND e.waiting=1)
+                AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.job=jobs.rowid)
+                AND NOT EXISTS (SELECT 1 FROM exceptions x WHERE x.job=jobs.rowid)''',
+                (anchor, c['account'], row['owner'])).fetchone()
+            if not goal or post.session_owner(db, c['account'], goal['sid']) != row['owner']:
+                return refuse('只能选择本人已完成投递的普通任务作为会话锚点。')
+            goal = goal['rid']
+        else:
+            sid, _, refusal = post.resolve_parent(db, c, row['owner'], parent, row['subject'])
+            if not sid and not refusal:
+                return refuse('原引用仍未匹配可用会话，请人工选择本人已完成任务作为锚点。')
+            if refusal or not sid:
+                return refuse('会话授权或引用检查未通过，未重新排队。')
+        # Reconstruct only from the verified live IMAP message, never from
+        # archived plaintext or attachments. Ordinary attachments and normal
+        # reply-encryption envelopes are handled by the usual admission path.
+        try:
+            _, issues = post.mail_attachments(original, post.mail_bytes(c))
+        except Exception:
+            issues = ['附件解析异常']
+        if issues:
+            return refuse('原信附件异常，请由原邮箱重新发送以便完整校验附件。')
+        since = post.stamp_now(post.timedelta(seconds=60))
+        count = db.execute('''SELECT COUNT(*) FROM intake WHERE account=? AND owner=? AND stamp>?
+            AND (disposition IS NULL OR disposition IN ('已建任务','安全拦截','限流','只读查询'))''',
+            (c['account'], row['owner'], since)).fetchone()[0]
+        if count >= post.rate_limit(c):
+            return refuse('当前发件人已达限流窗口，未重新排队。')
+        tag = hashlib.sha256(f"{iid}\0{row['mid']}".encode()).hexdigest()[:32]
+        prior = db.execute('SELECT id,job FROM intake WHERE account=? AND mid GLOB ?',
+                           (c['account'], f'<retry22-{tag}*')).fetchall()
+        if any(item['job'] for item in prior):
+            return refuse('该流水已关联重试任务，不重复排队。')
+        derived = f"<retry22-{tag}{'-' + str(len(prior) + 1) if prior else ''}@codepost.invalid>"
+        m = copy.deepcopy(original)
+        for key in ('Message-ID', 'In-Reply-To', 'References'):
+            del m[key]
+        m['Message-ID'] = derived
+        reference = goal or parent
+        m['In-Reply-To'] = reference
+        m['References'] = reference
+        meta = dict(uid=row['uid'], box=row['box'], manual=True)
+        try:
+            post.enqueue(db, m, c, meta=meta)
+            created = db.execute('''SELECT id,job,disposition FROM intake WHERE account=? AND mid=?''',
+                                 (c['account'], derived)).fetchone()
+            if not created or created['disposition'] != '已建任务' or not created['job']:
+                return refuse('重新准入未形成可执行任务，请核对流水；不会自动再次排队。')
+            job = created['job']
+            post.intake_note(db, created['id'], '人工恢复', f'重排自流水 #{iid}')
+            post.intake_note(db, iid, '人工恢复', f'任务 #{job} · 原引用未匹配 · 人工锚点 #{anchor}' if anchor else
+                             f'任务 #{job} · 原引用未匹配 · 重查原引用')
+            self.emit('会话', f'流水 {iid} 人工重新排队 · 任务 #{job} · 原流水与任务未改写')
+            return {'ok': True, 'job': job, 'message': '已按原信重新准入并生成新任务；将按正常队列继续，不重发原任务。'}
+        finally:
+            if 'reserved' in meta:
+                with db:
+                    db.execute("DELETE FROM claims WHERE job=? AND phase='intake'", (meta.pop('reserved'),))
 
     @staticmethod
     def resolve(db, iid, data):

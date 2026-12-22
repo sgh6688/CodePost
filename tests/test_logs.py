@@ -78,6 +78,8 @@ class Logs(unittest.TestCase):
             page.select_option('#logKind','system')
             self.assertIn('轮询完成', page.inner_text('#logs'))
             self.assertNotIn('入队', page.inner_text('#logs'))
+            self.assertIn('不按关键词或当前日志类别',page.inner_text('#logTools'))
+            page.fill('#q','no-match')
             page.fill('#logJob','7')
             page.select_option('#logLevel','INFO')
             with page.expect_download() as download:

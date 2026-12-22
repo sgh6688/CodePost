@@ -951,6 +951,81 @@ def resolve_parent(db, c, sender, parent, subject):
     return sid, not sid and row['state'] == '安全拦截', None
 
 
+FOLLOWUP_REASONS = {
+    'cancelled': '前序任务已取消或撤销',
+    'failed': '前序任务处理失败',
+    'unknown': '前序任务处理状态未知',
+    'unusable': '前序邮件未形成可续接的会话',
+    'incomplete': '前序任务尚未完成',
+}
+
+FOLLOWUP_NOTICES = {
+    'cancelled': '前序任务已取消或撤销，本次任务未执行。若前序已进入执行阶段，可能已有部分操作生效；请先核对会话和产物，再决定是否新建邮件重新提交。',
+    'failed': '前序任务处理失败，本次任务未执行。请先查看前序任务的失败说明，核对后如需继续，请新建邮件重新说明要求。',
+    'unknown': '前序任务处理状态未知，本次任务未执行。前序可能已有部分操作生效，请先核对会话和产物，不要重复提交。',
+    'unusable': '前序邮件未形成可续接的会话，本次任务未执行。请新建邮件，保留主题标记，在正文中说明要求并重新附上附件。',
+    'incomplete': '前序任务尚未完成，本次任务未执行。如果前序正在等待补充口令，请直接回复口令提示；否则请等待前序完成或新建邮件说明要求。',
+}
+
+
+def reference_state(db, c, sender, parent, current=None):
+    """Classify a same-sender reference before a session exists.
+
+    Returns (kind, job id, stage) or None. Only a live same-channel,
+    same-sender predecessor is 'waiting'. Terminal outcomes get a controlled
+    reason so the follower is not executed blindly or given a migration hint.
+    """
+    if (not parent or parent == '?' or sender == c['account']
+            or sender not in c.get('allow', ())):
+        return None
+    rows = db.execute(
+        """SELECT j.rowid,j.owner,j.state,j.sid,x.phase FROM jobs j
+           LEFT JOIN claims x ON x.job=j.rowid
+           WHERE j.account=? AND (j.mid=? OR j.rid=?) """ + (
+               'AND j.rowid<? ' if type(current) is int else '') + 'ORDER BY j.rowid LIMIT 2',
+        (c['account'], parent, parent, *((current,) if type(current) is int else ())),
+    ).fetchall()
+    if len(rows) != 1 or rows[0]['owner'] != sender:
+        return None
+    row = rows[0]
+    state, phase = row['state'], row['phase']
+    if state == '已收到':
+        if phase == 'send':
+            return 'unusable', row['rowid'], '状态异常'
+        stage = {'intake': '收件检查中', 'model': '创建或提交中',
+                 'finishing': '创建或提交中'}.get(phase, '排队中')
+        return 'waiting', row['rowid'], stage
+    if state == '处理中':
+        if phase in ('model', 'finishing'):
+            return 'waiting', row['rowid'], '处理中'
+        # An execution row without a live claim cannot finish by itself.
+        return 'unknown', row['rowid'], '执行记录缺失'
+    if state == '安全拦截':
+        return None
+    exception = db.execute('SELECT code FROM exceptions WHERE job=?',
+                           (row['rowid'],)).fetchone()
+    code = exception[0] if exception else ''
+    if state == '等待口令':
+        envelope = db.execute('SELECT consumed FROM envelopes WHERE job=?', (row['rowid'],)).fetchone()
+        if envelope and envelope[0]:
+            return 'unusable', row['rowid'], '口令请求已响应'
+        return 'incomplete', row['rowid'], '等待补充口令'
+    if state == '未提交':
+        return ('cancelled' if code.startswith('cancel') else 'failed',
+                row['rowid'], '未提交')
+    if state == '已撤销':
+        return 'cancelled', row['rowid'], '已撤销'
+    if state == '处理失败':
+        return 'failed', row['rowid'], '处理失败'
+    if state == '处理未知':
+        kind = ('cancelled' if code.startswith('cancel')
+                else 'unknown')
+        return kind, row['rowid'], '处理未知'
+    if state == '已有答复' and not row['sid']:
+        return 'unusable', row['rowid'], '仅处理提示'
+    return None
+
+
 # Only a leading instruction in newly written text can detach a thread.
 FRESH_TASK = re.compile(
     r'\A\s*(?:请[ \t]*)?(?:新建会话|忽略之前的邮件|忽略历史上下文|不用管之前的内容|重新开始|作为一个新任务)'
@@ -1497,6 +1572,10 @@ def _process(db, c, create, ask, send, emit, j, lane):
             emit('投递', f"#{j['rowid']} 会话授权或关联已变化，取消重投", 'WARN')
             return True
     if j["state"] == "已收到":
+        reference = reference_state(db, c, j['owner'], j['parent'], j['rowid'])
+        if reference and reference[0] == 'waiting':
+            emit('队列', f"#{j['rowid']} 等待同会话前序任务 · 前序 #{reference[1]} {reference[2]}", 'INFO')
+            return False
         failure = None
         sid, blocked_parent, refusal = resolve_parent(db, c, j['owner'], j['parent'], j['subject'])
         state = "未提交"
@@ -1513,13 +1592,24 @@ def _process(db, c, create, ask, send, emit, j, lane):
             emit("解析", f"#{j['rowid']} 未回复 · 原因：正文无法可靠提取 · 将发送处理提示", "WARN")
             result = "无法区分新增正文，请用纯文本在顶部重发，删除签名和引用（附件可保留）。"
         elif not (sid or not j["parent"] or blocked_parent):
-            detail = ("邮件的引用信息缺失或异常，飞笺无法判断你回复的是哪封邮件。"
-                      if j["parent"] == "?" else
-                      "飞笺找不到这封邮件对应的可用会话。如果你回复的是旧版飞笺的邮件，可能是升级后未迁移历史会话记录。")
-            result = ("已收到你的邮件，但本次任务未执行。\n\n" + detail +
-                      "\n\n请新建邮件，或直接回复本提示并在正文首行单独写“新建会话”。请保留主题标记，"
-                      "在正文中写明任务要求和必要的背景，并重新附上所需附件。")
-            emit("解析", f"#{j['rowid']} 本次任务未执行 · {detail} · 将发送处理提示", "WARN")
+            if reference and reference[0] in FOLLOWUP_NOTICES:
+                detail = FOLLOWUP_NOTICES[reference[0]]
+                result = "已收到你的邮件，但本次任务未执行。\n\n" + detail
+                label = FOLLOWUP_REASONS[reference[0]]
+                emit("解析", f"#{j['rowid']} 本次任务未执行 · 原因：{label} · 将发送处理提示", "WARN")
+                with db:
+                    note = db.execute("SELECT id FROM intake WHERE job=?", (j['rowid'],)).fetchone()
+                    if note:
+                        db.execute("INSERT INTO intake_events(intake,stamp,stage,detail) VALUES(?,?,?,?)",
+                                   (note[0], stamp_now(), '会话', f"未续接 · {label}"))
+            else:
+                detail = ("邮件的引用信息缺失或异常，飞笺无法判断你回复的是哪封邮件。"
+                          if j["parent"] == "?" else
+                          "飞笺找不到这封邮件对应的可用会话。如果你回复的是旧版飞笺的邮件，可能是升级后未迁移历史会话记录。")
+                result = ("已收到你的邮件，但本次任务未执行。\n\n" + detail +
+                          "\n\n请新建邮件，或直接回复本提示并在正文首行单独写“新建会话”。请保留主题标记，"
+                          "在正文中写明任务要求和必要的背景，并重新附上所需附件。")
+                emit("解析", f"#{j['rowid']} 本次任务未执行 · {detail} · 将发送处理提示", "WARN")
         elif sid or not j["parent"] or blocked_parent:
             execution = scheduler.Execution(j['rowid'], int(c.get('timeout_minutes', 60)), emit)
             try:

@@ -68,6 +68,11 @@ class Desktop(unittest.TestCase):
             self.assertFalse(desk.exit_ready(stop, True, True))
             self.assertTrue(desk.exit_ready(stop, True, False))
 
+    def test_cli_help(self):
+        text = desk.HELP['opencode_path'][1]
+        self.assertNotIn('resources', text)
+        self.assertIn('留空自动查找', text)
+
     def test_custom_key_help(self):
         self.assertIn('[Mail] 测试',desk.help_text('key','[Mail]'))
         self.assertIn('不能为空',desk.help_text('key',''))
@@ -426,7 +431,7 @@ class Desktop(unittest.TestCase):
                 initial = heights()
                 self.assertIn(int(log['height']), range(10, 13))
                 line = log.dlineinfo('1.0')[3]
-                self.assertGreaterEqual(initial[1], line * 10)
+                self.assertGreaterEqual(initial[1], line * 10, (initial, line, log.cget("height"), root.winfo_reqheight(), root.minsize()))
                 self.assertLess(initial[1], line * 13)
                 for i in range(25):
                     audit.log(folder, '后台', f'增长日志-{i}')

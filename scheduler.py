@@ -51,6 +51,10 @@ def claim(db, c, lane=None, through=None):
             sid = _sid(db, c, j) if model else None
             if sid and (sid in busy or reserved.get(sid, j['rowid']) < j['rowid']):
                 continue
+            if model:
+                reference = post.reference_state(db, c, j['owner'], j['parent'], j['rowid'])
+                if reference and reference[0] == 'waiting':
+                    continue
             db.execute('INSERT INTO claims(job,phase,sid,started,minutes) VALUES(?,?,?,?,?)',
                        (j['rowid'], 'model' if model else 'send', sid, time.time(), int(c.get('timeout_minutes', 60))))
             return j
@@ -85,7 +89,11 @@ def status(folder, c):
                 intake = j['phase'] == 'intake'
                 sid = (post.resolve_parent(db, c, j['owner'], j['parent'], j['subject'])[0]
                        if intake else _sid(db, c, j))
-                reason = ('收件检查中' if intake else '等待同会话前序任务' if sid and sid in busy else
+                reference = post.reference_state(db, c, j['owner'], j['parent'], j['rowid'])
+                reason = ('收件检查中' if intake else
+                          f'等待同会话前序任务：前序 #{reference[1]} {reference[2]}'
+                          if reference and reference[0] == 'waiting' else
+                          '等待同会话前序任务' if sid and sid in busy else
                           '并发已满' if info['running'] >= limit else '等待调度')
                 busy.add(sid)
                 info['queued'] += 1

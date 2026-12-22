@@ -36,6 +36,8 @@ h1{font-size:22px;line-height:1.3;margin:0;color:#112b47}
 .kpi-strip .link-btn{margin-left:auto;padding:0 18px;align-self:center;white-space:nowrap}
 .filter-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin-bottom:20px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px}
 .filter-row{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
+#liveQueue>.filter-row,#liveQueue>.filter-row>label{align-items:center}
+#liveQueue>.filter-row>label{display:inline-flex;gap:8px}
 .filter-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);min-width:138px}
 .filter-row>*,.filter-row select{max-width:100%;min-width:0}
 .filter-row select,.filter-field input[type=date],#logJob,#q{height:38px}
@@ -215,7 +217,8 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
     <label class="filter-field"><span>任务编号</span><input id="logJob" placeholder="全部任务" size="14" maxlength="19"></label>
     <label class="filter-field"><span>日志级别</span><select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></label>
     <button id="exportLogs" class="btn">导出诊断 JSON</button>
-    <span class="note" id="exportStatus" role="status">导出任务和系统日志，仅按日期、任务编号和级别筛选，不含原文。</span>
+    <span class="note">合并任务和系统日志，仅按起止日期、任务编号、级别筛选；不按关键词或当前日志类别筛选。未设条件时导出全部留存的脱敏记录。</span>
+    <span class="note" id="exportStatus" role="status"></span>
   </div>
 </section>
 <div id="grid"><aside id="list" class="list" aria-label="记录列表"></aside><article id="detail"></article></div>
@@ -661,6 +664,22 @@ function outcome(parent,i){
         submit('recover',{intake:i.id,action:'resend',confirmed:true});
     };
   }
+  if(i.disposition==='已建任务' && i.state==='未提交' && !i.exception && i.delivery==='SMTP已接收' &&
+     /飞笺找不到这封邮件对应的可用会话/.test(i.answer||'')){
+    const retry=el(buttons,'button','重新排队','btn small');
+    retry.onclick=()=>{
+      if(masked||submitting.has(i.id))return;
+      const input=prompt(`任务 #${i.job} 尚未执行。留空将重新匹配原引用；也可输入本人已完成的前序任务编号，指定续接会话。取消则不操作。`,'');
+      if(input===null)return;
+      const target=input.trim().replace(/^#/,'');
+      if(input.trim()&&(!/^[1-9]\d*$/.test(target)||!Number.isSafeInteger(Number(target)))){
+        hint.textContent='请输入有效的前序任务编号。';return;
+      }
+      if(target&&!confirm(`将任务 #${i.job} 的原请求接到任务 #${target} 所在会话，确认重新排队执行？`))return;
+      if(!target&&!confirm(`重新核对任务 #${i.job} 的原邮件和会话，通过后会调用模型并回信。确认继续？`))return;
+      submit('recover',{intake:i.id,action:'retry',confirmed:true,...(target?{anchor:Number(target)}:{})});
+    };
+  }
   const hint=el(box,'div',messages.get(i.id)||'标记不改变实际执行或投递状态。','sub');hint.role='status';
   const lock=value=>{for(const b of buttons.children)b.disabled=value;note.disabled=value};lock(submitting.has(i.id));
   async function submit(action,data){
@@ -670,7 +689,7 @@ function outcome(parent,i){
       const r=await consoleRequest(action,data);
       if(r.ok){
         if(action==='resolution')drafts.delete(i.id);
-        messages.set(i.id,action==='resolution'?'标记已保存':'已请求重投，请核对最终投递记录。');
+        messages.set(i.id,action==='resolution'?'标记已保存':data.action==='retry'?(r.message||`已重新排队 · 任务 #${r.job}`):'已请求重投，请核对最终投递记录。');
       }else messages.set(i.id,r.error||'未受理，请核对状态。');
     }catch{messages.set(i.id,'未确认受理，请先核对最新记录，勿重复提交。')}
     finally{submitting.delete(i.id);hint.textContent=messages.get(i.id);await refreshFacts();repaint()}
@@ -1223,7 +1242,7 @@ $('exportLogs').onclick=async()=>{
   try{
     const rows=await consoleRequest('export',data);
     if(!Array.isArray(rows))throw new Error();
-    const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(rows,null,2)],{type:'application/json'}));
+    const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(rows)],{type:'application/json'}));
     a.href=url;a.download='CodePost-diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
     auditAction('exportReady');status.textContent=`已请求下载 ${rows.length} 条诊断记录（两类日志，仅按日期、任务编号和级别筛选）`;
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}

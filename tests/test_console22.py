@@ -202,6 +202,47 @@ class Browser(unittest.TestCase):
         p.evaluate('refreshFacts()')
         self.assertTrue(p.locator('#stages details[open]').count())
 
+    def test_queue_alignment(self):
+        p = self.page
+        p.goto(self.viewer.url + '#tasks')
+        self.expect(p.locator('#waitingCount')).to_contain_text('等待补充')
+        centers = p.evaluate("""['#queueCount','#liveQueue label','#queueFilter','#waitingCount'].map(s=>{
+            const r=document.querySelector(s).getBoundingClientRect();return r.top+r.height/2})""")
+        self.assertLessEqual(max(centers)-min(centers), 1, centers)
+        if os.getenv('CP_QUEUE_SHOT'):
+            p.locator('#liveQueue').screenshot(path=os.environ['CP_QUEUE_SHOT'])
+
+    def test_retry_control(self):
+        p = self.page
+        with self.db as db:
+            db.execute("UPDATE jobs SET state='未提交',sid=NULL,result='已收到你的邮件，但本次任务未执行。飞笺找不到这封邮件对应的可用会话。',parent='<original@example.org>' WHERE rowid=2")
+        p.goto(self.viewer.url + '#flow')
+        self.wait_until('live')
+        button=p.get_by_role('button',name='重新排队',exact=True)
+        self.expect(button).to_be_visible()
+        sent=[]
+        def on_retry(route):
+            sent.append(route.request.post_data_json)
+            route.fulfill(json={'ok':True,'job':3,'message':'已重新排队 · 任务 #3'})
+        p.route('**/recover', on_retry)
+        p.once('dialog',lambda d:d.dismiss())
+        button.click()
+        self.assertFalse(sent)
+        p.on('dialog',lambda d:d.accept())
+        button.click()
+        self.expect(p.locator('#detail')).to_contain_text('已重新排队 · 任务 #3')
+        self.assertEqual(sent,[dict(action='retry',confirmed=True,intake=2)])
+        p.locator('#list .item').last.click()
+        self.expect(button).not_to_be_visible()
+
+    def test_retry_not_shown_for_terminal_notice(self):
+        p = self.page
+        with self.db as db:
+            db.execute("UPDATE jobs SET state='未提交',sid=NULL,result='已收到你的邮件，但本次任务未执行。前序任务处理失败，本次任务未执行。' WHERE rowid=2")
+        p.goto(self.viewer.url + '#flow')
+        self.wait_until('live')
+        self.assertEqual(p.get_by_role('button',name='重新排队',exact=True).count(), 0)
+
     def test_filter(self):
         p = self.page
         p.set_viewport_size(dict(width=375,height=800))

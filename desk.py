@@ -464,7 +464,7 @@ HELP = {
     'smtp': ('SMTP 发信设置', 'CodePost通过 SMTP 把答复发回获准的原发件人。\n\n填写发信服务器主机名。TLS 常用 465，STARTTLS 常用 587，以邮件服务提供方提供的参数为准。「连接检查」只验证登录，不发信；「诊断中心」内的「自发自收测试」经确认会给通道邮箱自己发信。'),
     'mail_limit_mb': ('附件上限（MB）', '单个附件解码后的大小上限，默认 20 MB，可填 1–200 的整数。\n\n读取整封邮件时会为 Base64 编码和邮件头开销自动放宽约 1/3 加 2 MB；超过上限的来信不会交给模型，会回复失败说明。回信附件也按此上限检查。'),
     'workspace': ('OpenCode 工程目录', '选择希望 OpenCode 处理的项目根目录，相当于先进入该目录再启动 OpenCode。\n\n建议使用独立工作副本，避免与手动开发互相覆盖。不要选择CodePost安装目录及其上、下级。工程目录不是权限沙箱，请在 OpenCode 中另行限制文件和工具权限。'),
-    'opencode_path': ('OpenCode 程序路径', '这里填命令行程序的完整路径，不是工程文件夹。留空自动查找，也可点「选择程序」。\n\n桌面版请选安装目录 resources 下的 opencode-cli.exe。标准 ai.opencode.desktop 目录中的 OpenCode.exe 会自动定位同一安装内的 CLI。\n\n独立版可用 where.exe opencode 查找 opencode.exe 或 opencode.cmd。不要附加 serve 等命令参数。'),
+    'opencode_path': ('OpenCode 程序路径', '留空自动查找，或选择本机可信的 OpenCode 命令行程序（如 opencode.exe 或 opencode.cmd）。不要填写文件夹、桌面快捷方式或启动参数。\n\n可在终端运行 where.exe opencode 查看已安装的位置，保存后点「诊断中心」检查连接。'),
 }
 
 
@@ -908,13 +908,13 @@ def gui():
                 pass
         display_mask()
 
-    srv = ttk.Frame(tabs,padding=9)
+    srv = ttk.Frame(tabs,padding=(9, 4))
     tabs.add(srv,text='服务器与 OpenCode')
     srv.columnconfigure(1, weight=1)
 
     def server_hint(row, text):
         ttk.Label(srv, text=text, foreground='#48617a', anchor='w').grid(
-            row=row, column=3, columnspan=3, sticky='ew', padx=(10, 5), pady=4)
+            row=row, column=3, columnspan=3, sticky='ew', padx=(10, 5), pady=0)
 
     for i, k in enumerate(("imap", "smtp")):
         field(srv, i, 0, k, k.upper() + " 服务器")
@@ -937,7 +937,7 @@ def gui():
         if filename:
             v["opencode_path"].set(filename)
     ttk.Button(srv, text="选择程序", command=choose_cli).grid(row=3, column=2, sticky='ew', padx=5)
-    server_hint(3, '桌面版选 resources 下的 opencode-cli.exe。')
+    server_hint(3, '留空自动查找，或选择命令行程序。')
 
     field(srv, 4, 0, 'poll_seconds', '收信间隔（秒）')
     server_hint(4, '默认 30 秒，范围 10–900 秒。')
@@ -2164,7 +2164,7 @@ def gui():
 
     root.update_idletasks()
     sw,sh=root.winfo_screenwidth(),root.winfo_screenheight()
-    w,h=min(sw-24,root.winfo_reqwidth()),min(sh-90,root.winfo_reqheight()+18)
+    w,h=min(sw-24,root.winfo_reqwidth()),min(sh-70,root.winfo_reqheight()+18)
     root.minsize(min(w,750),min(h,530))
     root.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-12)}')
     refresh()
