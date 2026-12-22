@@ -7,14 +7,14 @@
 <p align="center"><strong>用邮件给本机 OpenCode 下任务：结果可回复，附件可留档，过程可审计。</strong></p>
 
 <p align="center">
-  Windows 10/11 · Python 3.11+ · MIT License · v1.5.0
+  Windows 10/11 · Python 3.11+ · MIT License · v1.5.1
 </p>
 
 ## 快速开始
 
 飞笺把指定邮箱收到的任务交给本机 OpenCode，再把结果回复给发件人。直接回复邮件即可继续追问。
 
-**[下载 CodePost-1.5.0.zip](https://github.com/sgh6688/CodePost/releases/download/v1.5.0/CodePost-1.5.0.zip)** · [使用手册](文档/使用手册.md)
+**[查看发布包](https://github.com/sgh6688/CodePost/releases)** · [使用手册](文档/使用手册.md)
 
 1. 完整解压，双击 `CodePost.pyw`。加密功能已内置，不用另装组件。
 2. 填写邮箱、允许通信的地址、主题标记和 OpenCode 工作目录，核对收发服务器，点「保存设置」。
@@ -51,7 +51,9 @@ flowchart LR
 3. 提取本轮正文和附件；附件写入本地目录，元数据入主库。
 4. 任务写入 SQLite 队列，按原邮件会话续接或创建 OpenCode 会话。
 5. 结果持久化后构造带签名的回复邮件；需要附件时先保存发送副本。
-6. SMTP 投递失败会按退避策略重试；所有结果在日志和控制台可查。
+6. SMTP 投递失败会按退避策略重试；按任务编号在控制台和日志中查处理阶段、投递结果及错误码。
+
+面板与控制台操作记入本机日志。离线时，控制台会提示待补记数量；运行飞笺后，用原浏览器重新打开同一页面。日志可能包含邮件地址、主题和答复摘要，请妥善保管。
 
 
 

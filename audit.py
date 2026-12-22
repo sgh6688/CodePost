@@ -59,10 +59,17 @@ def init(db):
     )
 
 
-def log(folder, area, detail, level="INFO"):
+def log(folder, area, detail, level="INFO", *, event_id=None):
+    import re
+    detail = re.sub(r'[\x00-\x1f\x7f]+',' ',str(detail))[:1024]
     # Only application-owned strings go here, never protocol responses or message content.
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:
         init(db)
+        if event_id:
+            db.execute('CREATE TABLE IF NOT EXISTS console_events(id INTEGER PRIMARY KEY, event TEXT UNIQUE)')
+            if not db.execute('INSERT OR IGNORE INTO console_events(event) VALUES(?)',(event_id,)).rowcount:
+                return
+            db.execute('DELETE FROM console_events WHERE id <= (SELECT max(id)-5000 FROM console_events)')
         db.execute(
             "INSERT INTO ops VALUES(NULL,strftime('%Y-%m-%d %H:%M:%f','now','localtime'),?,?,?)",
             (area, detail, level),
@@ -95,6 +102,35 @@ PAGE_JOBS = 2000
 PAGE_CHARS = 4_000_000
 
 
+# Only fixed action identifiers and numeric references cross the browser boundary.
+ACTIONS = {
+    'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'失败件',
+    'stats':'统计分析','diag':'运行与诊断','config':'配置变更','today':'今日','7d':'近 7 天',
+    '30d':'近 30 天','all':'全部','bad':'切换仅异常','reset':'重置筛选','disp':'处置筛选',
+    'sender':'发件人筛选','start':'起始日期','end':'结束日期','q':'搜索','intake':'查看流水',
+    'job':'查看任务','expand':'展开轨迹','collapse':'收起轨迹','file':'请求打开附件',
+    'folder':'请求打开所在文件夹','log':'请求打开日志文件','older':'翻页至更早','newer':'翻页至较新',
+    'path':'复制路径','number':'复制任务编号','copied':'复制成功','copyError':'复制失败，检查剪贴板权限',
+    'show':'请求查看口令','hide':'隐藏口令','timeout':'口令自动隐藏','keyError':'口令查看失败，检查本机服务或 Windows 用户',
+    'pageError':'页面执行异常，请刷新或从桌面重新打开','selectCopy':'复制所选内容',
+}
+
+
+def console_event(folder, event):
+    import re
+    if not isinstance(event,list) or len(event)!=4:
+        raise ValueError()
+    uid, at, action, ref = event
+    if not (isinstance(uid,str) and re.fullmatch('[a-f0-9]{32}',uid) and type(at) is int
+            and 0 < at < 4102444800000 and type(ref) is int and 0 <= ref < 2**53
+            and isinstance(action,str) and action in ACTIONS):
+        raise ValueError()
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(at/1000))
+    text = ACTIONS[action] + (f' #{ref}' if ref else '') + ' · 操作时间 ' + stamp
+    level = 'WARN' if action.endswith('Error') else 'INFO'
+    log(folder, '控制台', text, level, event_id=uid)
+
+
 class KeyViewer:
     """Local-only, per-process viewer. No password in URLs, HTML or access logs."""
     def __init__(self, folder):
@@ -108,6 +144,13 @@ class KeyViewer:
             return hmac.digest(secret, f'{job}:{rid}'.encode('utf8'), 'sha256').hex()
         self.ticket = ticket
 
+        event_auth = secrets.token_urlsafe(32)
+        def access(text, level):
+            try:
+                log(folder, '控制台', text, level)
+            except (sqlite3.Error,OSError):
+                pass
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -117,27 +160,47 @@ class KeyViewer:
                 self.connection.settimeout(3)
 
             def do_POST(self):
-                if (self.path != '/' or self.headers.get('Origin') != 'null' or
+                if (self.path not in ('/','/events') or self.headers.get('Origin') != 'null' or
                         self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or
                         self.headers.get_content_type() != 'text/plain'):
                     return self.send_error(403)
                 try:
                     size = int(self.headers.get('Content-Length', '0'))
+                    if self.path == '/events':
+                        if not 1 <= size <= 256:
+                            raise ValueError()
+                        auth, payload = self.rfile.read(size).decode('ascii').split(':',1)
+                        if not secrets.compare_digest(auth,event_auth):
+                            raise ValueError()
+                        try:
+                            console_event(folder,json.loads(payload))
+                        except (sqlite3.Error,OSError):
+                            return self.send_error(503)
+                        self.send_response(204)
+                        self.send_header('Access-Control-Allow-Origin','null')
+                        self.send_header('Cache-Control','no-store')
+                        self.end_headers()
+                        return
                     if not 1 <= size <= 100:
                         raise ValueError()
                     auth, job = self.rfile.read(size).decode('ascii').split(':')
                     if len(auth)!=64 or not job.isdecimal() or len(job)>18:
                         raise ValueError()
-                except ValueError:
+                except (ValueError,OverflowError):
+                    access('本机请求被拒绝 · 无效票据或事件格式', 'WARN')
                     return self.send_error(403)
                 try:
                     with closing(sqlite3.connect((folder/'queue.db').as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
                         row = db.execute('SELECT h.protected,j.rid FROM crypto_history h JOIN jobs j ON j.rowid=h.job WHERE h.job=?', (int(job),)).fetchone()
                     if not row or not row[0] or not secrets.compare_digest(auth, ticket(job, row[1])):
+                        access('查看口令被拒绝 · 记录或票据不匹配','WARN')
                         return self.send_error(403)
                     value = sealed.reveal(row[0]).encode('utf8')
-                except (OSError, ValueError, sqlite3.Error):
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    from checks import reason
+                    access(f'#{job} 口令读取失败 · '+reason(exc),'ERROR')
                     return self.send_error(403)
+                access(f'#{job} 本机口令读取成功','INFO')
                 self.send_response(200)
                 self.send_header('Content-Type','text/plain; charset=utf-8')
                 self.send_header('Access-Control-Allow-Origin','null')
@@ -149,7 +212,7 @@ class KeyViewer:
 
         self.server = HTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.server.server_port
-        self.info = dict(port=self.port)
+        self.info = dict(port=self.port, events=event_auth)
         self.thread = Thread(target=self.server.serve_forever, args=(.1,), daemon=True)
 
     def __enter__(self):

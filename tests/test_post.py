@@ -621,6 +621,25 @@ class Tests(unittest.TestCase):
         self.assertIsNone(p.admit(out[0], C))
         self.assertIn("收件箱已验证", str(events))
 
+    def test_operation_trace(self):
+        from unittest.mock import patch
+        import smtplib, checks
+        events = []
+        def emit(*args): events.append(args)
+        with closing(p.open_db(':memory:')) as db:
+            with patch('post.inbox',side_effect=TimeoutError('private-error')):
+                with self.assertRaises(TimeoutError): p.poll(db,C,'private-pw',emit)
+            p.enqueue(db,mail(),C,emit,meta={'uid':43})
+            def refuse(msg):
+                try: raise smtplib.SMTPAuthenticationError(535,b'private-error')
+                except Exception: raise p.NotSent() from None
+            p.step(db,C,lambda:'sid',lambda *_:'口令：private-result',refuse,emit)
+            text = str(events)
+            for word in ('IMAP','TimeoutError','UID 43','入队','取出任务','回信打包','535','重试'):
+                self.assertIn(word,text)
+            self.assertNotIn('private-',text)
+            self.assertIn('errno=13',checks.reason(PermissionError(13,'private-error')))
+
     def test_service_audit(self):
         from unittest.mock import patch
 

@@ -1,3 +1,4 @@
+import sqlite3
 import imaplib
 import smtplib
 import socket
@@ -53,7 +54,19 @@ def reason(e):
         hint = "SMTP 状态 " + str(e.smtp_code)
     elif isinstance(e, p.HttpFailure):
         hint = f"HTTP {e.code}，请检查服务密码或接口版本"
-    return type(e).__name__ + " · " + hint
+    elif isinstance(e, sqlite3.Error):
+        hint = '检查数据库占用、目录写权限和剩余空间'
+    elif isinstance(e, smtplib.SMTPRecipientsRefused):
+        codes = sorted({str(value[0]) for value in e.recipients.values() if value and isinstance(value[0],int)})
+        hint = '收件地址被拒绝 · SMTP ' + ','.join(codes) + '，请检查地址和转发权限'
+    elif isinstance(e, OSError):
+        hint = '检查文件占用、目录权限、磁盘空间或网络状态'
+    codes = []
+    for name in ('errno','winerror','smtp_code','sqlite_errorcode','verify_code'):
+        value = getattr(e,name,None)
+        if type(value) is int:
+            codes.append(f'{name}={value}')
+    return ' · '.join([type(e).__name__, *codes, hint])
 
 
 def run(c, pw, token, emit):
@@ -97,6 +110,7 @@ def loopback(c, pw, emit):
     for i in range(7):
         if i:
             time.sleep(5)
+        emit('回环', f'IMAP 验收 · 第 {i+1} 轮', 'INFO')
         with p.inbox(c, pw) as box:
             code, data = box.uid("SEARCH", None, "HEADER", "Subject", tag)
             if code != "OK":

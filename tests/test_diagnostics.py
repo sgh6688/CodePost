@@ -200,6 +200,8 @@ class Diagnostics(unittest.TestCase):
     def test_smtp_uncertain(self):
         self.smtp.side_effect = OSError('private')
         logs = self.check([ME])
+        self.assertIn('OSError', logs)
+        self.assertIn('开始提交', logs)
         self.assertIn('未知', logs)
         self.assertNotIn('private', logs)
         self.smtp.assert_called_once()

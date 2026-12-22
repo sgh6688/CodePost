@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 import post
+from checks import reason
 
 _PREFIX = 'CodePost-Diag-'
 _HEADER = 'X-CodePost-Diagnostic'
@@ -111,6 +112,7 @@ def _wait(c, pw, pending, emit, cancel, stage='', verified=None):
     for i in range(1 if verified else _ROUNDS):
         if not pending or cancel.is_set() or (i and cancel.wait(5)):
             return
+        emit(area,f'{stage} IMAP 查询 · 第 {i+1} 轮 · 待验 {len(pending)} 封','INFO')
         with post.inbox(c, pw) as box:
             for target, sent in list(pending.items()):
                 if cancel.is_set():
@@ -122,10 +124,12 @@ def _wait(c, pw, pending, emit, cancel, stage='', verified=None):
                 for uid in data[0].split():
                     if cancel.is_set():
                         return
+                    emit(area, f'读取候选邮件 UID {int(uid)}','INFO')
                     m = post.fetch(box, uid)
                     try:
                         matched = m and _matches(c, sent, m, stage)
-                    except (ValueError, LookupError, TypeError, AttributeError):
+                    except (ValueError, LookupError, TypeError, AttributeError) as exc:
+                        emit(area, f'候选邮件无法核验 · {type(exc).__name__}', 'WARN')
                         continue
                     if matched:
                         if stage:
@@ -144,6 +148,7 @@ def _chain(c, pw, service_factory, emit, cancel):
     question = _message(c, me)
     question.replace_header('Subject', c['key'] + ' ' + question['Subject'])
     question.set_content(post.sign(_PROMPT))
+    emit('全链路','开始提交测试提问','INFO')
     post.smtp(c, pw, question)
     emit('全链路', '测试提问已提交，等待收件', 'INFO')
     got = _wait(c, pw, {me: question}, emit, cancel, '提问')
@@ -156,6 +161,7 @@ def _chain(c, pw, service_factory, emit, cancel):
         service.check(lambda step: emit('全链路', step, 'INFO'))
         if cancel.is_set():
             return
+        emit('全链路','创建独立测试会话','INFO')
         sid = service.create()
         if cancel.is_set():
             return
@@ -170,6 +176,7 @@ def _chain(c, pw, service_factory, emit, cancel):
                             rid=make_msgid(domain=me.split('@')[1]),
                             subject=c['key'] + ' ' + _PREFIX + secrets.token_hex(16)))
     reply[_HEADER] = '1'
+    emit('全链路','开始提交测试回信','INFO')
     post.smtp(c, pw, reply)
     emit('全链路', '回信已提交，等待收件', 'INFO')
     if _wait(c, pw, {me: reply}, emit, cancel, '回信'):
@@ -194,10 +201,9 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
     if full:
         try:
             _chain(c, pw, service_factory, emit, cancel)
-        except post.NotSent:
-            emit('全链路', '邮件未发出，请检查 SMTP 配置和权限', 'ERROR')
+        except post.NotSent as exc:
+            emit('全链路', '邮件未发出，请检查 SMTP 配置和权限 · '+reason(exc), 'ERROR')
         except Exception as exc:
-            from checks import reason
             emit('全链路', '诊断中断 · '+reason(exc)+' · 执行状态未知，请核对收件箱和会话，不自动重试', 'WARN')
         return
 
@@ -212,11 +218,12 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
             return
         sent = _message(c, target)
         try:
+            emit('通信', target+' · SMTP 开始提交测试信','INFO')
             post.smtp(c, pw, sent)
-        except post.NotSent:
-            emit('通信', target + ' · 未发出，请检查 SMTP 配置和权限', 'ERROR')
-        except Exception:
-            emit('通信', target + ' · SMTP 提交状态未知，不自动重发', 'WARN')
+        except post.NotSent as exc:
+            emit('通信', target + ' · 未发出，请检查 SMTP 配置和权限 · '+reason(exc), 'ERROR')
+        except Exception as exc:
+            emit('通信', target + ' · SMTP 提交状态未知，不自动重发 · '+reason(exc), 'WARN')
         else:
             if target == c['account']:
                 pending[target]=sent
@@ -226,12 +233,12 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
                     with _store(store) as db:
                         db.execute('INSERT OR REPLACE INTO probes VALUES(?,?,?,?,?)',
                                    (_scope(c),target,str(sent['Subject']),str(sent['Message-ID']),time.time()))
-                except sqlite3.Error:
-                    emit('通信',target+' · SMTP 已接收，但无法保存本次编号，请人工核对，不自动重发','ERROR')
+                except sqlite3.Error as exc:
+                    emit('通信',target+' · SMTP 已接收，但无法保存本次编号，请人工核对，不自动重发 · '+reason(exc),'ERROR')
                 else:
                     emit('通信',target+' · SMTP 已接收，请在对方回复后点击「校验回复」','INFO')
     try:
         _wait(c, pw, pending, emit, cancel)
-    except Exception:
+    except Exception as exc:
         for target in pending:
-            emit('通信', target + ' · 收件待确认，请检查 IMAP', 'WARN')
+            emit('通信', target + ' · 收件待确认，请检查 IMAP · '+reason(exc), 'WARN')

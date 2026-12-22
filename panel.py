@@ -171,9 +171,54 @@ let bad=false,focusFlow='',focusTasks='';
 const el=(parent,tag,text,cl='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cl;parent.appendChild(n);return n};
 const msText=ms=>ms==null?'—':ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':(ms/60000).toFixed(1)+' 分钟';
 const svgEl=(tag,attrs={})=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n};
-function copyText(btn,text){
-  const done=()=>{const old=btn.textContent;btn.textContent='已复制';setTimeout(()=>{btn.textContent=old},1200)};
-  const fallback=()=>{const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();if(ok)done();else{btn.textContent='复制失败，请手动复制';setTimeout(()=>btn.textContent='复制路径',1800)}};
+// Persist only a bounded queue of action codes. Never capture DOM text, paths, or field values.
+const pendingKey='CodePost.events.v1:'+location.pathname;
+let sending=false, pending=[], storageOK=true;
+try{const saved=JSON.parse(localStorage.getItem(pendingKey)||'[]');if(Array.isArray(saved))pending=saved.slice(-500)}catch{storageOK=false}
+function queueStatus(){
+  const label=$('eventState');if(!label)return;
+  label.textContent=pending.length?` · ${pending.length} 条操作待补记${storageOK?'':'（仅本页暂存）'}`:'';
+}
+function saveEvents(){
+  try{localStorage.setItem(pendingKey,JSON.stringify(pending));storageOK=true}catch{storageOK=false}
+  queueStatus();
+}
+async function flushEvents(){
+  if(sending||!DATA.viewer||!pending.length)return;
+  sending=true;
+  try{
+    while(pending.length){
+      const event=pending[0];
+      const result=await fetch(`http://127.0.0.1:${DATA.viewer.port}/events`,{
+        method:'POST',credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',cache:'no-store',
+        keepalive:true,body:DATA.viewer.events+':'+JSON.stringify(event),signal:AbortSignal.timeout(5000)});
+      if(!result.ok)break;
+      if(pending[0]===event)pending.shift();saveEvents();
+    }
+  }catch{}finally{sending=false}
+}
+function auditAction(action,ref=0){
+  const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+  pending.push([id,Date.now(),action,Number(ref)||0]);if(pending.length>500)pending.shift();
+  saveEvents();flushEvents();
+}
+if(full){
+  const state=el($('stamp'),'span','');state.id='eventState';
+  auditAction('open');
+  window.addEventListener('pagehide',()=>auditAction('exit'));
+  window.addEventListener('online',flushEvents);
+  window.addEventListener('error',()=>auditAction('pageError'));
+  window.addEventListener('unhandledrejection',()=>auditAction('pageError'));
+  document.addEventListener('copy',()=>auditAction('selectCopy'));
+  document.addEventListener('click',e=>{
+    const summary=e.target.closest('summary');
+    if(summary)auditAction(summary.parentElement.open?'collapse':'expand',summary.closest('[data-ref]')?.dataset.ref);
+  },true);
+}
+function copyText(btn,text,kind,ref){
+  auditAction(kind,ref);
+  const done=()=>{auditAction('copied',ref);const old=btn.textContent;btn.textContent='已复制';setTimeout(()=>{btn.textContent=old},1200)};
+  const fallback=()=>{const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();if(ok)done();else{auditAction('copyError',ref);btn.textContent='复制失败，请手动复制';setTimeout(()=>btn.textContent=kind==='number'?'复制任务编号':'复制路径',1800)}};
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,fallback)}else fallback();
 }
 function bytesText(n){n=Number(n||0);return n<1024?n+' 字节':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB'}
@@ -208,7 +253,7 @@ function renderStats(container){
   container.replaceChildren();
   const head=el(container,'div','','stats-head');
   const sw=el(head,'div','','scope-switch');
-  for(const k of SCOPE_ORDER){const b=el(sw,'button',SCOPE[k]);b.className=scope===k?'active':'';b.onclick=()=>{scope=k;renderStats(container)}}
+  for(const k of SCOPE_ORDER){const b=el(sw,'button',SCOPE[k]);b.className=scope===k?'active':'';b.onclick=()=>{auditAction(k);scope=k;renderStats(container)}}
   const s=(stats.scopes||{})[scope]||{};
   const cards=el(container,'div','','stats-cards');
   for(const [label,val,sub] of [['收件',s.total??0,''],['已建任务',s.tasks??0,'不含安全拦截'],['已回复',s.replied??0,'成功率 '+(s.reply_rate??0)+'%'],['安全拦截',s.blocked??0,'占比 '+(s.blocked_rate??0)+'%'],['限流',s.limited??0,''],['异常 / 待核实',s.abnormal??0,'平均耗时 '+msText(s.avg_ms)]]){
@@ -234,6 +279,7 @@ window.addEventListener('scroll',()=>{
     document.body.style.minHeight=(scrollY+innerHeight)+'px';
 },{passive:true});
 function switchTab(next){
+  auditAction(next);
   if(next===mode)return;
   const y=window.scrollY, shell=document.querySelector('.shell');
   // Short views must not collapse the viewport below the sticky navigation.
@@ -299,9 +345,9 @@ function attachmentCard(parent,a){
   el(loc,'code',a.path||'（未记录存储路径）','att-path');
   const actions=el(card,'div','','att-actions');
   if(a.available&&a.url){
-    const open=el(actions,'a','打开文件','btn small');open.href=a.url;open.target='_blank';open.rel='noopener';
-    if(a.folder_url){const folder=el(actions,'a','打开所在文件夹','btn small');folder.href=a.folder_url;folder.target='_blank';folder.rel='noopener'}
-    const copy=el(actions,'button','复制路径','btn small ghost');copy.onclick=()=>copyText(copy,a.path||'');
+    const open=el(actions,'a','打开文件','btn small');open.onclick=()=>auditAction('file',a.job);open.href=a.url;open.target='_blank';open.rel='noopener';
+    if(a.folder_url){const folder=el(actions,'a','打开所在文件夹','btn small');folder.onclick=()=>auditAction('folder',a.job);folder.href=a.folder_url;folder.target='_blank';folder.rel='noopener'}
+    const copy=el(actions,'button','复制路径','btn small ghost');copy.onclick=()=>copyText(copy,a.path||'','path',a.job);
   }else{
     el(actions,'span','文件已迁移或清除','empty-small');
   }
@@ -323,19 +369,21 @@ function cryptoDetail(parent,c){
   const value=el(row,'code','','key-text');let timer;
   function hide(){clearTimeout(timer);value.textContent='';btn.textContent='查看口令'}
   btn.onclick=async()=>{
-    if(timer){timer=null;hide();return}
+    if(timer){auditAction('hide',c.job);timer=null;hide();return}
+    auditAction('show',c.job);
     btn.disabled=true;
     try{
       const r=await fetch(`http://127.0.0.1:${DATA.viewer.port}/`,{method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',body:c.ticket+':'+c.job,signal:AbortSignal.timeout(5000)});
       if(!r.ok)throw Error();
       value.textContent=await r.text();btn.textContent='隐藏口令';
-      timer=setTimeout(()=>{timer=null;hide()},30000);
-    }catch{value.textContent='请用原 Windows 用户从飞笺重新打开控制台。'}
+      timer=setTimeout(()=>{if(btn.isConnected)auditAction('timeout',c.job);timer=null;hide()},30000);
+    }catch{auditAction('keyError',c.job);value.textContent='请用原 Windows 用户从飞笺重新打开控制台。'}
     finally{btn.disabled=false}
   };
 }
 function renderIntakeDetail(parent,i){
   parent.replaceChildren();
+  parent.dataset.ref=i.id;
   const head=el(parent,'div','','detail-head');
   el(head,'h2',i.subject||'（无主题）');
   el(head,'span','#流水 '+i.id+' · '+(i.disposition||'处理中'),'tag '+(i.disposition==='安全拦截'?'blocked':i.disposition==='限流'?'limited':'task'));
@@ -362,7 +410,7 @@ function renderTaskDetail(parent,j,group){
   const head=el(parent,'div','','detail-head');el(head,'h2',j.subject||'（无主题）');
   el(head,'small',`${[...new Set(group.map(m=>m.owner))].join("、")} → ${j.account} · ${j.sid||'未建立会话'} · 本页 ${group.length} 轮`,'sub');
   for(const m of group.slice().reverse()){
-    const s=el(parent,'section','','detail');
+    const s=el(parent,'section','','detail');s.dataset.ref=m.id;
     const h=el(s,'div','','item-head');
     el(h,'b',`#${m.id} · 本轮发件人：${m.owner} · ${m.received||'时间未记录'}`);
     const badTurn=['处理失败','处理未知'].includes(m.state)||['投递失败','投递未知'].includes(m.delivery);
@@ -392,10 +440,10 @@ function renderScope(){
   else text='统计基于完整快照，可切换时间范围';
   el(s,'span',text);
   if(mode==='diag'&&DATA.log_url){
-    const link=el(s,'a','打开日志文件','pager-link');link.href=DATA.log_url;link.target='_blank';link.rel='noopener';
+    const link=el(s,'a','打开日志文件','pager-link');link.onclick=()=>auditAction('log');link.href=DATA.log_url;link.target='_blank';link.rel='noopener';
   }
   if(mode!=='tasks'&&mode!=='flow')return;
-  for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.href=url+(mode==='flow'?'':'#'+mode)}
+  for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+(mode==='flow'?'':'#'+mode)}
 }
 function activeTab(){
   for(const k of TABS)$('t-'+k).className='tab'+(k===mode?' active':'');
@@ -442,7 +490,7 @@ function render(){
       const box=el(logs,'section','','failure detail');
       el(box,'b',`#${f.id} · ${f.subject||'（无主题）'}`);
       metaGrid(box,[['收件时间',f.received],['原发件人',f.owner],['通道邮箱',f.account],['处理结果',f.state],['投递失败次数',f.attempt]]);
-      const copy=el(box,'button','复制任务编号','btn small');copy.onclick=()=>copyText(copy,String(f.id));
+      const copy=el(box,'button','复制任务编号','btn small');copy.onclick=()=>copyText(copy,String(f.id),'number',f.id);
     }
     return;
   }
@@ -459,7 +507,7 @@ function render(){
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
       const t=el(h,'span',i.disposition||'处理中','tag '+(i.disposition==='安全拦截'?'blocked':i.disposition==='限流'?'limited':'task'));
       const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.delivery||i.reply||'未回复');
-      b.onclick=()=>{focusFlow=String(i.id);render()};
+      b.onclick=()=>{auditAction('intake',i.id);focusFlow=String(i.id);render()};
     }
     const pick=items.find(x=>String(x.id)===focusFlow)||items[0];renderIntakeDetail(view,pick);
     return;
@@ -474,7 +522,7 @@ function render(){
       const h=el(b,'div','','item-head');el(h,'b',g[g.length-1].subject||'（无主题）');
       if(g.some(x=>x.retryable))el(h,'span','可重投','tag blocked');
       const m=el(b,'div','','item-meta');el(m,'span',[...new Set(g.map(x=>x.owner))].join('、')||'—');el(m,'span',`${j.received||'历史记录'} · ${g.length} 轮`);
-      b.onclick=()=>{focusTasks=id;render()};
+      b.onclick=()=>{auditAction('job',j.id);focusTasks=id;render()};
     }
     renderTaskDetail(view,groups.get(focusTasks)[0],groups.get(focusTasks));
     return;
@@ -487,8 +535,14 @@ function bindFilters(){
 }
 for(const tab of TABS)$('t-'+tab).onclick=()=>switchTab(tab);
 let timer;for(const k of ['disp','sender','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(render,150)});
-$('bad').onclick=()=>{bad=!bad;render()};
-$('reset').onclick=()=>{for(const k of ['disp','sender','q','start','end'])$(k).value='';bad=false;render()};
+for(const k of ['disp','sender','start','end'])$(k).addEventListener('change',()=>auditAction(k));
+let searchPending;
+function recordSearch(){if(searchPending){clearTimeout(searchPending);searchPending=null;auditAction('q')}}
+$('q').addEventListener('input',()=>{clearTimeout(searchPending);searchPending=setTimeout(recordSearch,150)});
+$('q').addEventListener('change',recordSearch);
+window.addEventListener('pagehide',recordSearch);
+$('bad').onclick=()=>{auditAction('bad');bad=!bad;render()};
+$('reset').onclick=()=>{auditAction('reset');for(const k of ['disp','sender','q','start','end'])$(k).value='';bad=false;render()};
 if(!full){
   $('nav').parentElement.hidden=true;$('filters').hidden=true;$('grid').hidden=true;$('homeStats').hidden=true;$('statsView').hidden=false;
   $('pageTitle').textContent='统计分析';
@@ -499,6 +553,6 @@ if(!full){
   for(const i of intakes.slice(0,30)){const row=el(box,'div','','preview-row');el(row,'time',i.stamp||'—');el(row,'span',`#流水 ${i.id} · ${i.owner||''} · ${i.subject||'（无主题）'} · ${i.disposition||''}`)}
   if(!intakes.length)el(logs,'div','暂无收件流水','empty-small');
 }else{
-  bindFilters();render();
+  bindFilters();render();auditAction(mode);
 }
 </script></body></html>"""

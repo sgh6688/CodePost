@@ -87,6 +87,48 @@ class Console(unittest.TestCase):
 
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'),
                          'requires Playwright Chromium')
+    def test_console_action_log(self):
+        import os, http.client
+        from playwright.sync_api import sync_playwright
+        with audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page = browser.new_page()
+            url = audit.publish_console(self.home,viewer).as_uri()
+            page.goto(url)
+            page.click('#t-tasks')
+            page.locator('aside button').first.click()
+            page.fill('#q','private-search-data')
+            page.wait_for_timeout(500)
+            self.assertIn('搜索',audit.log_path(self.home).read_text(encoding='utf8'))
+            page.click('#reset')
+            page.click('#t-stats')
+            page.locator('.scope-switch button').last.click()
+            page.wait_for_timeout(500)
+            path = audit.log_path(self.home)
+            log = path.read_text(encoding='utf8') if path.exists() else ''
+            for label in ('会话任务','查看任务','搜索','重置','统计分析','全部'):
+                self.assertIn(label,log)
+            self.assertNotIn('private-search-data',log)
+            page.context.set_offline(True)
+            page.click('#t-config')
+            page.wait_for_timeout(200)
+            page.context.set_offline(False)
+            page.reload()
+            page.wait_for_timeout(600)
+            self.assertIn('配置变更',path.read_text(encoding='utf8'))
+            event = ['a'*32, 1800000000000, 'job', 1234567]
+            audit.console_event(self.home,event)
+            audit.console_event(self.home,event)
+            self.assertEqual(path.read_text(encoding='utf8').count('#1234567'),1)
+            conn = http.client.HTTPConnection('127.0.0.1', viewer.port, timeout=3)
+            try:
+                conn.request('POST','/events',body='untrusted',headers={'Origin':'null','Content-Type':'text/plain'})
+                self.assertEqual(conn.getresponse().status,403)
+            finally:
+                conn.close()
+            browser.close()
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
     def test_offline_search_and_original(self):
         import os
         from playwright.sync_api import sync_playwright, expect
