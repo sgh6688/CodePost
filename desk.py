@@ -568,6 +568,8 @@ def gui():
     style.configure('TEntry',fieldbackground='#ffffff',bordercolor='#c8d6e4',padding=4)
     for kind in ('TLabel','TEntry','TButton','TCombobox','TLabelframe.Label'):
         style.configure(kind,font=normal)
+    style.configure('Header.TButton', padding=(6,2), font=(face,9), foreground='#3f5c73', background='#ffffff', bordercolor='#c8d6e4')
+    style.map('Header.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     logo = tk.PhotoImage(file=str(icon.with_suffix('.png')))
     if os.name=='nt':
         root.iconbitmap(default=str(icon))
@@ -732,7 +734,6 @@ def gui():
     header.pack(fill='x')
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
-    ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
     def changelog():
         from tkinter.scrolledtext import ScrolledText
         try:
@@ -751,9 +752,13 @@ def gui():
         view.configure(state='disabled')
         record('面板','查看更新日志')
         win.bind('<Destroy>',lambda e: record('面板','关闭更新日志') if e.widget is win else None)
-    ttk.Button(header,text='隐私模式',command=toggle_privacy).pack(side='right')
-    ttk.Button(header,text='更新日志',command=changelog).pack(side='right',padx=6)
+    tools = ttk.Frame(header)
+    tools.pack(side='right')
+    ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
+    ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
     ttk.Label(header,text='  2.1.0',foreground='#597489').pack(side='left')
+    ttk.Label(base,text='很惭愧，只做了一点微小的工作',foreground='#086e82',
+              font=(face,15,'bold italic'),anchor='center').pack(fill='x',pady=(3,0))
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
