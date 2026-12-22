@@ -92,8 +92,10 @@ def init(db):
 def log(folder, area, detail, level="INFO", *, event_id=None):
     detail = re.sub(r'[\x00-\x1f\x7f]+',' ',str(detail))[:1024]
     if level in ('WARN', 'ERROR'):
-        hint = diagnostic_row('', '', area, detail, level).get('hint')
-        if hint and hint not in detail:
+        row = diagnostic_row('', '', area, detail, level)
+        hint = row.get('hint')
+        # Health transitions use exact labels. Enrich typed errors only.
+        if row.get('error_type') and hint and hint not in detail:
             detail += ' · ' + hint
     # Only application-owned strings go here, never protocol responses or message content.
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:

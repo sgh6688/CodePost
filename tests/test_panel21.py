@@ -98,7 +98,10 @@ class Panel21(unittest.TestCase):
         p.click('#reset')
         p.fill('#q', '私有主题')
         self.expect(p.locator('#list .item')).to_have_count(2)
-        p.locator('details summary').first.click()
+        diagnosis = detail.locator('.incident details').first
+        self.assertFalse(diagnosis.evaluate('e=>e.open'))
+        diagnosis.locator('summary').click()
+        self.assertTrue(diagnosis.evaluate('e=>e.open'))
         p.focus('#q')
         p.context.set_offline(True)
         self.expect(p.locator('#sync')).to_contain_text('重连', timeout=8000)
@@ -109,7 +112,8 @@ class Panel21(unittest.TestCase):
         self.expect(p.locator('#sync')).to_contain_text('新增 1 条', timeout=8000)
         self.assertEqual(p.locator('#list .item').count(), 3)
         self.assertEqual(detail.get_attribute('data-ref'), '1')
-        self.assertFalse(p.locator('details').first.evaluate('e=>e.open'))
+        self.assertTrue(diagnosis.evaluate('e=>e.open'))
+        self.assertFalse(detail.locator('.mail-ids').evaluate('e=>e.open'))
         self.assertEqual(p.evaluate('document.activeElement.id'), 'q')
         self.assertIn('执行失败', detail.inner_text())
 
