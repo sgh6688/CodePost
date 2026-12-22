@@ -51,6 +51,19 @@ class Retry(unittest.TestCase):
             self.assertIn('清理主库',self.retry(anchor=1)['error'])
         self.inbox.assert_not_called()
 
+    def test_retry_connection_failure_is_actionable(self):
+        self.lost()
+        self.inbox.side_effect = TimeoutError(60, 'SECRET')
+        msg = self.retry()['error']
+        self.assertIn('TimeoutError', msg)
+        self.assertIn('errno=60', msg)
+        self.assertNotIn('SECRET', msg)
+        path = inbox_console.audit.log_path(self.console.folder, 'task')
+        record = path.read_text(encoding='utf8')
+        for word in ('流水 #2', '连接原邮箱', '超时'):
+            self.assertIn(word, record)
+        self.assertNotIn('SECRET', record)
+
     def test_manual_anchor(self):
         self.lost()
         before = self.db.execute('SELECT * FROM jobs WHERE rowid=2').fetchone()

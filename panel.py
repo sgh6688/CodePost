@@ -166,6 +166,12 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 #sync{overflow-wrap:anywhere;color:var(--muted)}
 #workbench .item{display:block;width:100%;text-align:left;background:white;border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;margin:7px 0;color:var(--ink);overflow-wrap:anywhere}
 #detail,section[data-ref]{scroll-margin-top:150px;min-width:0}
+.recovery{background:#edf6ff;border-left:3px solid #2775bf;border-radius:9px;padding:10px 14px;margin:12px 0;display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;overflow-wrap:anywhere;color:#164e80;font-size:13px}
+.recovery .btn{margin-left:auto}.incident .brief{margin:8px 0;line-height:1.65;overflow-wrap:anywhere}
+.incident details,.mail-ids{margin:10px 0;color:#466076;font-size:13px}.incident summary,.mail-ids summary{cursor:pointer;font-weight:600}
+.incident .comment{min-height:38px;height:42px}.incident .filter-row{gap:6px;flex-wrap:wrap}
+#detail .meta{grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr));gap:9px 14px;margin:10px 0}
+.incident .btn.recover{background:#175eaa;color:white;border-color:#175eaa;order:-1}.incident .btn.recover:disabled{opacity:.55}
 .incident{margin:16px 0;padding:14px;background:#fffbf1;border-radius:12px}
 .comment{display:block;width:100%;margin:12px 0;padding:10px;resize:vertical;border:1px solid var(--line);border-radius:8px;font:inherit}
 .incident pre{background:transparent;padding:4px}
@@ -546,12 +552,12 @@ function why(i){
   return p.join('；');
 }
 function timeline(parent,i,j){
-  const d=el(parent,'details');d.open=!j;el(d,'summary','处理轨迹与邮件标识 · 收件流水事件');
+  const d=el(parent,'details');el(d,'summary','处理轨迹与邮件标识 · 收件流水事件');
   const job=j?.id||i?.job;
   const history=[...ievents.filter(e=>i&&e.intake===i.id),...(hit&&hit.job===j?hit.events:events).filter(e=>job&&e.job===job)];
   for(const r of i?.diagnostics||j?.diagnostics||[]){
     const stage=r.outcome==='运行中'?'后台心跳（非工具活动）':r.stage;
-    const detail=[r.outcome,r.error_type].filter(Boolean).join(' · ');
+    const detail=[r.outcome,r.error_type,r.hint].filter(Boolean).join(' · ');
     history.push({stamp:r.time,stage,detail});
   }
   if(i?.stamp)history.push({stamp:i.stamp,stage:'收件',detail:i.disposition,seq:-1});
@@ -619,7 +625,42 @@ function cryptoDetail(parent,c){
     finally{btn.disabled=false}
   };
 }
+function recoveryInfo(parent,i){
+  const r=i.recovery;if(!r)return;
+  if(r.next_job&&accepted.has(i.id)){messages.delete(i.id);accepted.delete(i.id)}
+  const box=el(parent,'div','','recovery');
+  if(r.source){
+    el(box,'b',`重排自流水 #${r.source} · 原任务 #${r.source_job}`);
+    if(intakes.some(x=>x.id===r.source))el(box,'button',`查看原流水 #${r.source}`,'btn small').onclick=()=>{rememberView();showFlow('',r.source)};
+  }
+  if(r.next_job){
+    el(box,'b',`已重新排队 · 新任务 #${r.next_job}`);
+    el(box,'span',`流水 #${r.next_intake} · 执行：${r.next_state} · 投递：${r.next_delivery||'尚未投递'}`);
+    if(jobs.some(j=>j.id===r.next_job))el(box,'button',`查看新任务 #${r.next_job}`,'btn small').onclick=()=>openJob(r.next_job);
+  }
+  if(r.resends){
+    el(box,'b',`重投已有结果 · 原任务 #${i.job}`);
+    el(box,'span',`人工请求 ${r.resends} 次 · 最近 ${r.resent_at} · ${i.delivery} · 不重新执行`);
+  }
+}
+function failureBrief(i){
+  const x=i.exception,rows=i.diagnostics||[];
+  if(i.disposition==='安全拦截')return '命中安全策略 '+(i.code||'')+'，请核对下方规则和命中片段。';
+  if(i.recovery?.next_job)return '原追问未执行，原记录保留。后续进度以新任务为准。';
+  if(i.delivery==='投递未知')return '投递结果未知，可能已经发出。请核对 SMTP 记录，不自动重发。';
+  if(x?.code?.startsWith('timeout'))return `执行超时 · 已耗时 ${x.elapsed} 秒 / 时限 ${x.minutes} 分钟。请先核对会话与产物。`;
+  if(i.attachment_issues?.length)return i.attachment_issues.map(a=>`第 ${a.position} 项附件：${a.reason}`).join('；');
+  const delivery=['投递失败','投递未知'].includes(i.delivery)||(i.delivery==='待投递'&&i.attempt>0);
+  const r=rows.find(r=>r.error_type && (delivery?['SMTP','投递','加密'].includes(r.stage):!['SMTP','投递'].includes(r.stage)));
+  if(r){
+    const codes=Object.entries(r.context||{}).filter(([k,v])=>k!=='uid'&&Number.isFinite(v)).map(([k,v])=>k+'='+v);
+    return [r.stage,r.error_type,...codes,r.hint,delivery&&i.delivery==='投递未知'?'先核对 SMTP 记录，不自动重发':''].filter(Boolean).join(' · ');
+  }
+  if(i.state==='未提交'&&/飞笺找不到这封邮件对应的可用会话/.test(i.answer||''))return '未匹配到原会话，本次未调用模型。';
+  return why(i)||guidance(i);
+}
 function guidance(i){
+  if(i.recovery?.next_job)return `请查看新任务 #${i.recovery.next_job}，无需再次提交。`;
   if(i.disposition==='安全拦截')return '请核对安全规则；不得绕过拦截。';
   if(i.state==='等待口令')return i.waiting?'由原发件人回复补口令提示，不重新执行。':'已响应或已失效，请核对后续流水。';
   const notes=(i.categories||[]).map(c=>ISSUE_NOTES[c]).filter(Boolean);
@@ -630,23 +671,27 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.4.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.4.2 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
-    `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 失败次数 ${i.attempt||0}`,
+    `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
   for(const a of i.attachment_issues||[])result.push(`第 ${a.position} 项附件未发送：${a.reason}`);
   for(const r of rows){
     const context=Object.entries(r.context||{}).filter(([k,v])=>k!=='uid'&&Number.isFinite(v)).map(([k,v])=>k+'='+v);
-    result.push([r.time,r.stage,r.level,r.outcome,r.error_type,...context].filter(Boolean).join(' · '));
+    result.push([r.time,r.stage,r.level,r.outcome,r.error_type,...context,r.hint].filter(Boolean).join(' · '));
   }
   return [...result,'建议：'+guidance(i)].join('\n');
 }
 function outcome(parent,i){
   metaGrid(parent,[['收件',i.disposition],['任务执行',i.execution],['回信类型',i.reply_kind],['投递（非已读）',i.delivery||i.reply]]);
+  recoveryInfo(parent,i);
   if(!intakeBad(i)&&!['安全拦截','限流'].includes(i.disposition)&&i.state!=='等待口令')return;
   const box=el(parent,'div','','incident');el(box,'b','异常详情 · '+markLabel[mark(i)]);
-  const text=diagnostic(i);el(box,'pre',text);
-  const copy=el(box,'button','复制异常原因','btn small');copy.onclick=()=>copyText(copy,text,'selectCopy',i.job);
+  const text=diagnostic(i);
+  el(box,'div','问题原因：'+failureBrief(i),'brief');
+  const more=el(box,'details');el(more,'summary','诊断明细与处理建议');el(more,'pre',text);
+  const actions=el(box,'div','','filter-row');
+  const copy=el(actions,'button','复制异常原因','btn small');copy.onclick=()=>copyText(copy,text,'selectCopy',i.job);
   if(i.resolution?.note)el(box,'pre','备注：'+i.resolution.note);
   if(!local||!Number.isSafeInteger(i.id)||i.partial)return;
   if(!live){el(box,'div','等待实时核对后可操作');return}
@@ -658,22 +703,22 @@ function outcome(parent,i){
     b.onclick=()=>submit('resolution',{intake:i.id,status,note:note.value});
   }
   if(i.disposition==='已建任务'&&i.delivery==='投递失败'&&i.result_ready&&(i.state!=='等待口令'||i.waiting)&&['已有答复','未提交','处理失败','等待口令'].includes(i.state)){
-    const b=el(buttons,'button','重发已有结果','btn small');
+    const b=el(actions,'button','重发已有结果','btn small recover');
     b.onclick=()=>{
       if(confirm(`确认重发任务 #${i.job} 已保留的${i.reply_kind||'答复'}？请核对原发件人、主题和投递记录。不会重新调用模型。`))
         submit('recover',{intake:i.id,action:'resend',confirmed:true});
     };
   }
-  if(i.disposition==='已建任务' && i.state==='未提交' && !i.exception && i.delivery==='SMTP已接收' &&
+  if(!i.recovery?.next_job && !accepted.has(i.id) && i.disposition==='已建任务' && i.state==='未提交' && !i.exception && i.delivery==='SMTP已接收' &&
      /飞笺找不到这封邮件对应的可用会话/.test(i.answer||'')){
-    const retry=el(buttons,'button','重新排队','btn small');
+    const retry=el(actions,'button','重新排队','btn small recover');
     retry.onclick=()=>{
       if(masked||submitting.has(i.id))return;
       submit('recover',{intake:i.id,action:'retry',confirmed:true});
     };
   }
   const hint=el(box,'div',messages.get(i.id)||'标记不改变实际执行或投递状态。','sub');hint.role='status';
-  const lock=value=>{for(const b of buttons.children)b.disabled=value;note.disabled=value};lock(submitting.has(i.id));
+  const lock=value=>{for(const b of box.querySelectorAll('button'))b.disabled=value;note.disabled=value};lock(submitting.has(i.id));
   async function submit(action,data){
     if(submitting.has(i.id)||!live)return;
     submitting.add(i.id);lock(true);hint.textContent='正在核对…';
@@ -681,32 +726,31 @@ function outcome(parent,i){
       const r=await consoleRequest(action,data);
       if(r.ok){
         if(action==='resolution')drafts.delete(i.id);
+        if(data.action==='retry'&&r.job)accepted.add(i.id);
         messages.set(i.id,action==='resolution'?'标记已保存':data.action==='retry'?(r.message||`已重新排队 · 任务 #${r.job}`):'已请求重投，请核对最终投递记录。');
       }else messages.set(i.id,r.error||'未受理，请核对状态。');
     }catch{messages.set(i.id,'未确认受理，请先核对最新记录，勿重复提交。')}
     finally{submitting.delete(i.id);hint.textContent=messages.get(i.id);await refreshFacts();repaint()}
   }
 }
-const drafts=new Map(),messages=new Map(),submitting=new Set();
+const drafts=new Map(),messages=new Map(),submitting=new Set(),accepted=new Set();
 function renderIntakeDetail(parent,i){
   parent.replaceChildren();
   parent.dataset.ref=i.id;
   const head=el(parent,'div','','detail-head');
   el(head,'h2',i.subject||'（无主题）');
   el(head,'span','#流水 '+i.id,'tag task');statusTag(head,i);
-  metaGrid(parent,[
-    ['收件时刻',i.stamp],['发件人',i.owner],['通道收件人',i.account],['Message-ID',i.mid],['IMAP UID',i.uid],['邮箱世代',i.box],
-    ['当前状态',i.status],['处置结果',i.disposition],['规则编号',i.code],['命中片段',i.detail],['是否回复',replyText(i)],['投递状态',intakeDelivery(i)||'—'],['投递次数',i.attempt==null?'0':i.attempt],
-    ['关联任务',i.job?('#'+i.job):'—'],['会话',i.sid],['回复 Message-ID',i.rid],['回复时间',i.replied]
-  ]);
+  metaGrid(parent,[['收件时刻',i.stamp],['发件人',i.owner],['关联任务',i.job?('#'+i.job):'—'],['回复时间',i.replied]]);
   if(i.job&&jobs.some(j=>j.id===i.job))el(head,'button','定位会话轮次','btn small').onclick=()=>openJob(i.job);
   outcome(parent,i);
   if(i.partial){el(parent,'div','此记录不在当前快照页，请从本机控制台加载完整历史，或翻页查看。','note-warn')}
   if(intakeBad(i)){
-    if(i.job) {const b=el(parent,'button','复制任务编号','btn small');b.onclick=()=>copyText(b,String(i.job),'number',i.job)}
+    if(i.job) {const b=el(head,'button','复制任务编号','btn small');b.onclick=()=>copyText(b,String(i.job),'number',i.job)}
   }
-  if(i.job)cryptoDetail(parent,i.crypto);
-  const bad=why(i);if(bad)el(parent,'div','问题原因：'+bad,'note-warn');
+  if(i.job&&i.crypto)cryptoDetail(parent,i.crypto);
+  const ids=el(parent,'details','','mail-ids');el(ids,'summary','邮件标识与投递明细');
+  metaGrid(ids,[['通道收件人',i.account],['Message-ID',i.mid],['IMAP UID',i.uid],['邮箱世代',i.box],
+    ['会话',i.sid],['回复 Message-ID',i.rid],['是否回复',replyText(i)],['本轮投递失败次数',i.attempt??'—']]);
   if(i.disposition==='安全拦截'){
     const cat=GUARD_CATEGORIES[String(i.code||'').split('-')[0]]||'';
     el(parent,'span','安全策略命中','label');
@@ -772,13 +816,13 @@ function renderTaskDetail(parent,j,group){
     const s=el(parent,'section','','detail');s.dataset.ref=m.id;
     const h=el(s,'div','','item-head');
     el(h,'b',`#${m.id} · 本轮发件人：${m.owner} · ${m.received||'时间未记录'}`);
-    el(h,'span',m.status,'tag '+(m.tone||'task'));
-    el(s,'div',`当前状态：${m.status} · 处理：${m.state} · 投递：${m.delivery} · 回信：${m.delivery==='SMTP已接收'?'已提交 SMTP':m.delivery==='投递未知'?'不确定':'未完成'} · 失败次数 ${m.attempt}`,'empty-small');
+    el(h,'span','当前状态：'+m.status,'tag '+(m.tone||'task'));
+
     copyChat(h,'复制单轮',transcript(m),m.id);
     const flow=intakes.find(i=>i.job===m.id);
     if(flow)el(h,'button','返回原流水','btn small').onclick=()=>{rememberView();showFlow('',flow.id)};
     outcome(s,flow||{...m,job:m.id,id:null});
-    cryptoDetail(s,m.crypto);
+    if(m.crypto)cryptoDetail(s,m.crypto);
     el(s,'span','邮件原文','label');el(s,'pre',m.email_text||m.question||'未提取或未留存正文','question');
     if(m.email_text&&m.email_text.trim()!==(m.question||'').trim()){
       el(s,'span','实际执行的任务正文','label');el(s,'pre',m.question||'未提取或未留存正文');
@@ -1175,6 +1219,9 @@ function render(restoreId){
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
       statusTag(h,i);if(intakeBad(i))el(h,'span',markLabel[mark(i)],'tag');
       const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.disposition==='限流'?('提醒：'+(i.reply||'—')):('投递：'+(intakeDelivery(i)||'—')));
+      if(i.recovery?.next_job)el(m,'b',`已重排 → 任务 #${i.recovery.next_job}`);
+      if(i.recovery?.source)el(m,'b',`来自流水 #${i.recovery.source}`);
+      if(i.recovery?.resends)el(m,'b',`人工重投 ${i.recovery.resends} 次`);
       if(i.disposition==='安全拦截')el(m,'span','命中 '+(i.code||'—'));
       b.onclick=()=>{auditAction('intake',i.id);focusFlow=String(i.id);render()};
     }

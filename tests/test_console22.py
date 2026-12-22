@@ -5,6 +5,7 @@ from unittest.mock import patch
 import test_manual
 import test_panel21
 import audit
+import post
 
 
 class Routes(unittest.TestCase):
@@ -211,6 +212,24 @@ class Browser(unittest.TestCase):
         self.assertLessEqual(max(centers)-min(centers), 1, centers)
         if os.getenv('CP_QUEUE_SHOT'):
             p.locator('#liveQueue').screenshot(path=os.environ['CP_QUEUE_SHOT'])
+
+    def test_requeue_links_survive_reload(self):
+        p = self.page
+        with self.db as db:
+            db.execute("UPDATE jobs SET state='未提交',sid=NULL,result='已收到你的邮件，但本次任务未执行。飞笺找不到这封邮件对应的可用会话。',parent='<original@example.org>' WHERE rowid=1")
+            post.intake_note(db, 1, '人工恢复', '任务 #2 · 原引用未匹配 · 重查原引用')
+            post.intake_note(db, 2, '人工恢复', '重排自流水 #1')
+        p.goto(self.viewer.url + '#flow')
+        self.wait_until('live')
+        p.reload()
+        self.wait_until('live')
+        detail = p.locator('#detail')
+        detail.get_by_role('button',name='查看原流水 #1').click(timeout=2500)
+        self.expect(detail).to_contain_text('已重新排队 · 新任务 #2')
+        self.assertEqual(detail.get_by_text('重新排队',exact=True).count(), 0)
+        self.assertFalse(detail.locator('.mail-ids').evaluate('d=>d.open'))
+        detail.get_by_role('button',name='查看新任务 #2').click()
+        self.expect(detail.locator('section[data-ref="2"]')).to_contain_text('重排自流水 #1')
 
     def test_retry_control(self):
         p = self.page

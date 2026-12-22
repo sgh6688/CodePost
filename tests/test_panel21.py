@@ -68,7 +68,7 @@ class Panel21(unittest.TestCase):
         detail.get_by_text('复制异常原因', exact=True).click()
         self.expect(detail).to_contain_text('已复制')
         copied = p.evaluate('navigator.clipboard.readText()')
-        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.4.1'):
+        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.4.2'):
             self.assertIn(text, copied)
         for text in ('私有主题', '@', '正文内容', 'token', 'hidden'):
             self.assertNotIn(text, copied)
@@ -186,5 +186,7 @@ print(1)
         with patch.object(inbox_console.desk, 'load', return_value=C):
             detail.get_by_text('重发已有结果').evaluate('b=>{b.click();b.click()}')
             self.expect(detail).to_contain_text('待投递')
+            self.expect(detail).to_contain_text('重投已有结果 · 原任务 #2')
+            self.assertNotIn('重发已有结果', detail.inner_text())
         self.assertEqual(requests, [dict(intake=2,action='resend',confirmed=True)])
         self.assertEqual(self.db.execute('SELECT result FROM jobs WHERE rowid=2').fetchone()[0], '原答复')

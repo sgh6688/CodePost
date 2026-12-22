@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import timezone
 import json
 import secrets
+import sqlite3
 import re
 import os
 from threading import Event, Lock
@@ -258,7 +259,16 @@ class Console:
         anchor = data.get('anchor')
         if anchor is not None and (type(anchor) is not int or not 0 < anchor < 2**63):
             raise ValueError()
-        refuse = lambda why: {'error': why}
+        def refuse(why, exc=None):
+            # The caller supplies fixed classifications, never raw IMAP replies.
+            reason = post.reason(exc) if exc is not None else ''
+            detail = f'流水 #{iid} 重新排队失败 · ' + (reason + ' · ' if reason else '') + why
+            try:
+                self.emit('会话', detail, 'WARN')
+            except (OSError, sqlite3.Error):
+                pass  # Logging failure must not obscure the actual refusal.
+            return {'error': why + (' · ' + reason if reason else '')}
+
         if (not row or row['disposition'] != '已建任务' or row['reply'] not in (None, '')
                 or row['state'] != '未提交' or row['delivery'] != 'SMTP已接收'
                 or row['attempt'] != 0 or row['sid'] or row['pending_question'] is not None
@@ -290,16 +300,16 @@ class Console:
             with context as box:
                 try:
                     validity, _ = post.mailbox_ids(box, defer_search=True)
-                except Exception:
-                    return refuse('无法核对原邮箱，未重新排队。')
+                except Exception as exc:
+                    return refuse('无法核对原邮箱，未重新排队。', exc)
                 if (saved != [c['account'], c['imap'], validity] or c['key'] not in row['subject']):
                     return refuse('邮箱世代或主题标记已变化，无法确认原信，未重新排队。')
                 try:
                     original = post.fetch(box, str(row['uid']).encode(), c)
-                except Exception:
-                    return refuse('原信无法只读重取，未重新排队。')
-        except Exception:
-            return refuse('无法只读连接原邮箱，未重新排队。')
+                except Exception as exc:
+                    return refuse('原信无法只读重取，未重新排队。', exc)
+        except Exception as exc:
+            return refuse('无法只读连接原邮箱，未重新排队。', exc)
         if (not original or post.admit(original, c) != row['owner']
                 or post._message_id(original) != row['mid']
                 or str(original['Subject']) != row['subject']):
@@ -400,8 +410,8 @@ class Console:
             post.intake_note(db, created['id'], '人工恢复', f'重排自流水 #{iid}')
             post.intake_note(db, iid, '人工恢复', f'任务 #{job} · 原引用未匹配 · 人工锚点 #{anchor}' if anchor else
                              f'任务 #{job} · 原引用未匹配 · 重查原引用')
-            self.emit('会话', f'流水 {iid} 人工重新排队 · 任务 #{job} · 原流水与任务未改写')
-            return {'ok': True, 'job': job, 'message': '已按原信重新准入并生成新任务；将按正常队列继续，不重发原任务。'}
+            self.emit('会话', f"流水 #{iid} 人工重新排队 · 新流水 #{created['id']} · 新任务 #{job} · 原记录保留")
+            return {'ok': True, 'job': job, 'message': f'已重新排队 · 新任务 #{job}，请查看新任务进度。'}
         finally:
             if 'reserved' in meta:
                 with db:

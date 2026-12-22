@@ -14,6 +14,24 @@ class DesktopPrivacy(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(desk, 'home', self.home))
 
+    def test_specific_failure_hints_survive_redaction(self):
+        for area, text, expected in [
+            ('投递', '#5 回复失败 · 是否回复：否 · 原因：SMTPAuthenticationError · smtp_code=535 · token=SECRET', '认证失败'),
+            ('IMAP', '收信中断 · 阶段：登录 · TimeoutError · errno=60', '超时'),
+            ('OpenCode', '#4 处理异常 · 原因：HttpFailure · code=429', '请求过于频繁'),
+            ('OpenCode', '#7 处理失败 · 原因：模型报告错误 · 将发送失败说明', '模型报告错误'),
+            ('设置', '保存失败 · PermissionError · errno=13', '权限不足'),
+        ]:
+            with self.subTest(area=area):
+                desk.record(area, text, 'ERROR')
+                log = audit.log_path(self.home, audit.log_kind(area,text)).read_text(encoding='utf8')
+                self.assertIn(expected, log)
+                self.assertNotIn('SECRET', log)
+        rows = audit.export_logs(self.home, {})
+        self.assertIn('535', str(rows))
+        self.assertIn('认证失败', str(rows))
+        self.assertNotIn('SECRET', str(rows))
+
     def test_fallback(self):
         with patch.object(audit, 'log', side_effect=sqlite3.OperationalError('SECRET')):
             desk.record('投递', '#1 回复失败 · 是否回复：否 · 原因：TimeoutError · SECRET', 'ERROR')
@@ -68,4 +86,9 @@ class DesktopPrivacy(unittest.TestCase):
             summary = desk.diagnostic_summary('OpenCode', text, 'ERROR')
             self.assertIn(label, summary)
             self.assertNotIn('SECRET', summary)
-        self.assertEqual('异常', desk.diagnostic_summary('OpenCode', '模型错误 · SECRET', 'ERROR'))
+        summary = desk.diagnostic_summary('OpenCode', '模型错误 · SECRET', 'ERROR')
+        self.assertIn('模型报告错误', summary)
+        self.assertNotIn('SECRET', summary)
+        generic = desk.diagnostic_summary('SMTP', 'SECRET', 'ERROR')
+        self.assertIn('未提供', generic)
+        self.assertNotIn('SECRET', generic)

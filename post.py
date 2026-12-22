@@ -502,7 +502,7 @@ def save_attachments(db, job, direction, items, emit=lambda *args: None):
             if direction == 'sent':
                 _attachment_issue(db, emit, job, position, 'save')
             else:
-                emit("附件", f"#{job} 附件保存失败 · 原因：{type(e).__name__}", "WARN")
+                emit("附件", f"#{job} 附件保存失败 · 原因：{reason(e)}", "WARN")
             continue
         content_type = item.get("content_type") or "application/octet-stream"
         rows.append((job, direction, position, filename, content_type, len(data), digest, stored, item.get('origin')))
@@ -1433,12 +1433,12 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     except Exception as e:
         mail_files, issues = [], [f"附件解析失败（{type(e).__name__}）"]
     if issues:
-        reason = (
+        notice_text = (
             "邮件未处理：" + "；".join(issues)
             + f"。请压缩、拆分附件，或在设置中调高「附件上限」（当前 {fmt_mb(limit_bytes)} MB）后重发。"
         )
         with db:
-            db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
+            db.execute("UPDATE jobs SET result=? WHERE rowid=?", (notice_text, jid))
         emit("附件", f"#{jid} 未处理 · 附件异常 {len(issues)} 个", "WARN")
         return
     def stop_processing(reason):
@@ -1523,7 +1523,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         stop_processing('缺少 ZIP 加密组件，请管理员安装 pyzipper 后重发。')
         return
     except Exception as exc:
-        emit('加密', f'#{jid} 处理压缩包失败 · {type(exc).__name__}', 'ERROR')
+        emit('加密', f'#{jid} 处理压缩包失败 · {reason(exc)}', 'ERROR')
         stop_processing('压缩包损坏、格式不支持、路径不安全、超限或原附件缺失，请检查后重发。')
         return
     protected = None
@@ -1553,9 +1553,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     if mail_files:
         saved = save_attachments(db, jid, "received", mail_files, emit)
         if len(saved) != len(mail_files):
-            reason = "邮件未处理：附件保存失败，可能是目录权限或磁盘空间不足，请管理员检查后重发。"
+            notice_text = "邮件未处理：附件保存失败，可能是目录权限或磁盘空间不足，请管理员检查后重发。"
             with db:
-                db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
+                db.execute("UPDATE jobs SET result=? WHERE rowid=?", (notice_text, jid))
             emit("附件", f"#{jid} 未处理 · 附件保存失败", "WARN")
             return
     with db:
@@ -1615,7 +1615,7 @@ def reason(exc):
     # Protocol and wrapper exceptions can contain arbitrary response bodies.
     if isinstance(exc, NotSent):
         exc = exc.__cause__ or exc.__context__ or exc
-    codes = [f'{key}={value}' for key in ('errno', 'winerror', 'smtp_code', 'sqlite_errorcode', 'code')
+    codes = [f'{key}={value}' for key in ('errno', 'winerror', 'smtp_code', 'sqlite_errorcode', 'verify_code', 'code')
              if type(value := getattr(exc, key, None)) is int]
     return ' · '.join([type(exc).__name__, *codes])
 
@@ -1650,8 +1650,8 @@ def _timed_send(db, j, send, message, emit):
                 db.execute("""INSERT INTO delivery_times(job,attempt,started,finished,kind,outcome)
                     SELECT ?,max(?,coalesce(max(attempt),0))+1,?,?,?,? FROM delivery_times WHERE job=?""",
                     (j['rowid'], j['attempt'], started, finished, kind, outcome, j['rowid']))
-        except sqlite3.Error:
-            emit('投递', f"#{j['rowid']} 耗时记录失败", 'WARN')
+        except sqlite3.Error as exc:
+            emit('投递', f"#{j['rowid']} 耗时记录失败 · {reason(exc)} · 不改变原投递状态", 'WARN')
 
 
 def _process(db, c, create, ask, send, emit, j, lane, channel=None):

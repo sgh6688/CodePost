@@ -91,6 +91,10 @@ def init(db):
 
 def log(folder, area, detail, level="INFO", *, event_id=None):
     detail = re.sub(r'[\x00-\x1f\x7f]+',' ',str(detail))[:1024]
+    if level in ('WARN', 'ERROR'):
+        hint = diagnostic_row('', '', area, detail, level).get('hint')
+        if hint and hint not in detail:
+            detail += ' · ' + hint
     # Only application-owned strings go here, never protocol responses or message content.
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:
         init(db)
@@ -123,13 +127,15 @@ OUTCOMES = ('执行超时', '手动终止', '服务曾中断', '模型报告错�
             '收到回答', '处理失败', '处理异常', '开始投递', '回信打包完成', '回复成功', '回复失败',
             '回复状态未知', '未执行', '未回复', '未处理', '轮询完成', '收信中断', '通过', '已停止',
             '成功', '失败', '已保存', '超时', '已取消', '等待补充口令', '已启动')
-ERROR_TYPES = {'TimeoutError', 'ValueError', 'RuntimeError', 'OSError', 'PermissionError', 'FileNotFoundError',
+ERROR_TYPES = {'SSLCertVerificationError', 'BrokenPipeError', 'TimeoutError', 'ValueError', 'RuntimeError', 'OSError', 'PermissionError', 'FileNotFoundError',
                'ConnectionError', 'ConnectionRefusedError', 'ConnectionResetError', 'SSLError', 'gaierror',
                'SMTPAuthenticationError', 'SMTPRecipientsRefused', 'SMTPResponseException', 'SMTPDataError',
                'SMTPServerDisconnected', 'OperationalError', 'IntegrityError', 'HttpFailure', 'NotSent',
                'ServiceExit', 'UIDError', 'ChannelError', 'BadZipFile', 'TimeoutExpired', 'error', 'abort'}
 # Fixed, user-actionable labels for failures whose free-form details must not be logged.
 SAFE_LABELS = tuple((reason, reason.split('，')[0]) for reason in ATTACHMENT_REASONS.values()) + (
+    ('模型报告错误', '模型报告错误'),
+    ('模型错误', '模型报告错误'),
     ('未找到 OpenCode CLI', '未找到 OpenCode CLI'),
     ('所选程序文件不存在或不是绝对路径', 'OpenCode 程序路径无效'),
     ('已选桌面主程序，但未找到随附 CLI', '桌面版缺少随附 CLI'),
@@ -156,6 +162,56 @@ SAFE_LABELS = tuple((reason, reason.split('，')[0]) for reason in ATTACHMENT_RE
     ('附件校验失败', '附件校验失败'),
     ('数据含链接', '数据含链接或重解析点'),
 )
+
+
+def _failure_hint(row):
+    # Only fixed text, never server responses, paths or exception messages.
+    name, ctx = row.get('error_type'), row['context']
+    smtp, http = ctx.get('smtp_code'), ctx.get('code')
+    if not name and row['level'] == 'ERROR' and row['outcome'] == '异常':
+        action = {'SMTP':'核对发信连接、授权及服务器接收记录', 'IMAP':'核对收信连接、授权及轮询进度',
+                  'OpenCode':'核对服务健康与对应会话', '投递':'先核对 SMTP 记录，不要盲目重发'}.get(row['stage'])
+        return '未提供可安全显示的错误类型，请' + (action or '核对同一时间的前后事件')
+    if name == 'SMTPAuthenticationError' or smtp in (530, 534, 535):
+        return 'SMTP 认证失败，请核对发信账号、授权码及 SMTP 服务开关'
+    if name == 'SMTPRecipientsRefused' or smtp in (550, 551, 553, 554):
+        return '邮件被服务器拒绝，请核对收件地址与发信策略'
+    if smtp == 552:
+        return '服务器拒收，请核对邮件大小及邮箱容量'
+    if smtp and 400 <= smtp < 500:
+        return '邮件服务器暂时拒绝，请查看投递状态及后续重试记录'
+    if name == 'HttpFailure':
+        if http == 429:
+            return '请求过于频繁，请核对服务限流与可用额度'
+        if http in (401, 403):
+            return '服务拒绝访问，请核对认证与接口权限'
+        if http and 500 <= http < 600:
+            return '服务端异常，请检查 OpenCode 及上游服务状态'
+        return '接口请求失败，请核对服务地址及接口版本'
+    if name == 'OperationalError' and ctx.get('sqlite_errorcode') in (5, 6):
+        return '数据库忙或被锁定，请检查其他进程占用'
+    if ctx.get('errno') == 28 or ctx.get('winerror') == 112 or ctx.get('sqlite_errorcode') == 13:
+        return '磁盘空间不足，请检查数据盘余量'
+    if name in ('TimeoutError', 'TimeoutExpired'):
+        return '等待超时，请核对网络、服务状态和时限，先确认结果再操作'
+    if name in ('SSLError', 'SSLCertVerificationError'):
+        return 'TLS 验证或握手失败，请核对主机名、证书和系统时间'
+    if name in ('ConnectionResetError', 'SMTPServerDisconnected', 'BrokenPipeError', 'abort'):
+        return '连接中断，请核对网络与服务端记录，不能据此判断是否已提交'
+    if name == 'error' and row['stage'] == 'IMAP':
+        return 'IMAP 请求未通过，请核对当前收信步骤及邮箱服务权限'
+    return {
+        'PermissionError': '权限不足，请检查目录权限和文件占用',
+        'FileNotFoundError': '文件不存在，请核对配置路径或附件是否被移动',
+        'ConnectionRefusedError': '连接被拒绝，请核对服务是否启动及端口设置',
+        'gaierror': '主机名解析失败，请检查服务器地址与 DNS',
+        '模型报告错误': '请查看 OpenCode 对应会话及模型服务记录，核对是否已有产物',
+        'SMTPDataError': '服务器拒绝邮件内容，请检查邮件大小和发送策略',
+        'UIDError': '邮箱编号校验未通过，请核对邮箱状态与收信进度',
+        'BadZipFile': '无法读取压缩包，请核对格式和文件完整性',
+        'IntegrityError': '数据库约束冲突，请核对重复记录及关联关系',
+        'NotSent': '本次未提交至邮件服务器，请核对连接和授权状态',
+    }.get(name)
 
 
 def diagnostic_row(kind, stamp, area, detail, level):
@@ -190,7 +246,7 @@ def diagnostic_row(kind, stamp, area, detail, level):
         prefix = re.match(r'(?:(?:回复失败 · 是否回复：否|回复状态未知 · 是否回复：不确定|处理异常|处理压缩包失败|'
                           r'无法准备回信密钥|本轮失败|调度中断|回信加密失败，已停止投递，不发送明文|'
                           r'提醒未发送，不重试|提醒提交状态未知，不重试|附件保存失败|'
-                          r'收信中断 · 阶段：[^·]{1,40}|[^·]{1,30} ?失败) · )?(?:原因：)?', text)
+                          r'收信中断 · 阶段：[^·]{1,40}|收信中断|异常|警告|回复失败|回复状态未知|[^·]{1,30} ?失败) · )?(?:原因：)?', text)
         remainder = text[prefix.end():]
         name, *codes = remainder.split(' · ', 6)
         if name in ERROR_TYPES:
@@ -204,6 +260,9 @@ def diagnostic_row(kind, stamp, area, detail, level):
             label = next((out for mark, out in SAFE_LABELS if mark in text), None)
             if label:
                 row['error_type'] = label
+        hint = _failure_hint(row)
+        if hint:
+            row['hint'] = hint
     return row
 
 
@@ -742,6 +801,34 @@ def _outcome(item):
     return execution, '处理提示' if notice else ''
 
 
+def _recovery_links(db, tables):
+    # Only application-written recovery events can link records. Never use a subject.
+    links = {}
+    if not {'intake_events', 'intake', 'jobs'} <= tables:
+        return links
+    for iid, job, stamp, detail in db.execute("""SELECT e.intake,i.job,e.stamp,e.detail
+            FROM intake_events e JOIN intake i ON i.id=e.intake
+            WHERE e.stage='人工恢复' AND i.job IS NOT NULL ORDER BY e.seq"""):
+        if detail == f'任务 #{job} · 请求重投已有结果':
+            record = links.setdefault(job, {})
+            record.update(resends=record.get('resends', 0) + 1, resent_at=stamp)
+            continue
+        match = re.fullmatch(r'重排自流水 #([1-9][0-9]{0,17})', detail or '')
+        if not match:
+            continue
+        source = int(match[1])
+        pair = db.execute("""SELECT old.job, j.state, j.delivery FROM intake old
+            JOIN intake child ON child.account=old.account AND child.owner=old.owner
+            JOIN jobs j ON j.rowid=child.job AND j.account=child.account AND j.owner=child.owner
+            WHERE old.id=? AND child.id=? AND old.job IS NOT NULL AND old.id<child.id""",
+            (source, iid)).fetchone()
+        if pair and pair[0] != job:
+            links.setdefault(pair[0], {}).update(next_job=job, next_intake=iid,
+                                                  next_state=pair[1], next_delivery=pair[2])
+            links.setdefault(job, {}).update(source=source, source_job=pair[0])
+    return links
+
+
 def _observations(db, tables):
     health = {k: dict(stamp='', text='未知') for k in ('imap', 'smtp', 'opencode')}
     diagnostics = {}
@@ -1077,6 +1164,8 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         resolutions = {i: dict(status=s, note=n) for i, s, n in db.execute(
             'SELECT intake,status,note FROM resolutions')} if 'resolutions' in tables else {}
 
+        recoveries = _recovery_links(db, tables)
+
         def describe(item, job, iid=None):
             if iid:
                 item['resolution'] = resolutions.get(iid, dict(status='open', note=''))
@@ -1084,6 +1173,8 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             if item.get('state') == '等待口令' and challenges.get(job):
                 item['status'] = item['status'].replace('等待补充口令', '补口令请求已响应')
                 item['retryable'] = False
+            if job in recoveries:
+                item['recovery'] = recoveries[job]
             item['exception'] = exc = exceptions.get(job)
             item['diagnostics'] = diagnostics.get(('job', job), []) + diagnostics.get(('intake', iid), [])
             if exc and exc['code'].startswith('timeout'):
