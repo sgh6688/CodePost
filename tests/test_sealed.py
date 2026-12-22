@@ -42,8 +42,25 @@ class Sealed(unittest.TestCase):
         part, = msg.iter_attachments()
         with pyzipper.AESZipFile(io.BytesIO(part.get_payload(decode=True))) as z:
             self.assertEqual(z.infolist()[0].wz_aes_strength, 3)
-            self.assertIn(b'secret response', z.read('reply.txt', pwd=key.encode()))
+            names = [n for n in z.namelist() if n.endswith('-reply.txt')]
+            self.assertEqual(len(names), 1)
+            self.assertRegex(names[0], r'^\d{12}-reply\.txt$')
+            self.assertIn(b'secret response', z.read(names[0], pwd=key.encode()))
+            self.assertRegex(part.get_filename(), r'^\d{12}-reply\.zip$')
         self.assertNotIn(key, str(list(self.db.iterdump()))+str(self.asked)+str(self.logs))
+
+    def test_unrecognized_password_line_never_falls_back_to_default(self):
+        self.keys['zip/default/' + str(C['account'])] = 'DEFAULT-KEY'
+        with patch('sealed.default_key', side_effect=AssertionError('不应读取默认口令')) as default, \
+             patch('sealed.protect') as protect:
+            msg = self.process(mail(text='我的口令：custom-looking\n请分析'))
+            default.assert_not_called()
+            protect.assert_not_called()
+        self.assertEqual(self.asked, [])
+        self.assertIn('无法识别邮件中的口令控制行', msg.get_content())
+        self.assertNotIn('custom-looking', str(list(self.db.iterdump())) + str(self.logs))
+        row = self.db.execute('SELECT email_text FROM intake').fetchone()
+        self.assertIn('我的口令：[已隐藏]', row['email_text'])
 
     def test_explicit_history_shows_actual_key_and_raw_mail(self):
         import audit, http.client
@@ -228,7 +245,8 @@ class Sealed(unittest.TestCase):
         msg = self.sent[-1]
         self.assertIn('visible body', msg.get_body().get_content())
         part, = msg.iter_attachments()
-        self.assertEqual(part.get_filename(), 'reply.zip')
+        self.assertRegex(part.get_filename(), r'^\d{12}-reply\.zip$')
+        self.assertIn(part.get_filename(), msg.get_body().get_content())
         with pyzipper.AESZipFile(io.BytesIO(part.get_payload(decode=True))) as z:
             self.assertEqual(z.namelist(), ['01-report.txt'])
             self.assertEqual(z.infolist()[0].wz_aes_strength, 3)

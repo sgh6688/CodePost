@@ -607,6 +607,8 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             supplied = q.strip()
             email_text = '（口令回复的明文内容已隐藏）'
         q = None  # never store a bare password reply, even when malformed or rate limited
+    if not supplied and raw and sealed.unparsed_key(raw):
+        q = sealed.strip_key_lines(q)
     meta = meta or {}
     with db:
         cur = db.execute(
@@ -731,6 +733,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         with db:
             db.execute('UPDATE jobs SET result=? WHERE rowid=?', (reason, jid))
 
+    ambiguous = bool(raw and not supplied and sealed.unparsed_key(raw))
     try:
         if pending:
             mail_files = saved_attachments(db, pending['id'], 'received')
@@ -750,11 +753,16 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         if supplied:
             key = supplied
             source = '补充口令' if pending else '单次口令'
+        elif ambiguous:
+            key = ''
+            source = '待确认口令'
         else:
             key = sealed.default_key(c['account']) if locked or encrypt else ''
             source = '默认口令'
         incoming = '加密 ZIP' if locked else '普通来信'
         scope = {0:'不加密', 1:'附件和正文均加密', 2:'仅附件加密'}[encrypt]
+        if ambiguous and not supplied:
+            raise sealed.NeedKey()
         if locked:
             mail_files = sealed.unpack(mail_files, locked, key, limit_bytes)
             requests = [item for item in mail_files if item.get('request')]
@@ -782,7 +790,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         if encrypt and not key:
             raise sealed.NeedKey()
     except sealed.NeedKey:
-        emit('加密', f'#{jid} 口令缺失或无法解压 · 等待原邮箱补充，未提交模型', 'WARN')
+        emit('加密', f"#{jid} {'口令控制行无法识别，未使用默认口令' if ambiguous else '口令缺失或无法解压'} · 等待原邮箱补充，未提交模型", 'WARN')
         # Reuse the original immutable archive on further challenges, not another disk copy.
         if pending:
             with db:
@@ -795,7 +803,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         if len(saved) != len(mail_files):
             stop_processing('原附件保存失败，请重新发送。')
             return
-        notice = ('无法解压加密 ZIP。' if locked else '加密回信缺少口令。') + '请直接回复本邮件，正文单独一行填写“口令：你的口令”，无需重发附件。邮件中口令是明文，请勿使用登录密码。'
+        notice = (('无法识别邮件中的口令控制行，已停止使用默认口令。' if ambiguous else
+                   ('无法解压加密 ZIP。' if locked else '加密回信缺少口令。')) +
+                  '请直接回复本邮件，正文单独一行填写“口令：你的口令”，无需重发附件。邮件中口令是明文，请勿使用登录密码。')
         with db:
             if pending:
                 db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
@@ -878,11 +888,14 @@ def reply(j, attachments=(), note="", encrypted=False):
         if only_files and not attachments:
             m.set_content(sign(text), cte='base64')
             return m
-        data = sealed.pack(None if only_files else sign(text), attachments, j['rid'])
-        body_text = (sign(text.rstrip() + '\n\n附件已加密，请解压 reply.zip。') if only_files
-                     else '答复正文和附件已加密，请解压 reply.zip 并阅读 reply.txt。')
+        stamp = datetime.now().strftime('%Y%m%d%H%M')
+        archive_name = stamp + '-reply.zip'
+        text_name = stamp + '-reply.txt'
+        data = sealed.pack(None if only_files else sign(text), attachments, j['rid'], text_name)
+        body_text = (sign(text.rstrip() + '\n\n附件已加密，请解压 ' + archive_name + '。') if only_files
+                     else '答复正文和附件已加密，请解压 ' + archive_name + ' 并阅读 ' + text_name + '。')
         m.set_content(body_text, cte='base64')
-        m.add_attachment(data, maintype='application', subtype='zip', filename='reply.zip')
+        m.add_attachment(data, maintype='application', subtype='zip', filename=archive_name)
         return m
     m.set_content(sign(text), cte="base64")
     for a in attachments:

@@ -18,13 +18,30 @@ enable_bundle(Path(__file__).resolve().parent, sysconfig.get_platform())
 
 
 CONTROL_RE = re.compile(
-    r'\s*(压缩包口令|压缩包密码|回复口令|回信口令|解压口令|加密口令|ZIP口令|口令|解压密码|加密密码|回复密码|回信密码|密码|回复加密|回信加密|加密)\s*[:：](.*)',
+    r'\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?'
+    r'((?:(?:本次|新的?|回信|回复|解压|加密|压缩包|自定义|临时|一次性|ZIP)\s*)*(?:口令|密码)|password|passcode|回复加密|回信加密|加密)\s*[:：](.*)',
+    re.I,
+)
+PASSWORD_HINT = re.compile(
+    r'^(\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?[^\n]{0,24}(?:口令|密码|password|passcode)\s*[:：]\s*)(.*)$',
     re.I,
 )
 
 
 def _is_secret(field):
-    return field.endswith(('口令', '密码')) and field not in ('回复加密', '回信加密')
+    return field.lower() in ('password', 'passcode') or field.endswith(('口令', '密码'))
+
+
+def unparsed_key(text):
+    for line in (text or '').splitlines()[:8]:
+        if PASSWORD_HINT.fullmatch(line) and not CONTROL_RE.fullmatch(line):
+            return True
+    return False
+
+
+def strip_key_lines(text):
+    kept = [line for line in (text or '').splitlines() if not PASSWORD_HINT.fullmatch(line)]
+    return '\n'.join(kept).strip() or None
 
 
 def controls(text):
@@ -50,6 +67,10 @@ def redact_controls(text):
         match = CONTROL_RE.fullmatch(line)
         if match and _is_secret(match[1]):
             line = line[:match.start(2)] + '[已隐藏]'
+        else:
+            hint = PASSWORD_HINT.fullmatch(line)
+            if hint and not (match and not _is_secret(match[1])):
+                line = hint.group(1) + '[已隐藏]'
         lines.append(line)
     return '\n'.join(lines)
 
@@ -105,14 +126,14 @@ def forget(rid):
         pass
 
 
-def pack(text, files, rid):
+def pack(text, files, rid, text_name='reply.txt'):
     import pyzipper
     buf = io.BytesIO()
     with pyzipper.AESZipFile(buf, 'w', compression=pyzipper.ZIP_DEFLATED) as z:
         z.setpassword(task_key(rid).encode())
         z.setencryption(pyzipper.WZ_AES, nbits=256)
         if text is not None:
-            z.writestr('reply.txt', text.encode())
+            z.writestr(text_name, text.encode())
         for i, item in enumerate(files, 1):
             z.writestr(f"{i:02d}-{item['filename']}", Path(item['path']).read_bytes())
     return buf.getvalue()

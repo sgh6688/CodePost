@@ -447,7 +447,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.8.0")
+    root.title("CodePost 飞笺    1.9.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -565,7 +565,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.8.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.9.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -1251,7 +1251,7 @@ def gui():
                         command=update_modes).pack(anchor='w', pady=(12, 4))
         options = []
         for value, label, desc in [('仅附件', '仅附件加密', '正文直接显示；没有附件时不生成压缩包。'),
-                                   ('是', '附件和正文均加密', '打开 reply.zip 中的 reply.txt 阅读答复。')]:
+                                   ('是', '附件和正文均加密', '打开加密 ZIP 中的带日期时间前缀的 reply.txt 阅读答复。')]:
             row = ttk.Frame(crypto)
             row.pack(anchor='w', padx=18, pady=3)
             choice = ttk.Radiobutton(row, text=label, variable=draft_mode, value=value)
