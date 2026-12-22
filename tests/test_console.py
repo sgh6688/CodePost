@@ -226,7 +226,50 @@ class Console(unittest.TestCase):
             self.assertFalse(errors)
             browser.close()
 
-    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Playwright Chromium')
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_console_refresh_status_and_issue_filter(self):
+        import os
+        from playwright.sync_api import sync_playwright, expect
+        from test_post import mail, C
+        with closing(post.open_db(self.home / 'queue.db')) as db, db:
+            post.enqueue(db, mail('refresh-1', text='hello'), dict(C, rate_limit_pm=20))
+            post.enqueue(db, mail('refresh-2', text='hello'), dict(C, rate_limit_pm=20))
+            db.execute("UPDATE jobs SET result='答复',state='已有答复',delivery='投递失败',attempt=6 WHERE rowid=1")
+            db.commit()
+            page_path = audit.publish_console(self.home)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page = browser.new_page(offline=True)
+            errors = []
+            page.on('pageerror', lambda ex: errors.append(str(ex)))
+            page.goto(page_path.as_uri())
+            expect(page.locator('#list')).to_contain_text('投递失败 · 可重投')
+            expect(page.locator('#list')).to_contain_text('排队中')
+            expect(page.locator('#t-failed')).to_have_text('异常件')
+            page.click('#t-failed')
+            expect(page.locator('#logs .failure')).to_have_count(1)
+            with closing(post.open_db(self.home / 'queue.db')) as db, db:
+                db.execute("UPDATE jobs SET result='提示',state='未提交',delivery='SMTP已接收',attempt=1 WHERE rowid=2")
+                db.commit()
+            audit.publish_console(self.home)
+            page.reload()
+            expect(page.locator('#logs .failure')).to_have_count(2)
+            page.select_option('#issueKind', '未提交')
+            expect(page.locator('#logs .failure')).to_have_count(1)
+            expect(page.locator('#logs')).to_contain_text('#2')
+            page.select_option('#issueKind', '投递失败')
+            expect(page.locator('#logs .failure')).to_have_count(1)
+            expect(page.locator('#logs')).to_contain_text('#1')
+            expect(page.locator('#logs')).to_contain_text('复制任务编号')
+            page.click('#t-flow')
+            expect(page.locator('#list')).to_contain_text('未提交 · 说明已发出')
+            page.click('#t-tasks')
+            page.locator('#list button').first.click()
+            expect(page.locator('#detail')).to_contain_text('当前状态：')
+            self.assertFalse(errors)
+            browser.close()
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
     def test_folder_navigation(self):
         import os
         from playwright.sync_api import sync_playwright, expect
@@ -376,6 +419,66 @@ class Ledger(unittest.TestCase):
             self.assertEqual(dd['stats']['scopes']['all']['total'], 3)
             self.assertTrue(dd['intakes'])
             self.assertIn('stats', dd)
+
+    def test_lifecycle_status_refreshes_and_issue_categories(self):
+        from test_post import mail, C
+        def load(page):
+            return json.loads(page.read_text(encoding='utf8').split('id=data>')[1].split('</script>')[0])
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / 'data'
+            home.mkdir()
+            with closing(post.open_db(home / 'queue.db')) as db, db:
+                c = dict(C, rate_limit_pm=20)
+                for i in range(1, 9):
+                    post.enqueue(db, mail(f'life-{i}', text='hello'), c)
+                ids = [r[0] for r in db.execute('SELECT rowid FROM jobs ORDER BY rowid')]
+                data = load(audit.publish_console(home))
+                self.assertEqual(data['intakes'][-1]['status'], '排队中')
+                self.assertEqual(data['intakes'][-1]['tone'], 'active')
+                self.assertEqual(data['issues'], [])
+                checks = [
+                    ("result='ok',state='已有答复',delivery='待投递'", '答复待投递', 'active'),
+                    ("delivery='发送中'", '回复发送中', 'active'),
+                    ("delivery='SMTP已接收'", '已回复', 'done'),
+                ]
+                for sql, status, tone in checks:
+                    db.execute(f'UPDATE jobs SET {sql} WHERE rowid=?', (ids[0],))
+                    db.commit()
+                    data = load(audit.publish_console(home))
+                    flow = next(x for x in data['intakes'] if x['job'] == ids[0])
+                    job = next(x for x in data['jobs'] if x['id'] == ids[0])
+                    self.assertEqual((flow['status'], flow['tone']), (status, tone))
+                    self.assertEqual((job['status'], job['tone']), (status, tone))
+                states = [
+                    (ids[1], "result='说明',state='处理失败',delivery='SMTP已接收',attempt=1", ['处理失败']),
+                    (ids[2], "result='提示',state='未提交',delivery='SMTP已接收',attempt=1", ['未提交']),
+                    (ids[3], "result='说明',state='处理未知',delivery='待投递',attempt=0", ['处理未知']),
+                    (ids[4], "result=NULL,state='已撤销',delivery='取消',attempt=0", ['已撤销']),
+                    (ids[5], "result='答复',state='已有答复',delivery='投递失败',attempt=6", ['投递失败']),
+                    (ids[6], "result='答复',state='已有答复',delivery='投递未知',attempt=1", ['投递未知']),
+                    (ids[7], "result='答复',state='已有答复',delivery='待投递',attempt=2", ['等待重试']),
+                ]
+                for jid, sql, _ in states:
+                    db.execute(f'UPDATE jobs SET {sql} WHERE rowid=?', (jid,))
+                for mid, reply in [('rate-note', '未发送'), ('rate-unknown', '未知')]:
+                    db.execute("""INSERT INTO intake(stamp,account,owner,mid,subject,question,disposition,reply)
+                        VALUES(?, 'bot@example.org','a@example.org',?,'[OC] 文档','hello','限流',?)""",
+                        (post.stamp_now(), mid, reply))
+                db.commit()
+                data = load(audit.publish_console(home))
+                byid = {x['job']: x for x in data['issues'] if x.get('job')}
+                for jid, _, cats in states:
+                    self.assertEqual(byid[jid]['categories'], cats)
+                self.assertTrue(byid[ids[5]]['retryable'])
+                self.assertIn('可重投', byid[ids[5]]['status'])
+                self.assertIn('等待重试', byid[ids[7]]['status'])
+                rate = [x for x in data['issues'] if x.get('intake_id') and not x.get('job')]
+                self.assertEqual({tuple(x['categories']) for x in rate}, {('限流提醒未发送',), ('限流提醒未知',)})
+                self.assertEqual(len(data['issues']), 9)
+                self.assertEqual(data['stats']['scopes']['all']['abnormal'], 9)
+                flow = next(x for x in data['intakes'] if x.get('job') == ids[2])
+                self.assertEqual(flow['categories'], ['未提交'])
+                self.assertIn('未提交', flow['status'])
 
     def test_bad_intake_is_visible_not_silently_dropped(self):
         from test_post import mail, C

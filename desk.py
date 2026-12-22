@@ -447,7 +447,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.6.3")
+    root.title("CodePost 飞笺    1.7.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -565,7 +565,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.6.3',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.7.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -1479,7 +1479,7 @@ def gui():
         if closing_app or busy or root.grab_current() is not None:
             return
         record('重投','打开重投确认')
-        n = simpledialog.askinteger('确认重投', '请输入控制台「失败件」中的任务编号（不含 #）',
+        n = simpledialog.askinteger('确认重投', '请输入控制台「异常件」中可重投任务的任务编号（不含 #）',
                                     parent=root, minvalue=1, maxvalue=9223372036854775807)
         if not n:
             record('重投','取消输入')

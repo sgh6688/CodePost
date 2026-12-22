@@ -106,10 +106,10 @@ PAGE_CHARS = 4_000_000
 ACTIONS = {
     'security':'安全中心（只读）','reloadPolicy':'重新读取安全策略','showDefault':'请求查看默认 ZIP 口令',
     'policyError':'安全策略读取失败，请从飞笺重新打开控制台',
-    'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'失败件',
+    'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'异常件',
     'stats':'统计分析','diag':'运行与诊断','config':'配置变更','today':'今日','7d':'近 7 天',
     '30d':'近 30 天','all':'全部','bad':'切换仅异常','reset':'重置筛选','disp':'处置筛选',
-    'sender':'发件人筛选','start':'起始日期','end':'结束日期','q':'搜索','intake':'查看流水',
+    'sender':'发件人筛选','issueKind':'异常分类筛选','start':'起始日期','end':'结束日期','q':'搜索','intake':'查看流水',
     'job':'查看任务','expand':'展开轨迹','collapse':'收起轨迹','file':'请求打开附件',
     'folder':'请求打开所在文件夹','log':'请求打开日志文件','older':'翻页至更早','newer':'翻页至较新',
     'path':'复制路径','number':'复制任务编号','copied':'复制成功','copyError':'复制失败，检查剪贴板权限',
@@ -339,13 +339,137 @@ def _parse_stamp(value):
         return None
 
 
+def _issue_categories(disposition, state, delivery, attempt=0, reply=None):
+    """Single classification shared by console lists, filters and statistics."""
+    cats = []
+    if delivery == '投递失败':
+        cats.append('投递失败')
+    elif delivery == '投递未知':
+        cats.append('投递未知')
+    elif delivery == '待投递' and int(attempt or 0) > 0:
+        cats.append('等待重试')
+    if state in ('处理失败', '处理未知', '未提交', '已撤销'):
+        cats.append(state)
+    if disposition == '限流':
+        if reply == '未发送':
+            cats.append('限流提醒未发送')
+        elif reply == '未知':
+            cats.append('限流提醒未知')
+    return cats
+
+
+def _delivery_phase(delivery, attempt=0):
+    if delivery == 'SMTP已接收':
+        return '已回复'
+    if delivery == '发送中':
+        return '发送中'
+    if delivery == '待投递':
+        return f'等待重试（已失败 {attempt} 次）' if int(attempt or 0) > 0 else '待投递'
+    if delivery == '投递失败':
+        return '投递失败'
+    if delivery == '投递未知':
+        return '投递未知 · 待核实'
+    if delivery == '取消':
+        return '已取消'
+    if delivery == '等待':
+        return '排队中'
+    return delivery or ''
+
+
+def _derive_status(disposition=None, state=None, delivery=None, attempt=0, reply=None,
+                   result_ready=False):
+    """Latest observable lifecycle stage; updated on every new snapshot."""
+    attempt = int(attempt or 0)
+    if disposition == '已忽略':
+        return '已忽略'
+    if disposition == '限流':
+        return {'SMTP已接收': '限流 · 已提醒', '未发送': '限流 · 提醒未发送',
+                '未知': '限流 · 提醒状态未知'}.get(reply, '限流 · 已拦截')
+    if disposition == '安全拦截' or state == '安全拦截':
+        phase = _delivery_phase(delivery, attempt)
+        return '安全拦截 · ' + (phase or '待处理')
+    if state == '已收到':
+        return '排队中'
+    if state == '处理中':
+        return '处理中'
+    if state == '等待口令':
+        phase = _delivery_phase(delivery, attempt)
+        suffix = phase if phase in ('待投递', '发送中', '投递失败', '投递未知 · 待核实', '取消', '已取消') else ''
+        if phase == '已回复':
+            suffix = '提示已发出'
+        elif phase.startswith('等待重试'):
+            suffix = phase
+        return '等待补充口令' + (' · ' + suffix if suffix else '')
+    if state in ('未提交', '处理失败', '处理未知'):
+        phase = _delivery_phase(delivery, attempt)
+        if phase == '已回复':
+            return state + ' · 说明已发出'
+        if phase.startswith('等待重试'):
+            return state + ' · 说明' + phase
+        if phase in ('待投递', '发送中', '投递失败', '投递未知 · 待核实'):
+            return state + ' · 说明' + phase
+        return state
+    if state == '已撤销':
+        return '已撤销'
+    if state == '已有答复':
+        phase = _delivery_phase(delivery, attempt)
+        if phase == '已回复':
+            return '已回复'
+        if phase == '待投递':
+            return '答复待投递'
+        if phase.startswith('等待重试'):
+            return phase
+        if phase == '发送中':
+            return '回复发送中'
+        if phase == '投递失败':
+            return '投递失败 · 可重投' if result_ready else '投递失败'
+        if phase == '投递未知 · 待核实':
+            return phase
+        return phase or '已有答复'
+    if state:
+        return _delivery_phase(delivery, attempt) and f'{state} · {_delivery_phase(delivery, attempt)}' or state
+    return '收件处理中'
+
+
+def _status_tone(disposition, state, delivery, attempt=0, reply=None, categories=None):
+    categories = categories if categories is not None else _issue_categories(
+        disposition, state, delivery, attempt, reply)
+    if categories:
+        if any(x in ('处理未知', '投递未知', '限流提醒未知') for x in categories):
+            return 'warn'
+        return 'error'
+    if disposition == '安全拦截' or state == '安全拦截':
+        return 'blocked'
+    if disposition == '限流':
+        return 'limited'
+    if state == '已撤销' or disposition == '已忽略':
+        return 'muted'
+    if state == '已有答复' and delivery == 'SMTP已接收':
+        return 'done'
+    if state in ('已收到', '处理中') or delivery in ('等待', '待投递', '发送中'):
+        return 'active'
+    return 'task'
+
+
+def _enrich_status(item):
+    attempt = item.get('attempt') or 0
+    cats = _issue_categories(item.get('disposition'), item.get('state'), item.get('delivery'),
+                             attempt, item.get('reply'))
+    item['categories'] = cats
+    item['status'] = _derive_status(item.get('disposition'), item.get('state'), item.get('delivery'),
+                                    attempt, item.get('reply'), bool(item.get('result_ready')))
+    item['tone'] = _status_tone(item.get('disposition'), item.get('state'), item.get('delivery'),
+                                attempt, item.get('reply'), cats)
+    return item
+
+
 def _stats(db, now=None):
     import datetime
     now = now or datetime.datetime.now()
     try:
         rows = db.execute("""
             SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,
-                   j.rowid AS job,j.state,j.delivery,s.sent
+                   j.rowid AS job,j.state,j.delivery,j.attempt,s.sent
             FROM intake i
             LEFT JOIN jobs j ON j.rowid=i.job
             LEFT JOIN (SELECT job,MIN(stamp) sent FROM timeline WHERE stage LIKE '%SMTP已接收%' GROUP BY job) s ON s.job=j.rowid
@@ -359,14 +483,9 @@ def _stats(db, now=None):
         disp = r['disposition'] or ''
         reply_ok = (disp in ('已建任务', '安全拦截') and r['delivery'] == 'SMTP已接收') or (
             disp == '限流' and r['reply'] == 'SMTP已接收')
-        errors = []
-        if r['job'] is not None:
-            if r['state'] in ('处理失败', '处理未知', '未提交', '已撤销'):
-                errors.append(r['state'])
-            if r['delivery'] in ('投递失败', '投递未知'):
-                errors.append(r['delivery'])
-        elif disp == '限流' and r['reply'] in ('未发送', '未知'):
-            errors.append('限流提醒未发送' if r['reply'] == '未发送' else '限流提醒未知')
+        errors = (_issue_categories(disp, r['state'], r['delivery'], r['attempt'], r['reply'])
+                  if r['job'] is not None else
+                  (_issue_categories(disp, None, None, 0, r['reply']) if disp == '限流' else []))
         duration = None
         if reply_ok and start:
             sent = _parse_stamp(r['sent'] if r['job'] is not None else r['replied'])
@@ -503,6 +622,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100'),
             stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
             stats=stats,
+            issues=[],
         )
         if full and viewer:
             payload['viewer'] = viewer.info
@@ -527,9 +647,52 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         task_body = 'a.question,a.answer' if full else 'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer'
         has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
+        if full:
+            issues = []
+            if has_jobs:
+                for issue in rows("""SELECT j.rowid AS id,j.rowid AS job,i.id AS intake_id,
+                    j.account,j.owner,substr(j.subject,1,256) subject,j.state,j.delivery,j.attempt,
+                    i.disposition,i.reply,COALESCE(a.received,i.stamp) received,
+                    (j.result IS NOT NULL) result_ready
+                    FROM jobs j LEFT JOIN archive a ON a.job=j.rowid
+                    LEFT JOIN intake i ON i.id=(SELECT MAX(i2.id) FROM intake i2 WHERE i2.job=j.rowid)
+                    WHERE j.state IN ('处理失败','处理未知','未提交','已撤销')
+                       OR j.delivery IN ('投递失败','投递未知')
+                       OR (j.delivery='待投递' AND j.attempt>0)
+                    ORDER BY j.rowid DESC"""):
+                    cats = _issue_categories(issue.get('disposition'), issue.get('state'),
+                                             issue.get('delivery'), issue.get('attempt'), issue.get('reply'))
+                    if not cats:
+                        continue
+                    issue['categories'] = cats
+                    issue['status'] = _derive_status(issue.get('disposition'), issue.get('state'),
+                                                     issue.get('delivery'), issue.get('attempt'),
+                                                     issue.get('reply'), bool(issue.get('result_ready')))
+                    issue['tone'] = _status_tone(issue.get('disposition'), issue.get('state'),
+                                                 issue.get('delivery'), issue.get('attempt'),
+                                                 issue.get('reply'), cats)
+                    issue['retryable'] = issue.get('delivery') == '投递失败' and bool(issue.get('result_ready'))
+                    issues.append(issue)
+            if has_intake:
+                for issue in rows("""SELECT i.id AS intake_id,i.account,i.owner,
+                    substr(i.subject,1,256) subject,i.stamp AS received,i.disposition,i.reply
+                    FROM intake i LEFT JOIN jobs j ON j.rowid=i.job
+                    WHERE j.rowid IS NULL AND i.disposition='限流' AND i.reply IN ('未发送','未知')"""):
+                    cats = _issue_categories(issue.get('disposition'), None, None, 0, issue.get('reply'))
+                    if not cats:
+                        continue
+                    issue.update(id=None, job=None, state=None, delivery=None, attempt=0,
+                                 categories=cats,
+                                 status=_derive_status(issue.get('disposition'), reply=issue.get('reply')),
+                                 tone='warn' if issue.get('reply') == '未知' else 'error',
+                                 retryable=False)
+                    issues.append(issue)
+            issues.sort(key=lambda x: (x.get('received') or '', x.get('intake_id') or 0), reverse=True)
+            payload['issues'] = issues
         task_sql = f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
             j.sid,j.state,j.delivery,j.attempt,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
             substr(j.parent,1,255) parent,a.received,{task_body},
+            (j.result IS NOT NULL) result_ready,
             (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
             FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
             WHERE j.rowid<=? AND j.state IS NOT '安全拦截' ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
@@ -547,10 +710,12 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             timeline, _, files = _event_rows(db, jids, [], files_root)
             for job in items:
                 job['attachments'] = [f for f in files if f['job'] == job['id']]
+                _enrich_status(job)
             add_crypto(items, 'id')
             return items, timeline
 
         intake_sql = """SELECT i.*,j.state,j.delivery,j.attempt,j.sid,
+            (j.result IS NOT NULL) result_ready,
             a.question AS full_question,a.answer AS full_answer
             FROM intake i LEFT JOIN jobs j ON j.rowid=i.job
             LEFT JOIN archive a ON a.job=i.job
@@ -568,6 +733,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                 if item.get('job') in sent:
                     item['replied'] = sent[item['job']]
                 item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
+                _enrich_status(item)
             add_crypto(items, 'job')
             return items, timeline, intake_events
 
@@ -584,9 +750,6 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
 
         log_file = log_path(files_root.parent)
         payload['log_url'] = log_file.resolve().as_uri() if log_file.is_file() else ''
-        payload['failed'] = rows("""SELECT j.rowid AS id,j.account,j.owner,j.subject,j.attempt,
-            a.received,j.state FROM jobs j LEFT JOIN archive a ON a.job=j.rowid
-            WHERE j.delivery='投递失败' AND j.result IS NOT NULL ORDER BY j.rowid DESC""") if has_jobs else []
 
         def embed(obj):
             return (json.dumps(obj, ensure_ascii=False).replace('<', r'\u003c')
