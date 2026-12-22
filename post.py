@@ -502,15 +502,24 @@ def split_reply_attachments(text):
     return "\n".join(kept).strip("\n"), specs
 
 
+BUSINESS_DOCS = {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.rtf',
+                 '.wps', '.et', '.dps', '.odt', '.ods', '.odp'}
+
+
 def _sensitive(path):
     names = [part.casefold().rstrip(' .') for part in path.parts]
     name = names[-1]
-    return (any(part in {'.ssh', '.gnupg', '.aws', '.azure', '.kube', '.git', '.config',
-                         'credentials', 'keychains', 'login data', 'cookies', 'logins.json'} for part in names)
+    if (any(part in {'.ssh', '.gnupg', '.aws', '.azure', '.kube', '.git', '.config',
+                     'credentials', 'keychains', 'login data', 'cookies', 'logins.json'} for part in names)
             or name.startswith(('.env', 'queue.db', 'codepost.log', 'codepost.task.log', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'))
             or name in {'settings.json', '.netrc', '.npmrc', '.pypirc', 'known_hosts', 'authorized_keys', 'kubeconfig'}
-            or re.search(r'password|credential|private[_-]?key|secret|token|口令|私钥|凭据|密码', name)
-            or re.search(r'\.(?:key|pem|pfx|p12|ppk|jks|kdbx?|sqlite3?|db|lnk|url|rdp)(?:\.|$)', name))
+            or re.search(r'\.(?:key|pem|pfx|p12|ppk|jks|kdbx?|sqlite3?|db|lnk|url|rdp)(?:\.|$)', name)):
+        return True
+    # Office/PDF documents whose titles merely mention 密码/口令 are business files,
+    # not credential stores; a bare keyword in the name must not block them.
+    if path.suffix.casefold() in BUSINESS_DOCS:
+        return False
+    return bool(re.search(r'password|credential|private[_-]?key|secret|token|口令|私钥|凭据|密码', name))
 
 
 def _regular(path):
@@ -579,6 +588,24 @@ def _requested(question, path, workspace, incoming=False):
     return False
 
 
+def _named_request(question, path):
+    """A send clause that names the file by its own words (e.g. 述职/报告)."""
+    stem = path.stem.casefold()
+    words = re.findall(r'[a-z][a-z0-9_-]{2,}', stem)
+    runs = re.findall(r'[\u4e00-\u9fff]{2,}', stem)
+    grams = {run[i:i + 2] for run in runs for i in range(len(run) - 1)} - {
+        '文件', '附件', '邮件', '发送', '发我', '给我', '回复', '格式', '加密', '密码', '口令'}
+    send = r'发送|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
+    for clause in re.split(r'[。；;！？\n，,]', question):
+        if (not re.search(send, clause, re.I)
+                or re.search(r'不要|不必|无需|禁止|不得|不可|别发|不发|不回传|do not|don.t|never', clause, re.I)):
+            continue
+        low = clause.casefold()
+        if any(gram in low for gram in grams) or any(word in low for word in words):
+            return True
+    return False
+
+
 def prepare_outgoing(specs, emit, job, limit, *, root, output, received, question, workspace):
     items, problems = [], []
     incoming = {Path(a['path']): a for a in received}
@@ -595,8 +622,12 @@ def prepare_outgoing(specs, emit, job, limit, *, root, output, received, questio
                 if not _requested(question, Path(source['filename']), None, incoming=True):
                     raise ValueError
             elif not (output and path.is_relative_to(output)):
-                if (path.is_relative_to(root.parent) or not _requested(question, path, workspace)):
-                    raise ValueError
+                if path.is_relative_to(root.parent) or not _requested(question, path, workspace):
+                    # Existing business documents the user asked for by name/topic
+                    # (e.g. "把我的述职报告发我") may live elsewhere in the workspace.
+                    if not (workspace and path.suffix.casefold() in BUSINESS_DOCS
+                            and path.is_relative_to(workspace) and _named_request(question, path)):
+                        raise ValueError
                 origin = 'explicit'
                 label += f'「{safe_filename(path.name)}」'
             data = _read_verified(path, limit, source['sha256'] if source else None)

@@ -37,11 +37,11 @@ class Documentation(unittest.TestCase):
                     headings = re.findall(r'^#+ (.+)$', read(target), re.M)
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
-        self.assertIn('v2.1.1', read(ROOT / 'README.md'))
-        self.assertIn('## [2.1.1] - 2026-12-22', read(ROOT / 'CHANGELOG.md'))
+        self.assertIn('v2.1.2', read(ROOT / 'README.md'))
+        self.assertIn('## [2.1.2] - 2026-12-22', read(ROOT / 'CHANGELOG.md'))
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
-            self.assertIn('**产品版本：2.1.1**', read(DOCS / (name + '.md')), name)
-        self.assertIn('CodePost-2.1.1.zip', read(DOCS / '使用手册.md'))
+            self.assertIn('**产品版本：2.1.2**', read(DOCS / (name + '.md')), name)
+        self.assertIn('CodePost-2.1.2.zip', read(DOCS / '使用手册.md'))
         for name in ('README.md', '使用手册.md', '技术设计说明.md'):
             path = ROOT / name if name == 'README.md' else DOCS / name
             self.assertNotIn('2.0.0', read(path), name)

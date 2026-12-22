@@ -126,3 +126,29 @@ class Outbound(unittest.TestCase):
         post.step(self.db, C, self.fail, self.fail, self.sent.append)
         self.assertEqual(self.payloads(), [])
         self.assertIn('附件未发送', post.body(self.sent[-1]))
+
+    def test_existing_report_named_by_user_in_workspace(self):
+        workspace = self.base / 'work'
+        folder = workspace / '旧报告'
+        folder.mkdir(parents=True)
+        report = folder / '20261222-测试-述职述廉报告-密码13800000000.pdf'
+        report.write_bytes(b'%PDF-encrypted')
+        other = workspace / '20261222-其他项目-预算表-密码13800000000.pdf'
+        other.write_bytes(b'%PDF-other')
+        notes = workspace / '密码说明.txt'
+        notes.write_bytes(b'secret note')
+        cfg = dict(C, workspace=str(workspace))
+        def ask(*_):
+            return ('结果' + ''.join(f'\n[[附件: {p}]]' for p in (report, other, notes, workspace / '缺.pdf')))
+        msg = mail('5', text='把我的述职报告发我，今年的。pdf 格式，加密')
+        post.enqueue(self.db, msg, cfg)
+        post.step(self.db, cfg, lambda: 'session-5', ask, self.sent.append)
+        self.assertEqual(self.payloads(), [b'%PDF-encrypted'])
+        # Unsolicited or non-document files are still blocked, and password words
+        # remain sensitive outside ordinary office/PDF formats.
+        body = post.body(self.sent[-1])
+        self.assertIn('第 2 项', body)
+        self.assertIn('第 3 项', body)
+        self.assertIn('第 4 项', body)
+        self.assertTrue(post._sensitive(Path('/x/密码.txt')))
+        self.assertFalse(post._sensitive(report))

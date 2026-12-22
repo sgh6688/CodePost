@@ -125,7 +125,7 @@ class Desktop(unittest.TestCase):
                 labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
                 self.assertIn('很惭愧，只做了一点微小的工作',labels)
                 self.assertNotIn('italic', str(labels['很惭愧，只做了一点微小的工作'].cget('font')))
-                self.assertIn('2.1.1', root.title())
+                self.assertIn('2.1.2', root.title())
                 account = next(w for w in items if isinstance(w,ttk.Entry) and w.get()==C['account'])
                 labels['隐私模式'].invoke()
                 root.after(750,root.quit); root.tk.mainloop()
@@ -276,7 +276,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  2.1.1', labels)
+                self.assertIn('  2.1.2', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
