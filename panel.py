@@ -98,6 +98,9 @@ details .events{margin-top:10px}
 .card-stat b{display:block;font-size:24px;line-height:1.35;color:#122c48}
 .card-stat small{font-size:12px;color:var(--muted)}
 .panel{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
+#securityView .item-head{margin-bottom:14px;color:var(--muted)}
+.policy-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9}
+#securityView .btn{margin:8px 12px 0 0}
 .panel h3{margin:0 0 12px;font-size:15px;color:#173a5c}
 .charts{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
 .charts .panel{margin-bottom:0}
@@ -130,10 +133,11 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 @media(max-width:1000px){#grid{grid-template-columns:1fr}aside.list{max-height:320px}.stats-cards{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.shell{padding:18px}.topbar{padding:14px 18px}.tabs{padding:10px 18px}}
 </style></head><body>
 <header class="topbar"><div class="brand"><img width="36" height="36" alt="信使燕" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAKUklEQVR4nLWZCZBUxRnHf93vvblnGJCjpDyDSgSjVRrEHKjRiEQKo1WAGq0kBrHUlElpUUSF8kiMR1LRUDFVYqKI8V4IXkhEEGKVVzwhwC63wLKwsPfs7MzOe6871f2GhYXFI65f1Vfzat5097//39k9gh7RAoQ2T7nLZo1wPH4GTNBKjRSQBQT9K1pDQQhZJySLVcj8tqd/v636zqxlsYhe4O64Qw7aUJmthbhJuG6eMESrMJqqP+DpA7ZpnwXCcUA66DBo0lrPafM33UtNTbgPk4A7JNylB/zklrzU1IhY4nzdXSJCZqYTkn4SIaK9hlrgCh1RhFYWrpCOTKTQ5a7XUmHl0vqaB8p2DFOmOOwZJQYOLS4VidQPdHexghYewkzXfyLQKC0QQpP1QtoqLk7kUREP2kAnEImUp7pLS9saUxMZuk5LQ2d+cOFWA051dVa0Jqa1FlopvrLq/Z8CRUdFcvNpWxkU78YPIi/USld/ow2nnip1+jKeHJ8fWviNwSYGXPbr4wicNUKIJFoZk/Z3MOBKRVMxzv3f38B5R7dw1vNjGRD3LaOHijbm1lrrLimD0ZKKniYdN00YarQW1iX6UT0R0lT0+MXoemaeW8dzG4bZpSSHG6OF+YF03IwKmG58dSJhYHgWNnD6UTxHsbcY45IRjTxy4RoqhQQrduRJOAEq1NVE0pcYkIGx+URXKX2iIBA9UabMKP3VwUlNc5fLuOGtPDlxDY4rWLM7S11zgrRnAlciMUaLojmKkR4ROgyEVvpEV6AzGEcNQxFUfNxEPMpN+wb1HviFxBWa9rLDqIFFFlyyhpQn0H6B5duOpNipKMtOQiUQUhLzXGKug+s4SCnsckopYdYWkBEDJv1S6yAgOXSI1dba9QRdXZZOJxZDel5PAvsigB0JXb5kSDJgxZVrGDGgmbAUIIeNo+nomXTHj+Kj2g18vHE7tdt3sXFnIzv3ttJSKOJ3V+xamXTSArYgB0y8PnIGITnl+ukM/OaxNL63mpZ1tbRv2kK5qRkVBBaoASwMAovTODS9RAqNH0o8V/L61I85Y1g9oXcy8qQbEMMn0dFZpubFJUy9+AKy2YwdE4SKnU0t7NjTaj8/2ridBSvfZ09bhwXp2oWEQFcqrJrzV8beOYsTppxDd9s5+IUuC7J57Tpa1tZSrG+gUui0IJ14DOm6UQrWUVSGysFXgn9OeIczjg0Jhs7AHfFzAjeDi+Zvz73AjGumse7eP3LvjGsJgpBUIs6xwwZbXflJHQ17W+jsKkXFWClEbsK1UVGWktCv4CaSnHnXbWSOGY6qgJuMip3fpSnW77TMNv93Le2bt9Ld0mqDyo174MXo7Krw1MUbuGLi6QTDb8bNHhf5sgoQ0qV+914eeWIhV06+iJHfOMa+293SzrPL32Xeq2+yepPpFSITG3+0hs1dOL1qKFsOCUol0sOHM/Z3t+FlMwRlhZCRQzsxkB6oAMpN7bRt2ETz6jW01a2nbccu/nBJmhuvnkyQOxfDLTqslvJD09eGHbt5aOFSFr35AfWNzcTiHulE3L4LezKJQOTGT9vvSQax6+AXOhk0ejRj7pwJwnQaUQ6yQWIGC4H0BE48ip9Se4i7ewfPf3s4UsSQtrRZs/QCpZQmCEP8IGDM9NupXb+VTD5nI1kpheojAGVUC6uqNcr3cTNpmlatYtWcuRZIFBUGjGmPpGVUBxq/U1EpKOKeQ+n443iyEMNBoQ2wPpogM78B88hLK6jduI0hQwdhLOn7AWFo6rY+RGUfpQbt+8RyWRreWEndY8/iZSXa0niAGLDSgJWYopDoVrxY1GwPTALGFLLe7JlAkoLm9gIPPP0KyVSc7opvA+GzSqVZmb7U5EYDcnPNAjbXvEYs76DMLg+TBl0pKSnB4x19vzdsGAv86ZnF1Dc0kvA8dBgR8lkqMTs4jOowxEunqXt0HvWvvkUyJ20i3meuA8Xwm5HwVgneLdOLReN7hr1PG/bw8IJ/2SgNgyBiSX22mr6Gw6r5kTFlpcK6JctZv7GJQmfJ+o3nCfsZbbTaG5saLGBeB3T35AajEXt3z1tIa2uUgE1QfObaVTXhQ59iwtMEQ0cH7mmn406azNYtu9nuCHLZFEMH5xg8KEcqGZXCMIyYSgjBZh8WdcLlWfCVwpOSj9dv5anFK8lmUgSBvx/954h7WKcyAAsFnDO/i3vRpRAEtoSZXbW1FmhtLbA1sZeBuRRHDskzaGCGZCxy6VwINZ1wbhKGVF3ijrnP0l3uJh7zbD/4ReUggNVjlwHXWcAZdz7uBRdB2ZxfNNpxjW3xUp49U/nFIg17fTbuaiUej3HEoIwFOzSfJnAkj7YrZh0hWPaf1by68j3LnvW9L3FEdCM/238MNI6rS0W8H07EO28COvARyVRkja4iunEXQcMOCnW1PHXzVYw++SQ2F0psK/ps6iizs6WZtrY2wmSCZQPzTBrocf/DT9v8vu8M8mX6zYjBfedV40gaYlN+ivuds9Ete9HNzYQ7t6O2bUHt3onsaKejqYUJZ49h6thT7CSjc7Fek1ZM4nVd1jUVmH3PPN78pJZ0KvGl2asCrAZJdVPu984B16Uy/2HU7gZ0azO6u2yqIpiS5MZsjb7rpml2iGmXbKNp96eIu46tFq+/9SGzHnyMj+q2kMxmbcrqtdAXBmhra/UiwnUJ3n8H3dZiS5UwzarjIhIpO7FJxu1tHVwx6TzOHH0CoYlQx6RS2/3iug67mlqZ9efHmffC67Yzz+ayhMFBVejLAOzVeFYqoLshlY72as2vTHthGfTDkFQywexrL+8ZEoShzWtG5r+4jNlz5lO/s5FsPhsx7FdTyv8L8JA0YwKlxxz7xXEkHa0dXHfVjxk14hjrZzHPNlXUbd3BzD/+nZeXv00smSCXz1rg/SGRiT/HL0wVqFQq5PM5brlmKn4QWnBBGPLAvIXcM/cZ2jsK1pxKq6/M2gErGxOHRSFkulqv+gwxw16xtcCvbriKY4cPs9+9/fFaZtw3l3feX00ilyGbTVejtF/E1katw06ROPVHHwjpno626f2QJk5a9nzyuQzbVjxDJQj47UNP8Jd/LML3wwiYuabrh7P0AaIQjrkf+sgF/TJwhq3efRAoHEFQKnP37Tfy7idruW72A2zY+CmpfM6Wrf4z54GitTWbCl8SyW9NOAqt1yJExt6LHHB5ZB5M5B4xIMu4MadSs+Tf9ruMLfgmCPTXc/EqpEapTlx3lJ09cfL4WTIWv1tXyj5SeH0NKxVLpNIp2+6bxrXfce0TpSsilogpv/vW8rql91UvMPeIxB5vsXBj47Vf8U3wHHwNF11LmB6Nr0m0ceNAeDFPB/5r5dr8RKZEPERAzjorkWhLLxJu7ELTINh2Jbpl7bcr4MNI1LlK6QhpjgH+knK6dTIfflgyL/extK+fcRIjz78VuAkpB0WNxGEa2v4SYU6AtotqQusHy+vfuPcA5+51Idhz9R8/adzxCO9qlJ4ghB6J/nr+hkBQ0Ig6gXyFQMwvb1m2/aD/AfgfPvUjTXNY5toAAAAASUVORK5CYII="><b>CodePost 飞笺</b><span class="slogan">很惭愧，只做了一点微小的工作</span></div><span class="stamp" id="stamp"></span></header>
-<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-failed">失败件</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button></nav></div>
+<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-failed">失败件</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button><button class="tab" id="t-security">安全中心</button></nav></div>
 <main class="shell">
 <div class="pagehead"><div><h1 id="pageTitle">收件流水</h1><div id="scope" class="sub"></div></div></div>
 <section id="homeStats" class="kpi-strip" hidden></section>
+<section id="securityView" hidden></section>
 <section id="statsView" hidden></section>
 <section id="filters" class="filter-card">
   <div class="filter-row">
@@ -158,8 +162,8 @@ const DATA=JSON.parse($('data').textContent);
 const {full,page_kind,stats,ops,changes,stamp,more,older,newer}=DATA;
 const intakes=DATA.intakes||[],jobs=DATA.jobs||[],events=DATA.events||[],ievents=DATA.intake_events||[];
 $('stamp').textContent='快照更新 '+stamp;
-const TABS=['flow','tasks','failed','stats','diag','config'];
-const TITLES={flow:'收件流水',tasks:'会话任务',failed:'失败件',stats:'统计分析',diag:'运行与诊断',config:'配置变更'};
+const TABS=['flow','tasks','failed','stats','diag','config','security'];
+const TITLES={flow:'收件流水',tasks:'会话任务',failed:'失败件',stats:'统计分析',diag:'运行与诊断',config:'配置变更',security:'安全中心'};
 const SCOPE={today:'今日','7d':'近 7 天','30d':'近 30 天',all:'全部'};
 const SCOPE_ORDER=['today','7d','30d','all'];
 let scope='all';
@@ -436,6 +440,7 @@ function renderScope(){
   else if(mode==='tasks')text=`本页 ${n} 条任务记录（按会话归并）`;
   else if(mode==='failed')text=`全部流水中有 ${DATA.failed.length} 封明确投递失败且保留原答复的邮件，投递未知不列入。`;
   else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
+  else if(mode==='security')text='只读 · 读取本机已保存的设置，不含未保存的草稿。停止后台后可在飞笺面板修改。';
   else if(mode==='config')text='最近 100 条配置变更（只读）';
   else text='统计基于完整快照，可切换时间范围';
   el(s,'span',text);
@@ -447,12 +452,12 @@ function renderScope(){
 }
 function activeTab(){
   for(const k of TABS)$('t-'+k).className='tab'+(k===mode?' active':'');
-  const fullMode=['flow','tasks','failed','stats','diag','config'].includes(mode);
   $('grid').hidden=!['flow','tasks'].includes(mode);
   $('logs').hidden=!['failed','diag','config'].includes(mode);
   $('statsView').hidden=mode!=='stats';
   $('homeStats').hidden=!(full&&mode==='flow');
-  $('filters').hidden=!(full&&mode!=='stats');
+  $('securityView').hidden=mode!=='security';
+  $('filters').hidden=!(full&&mode!=='stats'&&mode!=='security');
   $('f-disp').hidden=mode!=='flow';
   $('f-sender').hidden=!['flow','tasks'].includes(mode);
   $('bad').hidden=mode==='failed'||mode==='config';
@@ -476,10 +481,58 @@ function renderLogs(list,prefixFn){
   }
   if(!count)el(logs,'div','无匹配记录','empty');
 }
+let securityVersion=0, keyTimer;
+function clearPolicy(){
+  securityVersion++;clearTimeout(keyTimer);$('securityView').replaceChildren();
+}
+async function readPolicy(path,body){
+  if(!DATA.viewer)throw Error();
+  const r=await fetch(`http://127.0.0.1:${DATA.viewer.port}/${path}`,{method:'POST',body,credentials:'omit',
+    referrerPolicy:'no-referrer',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(5000)});
+  if(!r.ok)throw Error();return r.text();
+}
+async function renderSecurity(){
+  clearPolicy();const version=securityVersion,box=$('securityView');
+  const top=el(box,'div','','item-head'),status=el(top,'span','正在读取安全设置…');
+  const reload=el(top,'button','重新读取','btn small ghost');
+  reload.onclick=()=>{auditAction('reloadPolicy');renderSecurity()};
+  const card=(title,txt)=>{
+    const wrap=el(box,'article','','panel');el(wrap,'h3',title);el(wrap,'div',txt,'policy-body');return wrap;
+  };
+  try{
+    const data=JSON.parse(await readPolicy('security',DATA.viewer?.security));
+    if(version!==securityVersion)return;
+    status.textContent='本机安全设置 · '+new Date().toLocaleTimeString()+' 读取';
+    const rules=card('安全策略 · 强制启用',data.rules.map(([id,text])=>id+'　'+text).join('\n'));
+    el(rules,'h4','附加屏蔽词');el(rules,'div',data.words||'未设置','policy-body');
+    card('提示词防护',data.prompt||'未启用提示词，强制拦截仍然有效。');
+    card('发件人限流',`每个发件地址最近 60 秒最多 ${data.rate} 封。超限不执行，同一窗口只提醒一次。`);
+    const crypto=card('邮件加密 · 普通回信：'+data.scope,'加密来信或本次指定口令时，默认保护正文和附件。默认 ZIP 口令仅在本机显示 30 秒，请勿共享屏幕。');
+    const btn=el(crypto,'button','查看默认口令','btn small ghost'),key=el(crypto,'code','','key-text');
+    function hide(){clearTimeout(keyTimer);key.textContent='';btn.textContent='查看默认口令'}
+    btn.onclick=async()=>{
+      if(key.textContent){auditAction('hide');hide();return}
+      auditAction('showDefault');btn.disabled=true;
+      try{
+        const value=await readPolicy('default-key',data.ticket);
+        if(version!==securityVersion||document.hidden)return;
+        key.textContent=value;btn.textContent='隐藏口令';
+        keyTimer=setTimeout(()=>{auditAction('timeout');hide()},30000);
+      }catch{auditAction('keyError');status.textContent='无法读取口令，请重新读取设置或从飞笺重新打开控制台。'}
+      finally{btn.disabled=false}
+    };
+    card('跨邮箱续接 · '+(data.cross?'开启':'关闭'),(data.cross?'白名单邮箱可直接回复飞笺答复并共享该会话。':'仅发起邮箱可继续原会话。')+'只回本轮发件人；补口令仅限收到提示的邮箱。');
+    card('另起任务','回复时在新增正文首行单独写“新建会话”，下一行写完整要求。只使用本轮正文和附件，不继承原会话。');
+  }catch{if(version===securityVersion){auditAction('policyError');status.textContent='无法读取设置。请确认已保存设置，并从本机飞笺面板重新打开控制台。'}}
+}
+window.addEventListener('pagehide',clearPolicy);
+document.addEventListener('visibilitychange',()=>{if(mode==='security'){if(document.hidden)clearPolicy();else renderSecurity()}});
 function render(){
   const query=$('q').value.trim().toLowerCase(),who=$('sender').value,dispV=$('disp').value;
   activeTab();if(!full)return;
   renderScope();
+  if(mode==='security'){renderSecurity();return}
+  clearPolicy();
   if(mode==='stats'){renderStats($('statsView'));return}
   if(mode==='failed'){
     const logs=$('logs');logs.replaceChildren();

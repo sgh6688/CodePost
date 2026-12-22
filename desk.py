@@ -444,7 +444,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.5.2")
+    root.title("CodePost 飞笺    1.6.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -562,7 +562,7 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.5.2',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  1.6.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -1147,27 +1147,25 @@ def gui():
         if security_window is not None and security_window.winfo_exists():
             security_window.lift()
             return
+        with lock() as free:
+            readonly = not free or busy or closing_app or (child is not None and child.poll() is None)
+        if readonly:
+            record('安全中心','查看已保存策略 · 只读')
         win = security_window = tk.Toplevel(root)
         win.withdraw()
-        win.title('CodePost 飞笺 · 安全中心')
+        win.title('CodePost 飞笺 · 安全中心' + ('（只读）' if readonly else ''))
         win.transient(root)
         frame = ttk.Frame(win, padding=18)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text='安全中心', font=(face, 15, 'bold'), foreground='#086e82').pack(anchor='w')
-        ttk.Label(frame, text='本地安全管控集中设置。硬拦截规则由 CodePost 强制启用，邮件任务无法修改；保存前需停止后台。',
+        ttk.Label(frame, text='当前为只读模式。停止后台后重新打开安全中心即可修改设置。' if readonly else '硬拦截规则由 CodePost 强制启用，邮件任务无法修改。',
                   wraplength=680, justify='left').pack(anchor='w', pady=(2, 8))
 
         sections = ttk.Notebook(frame)
         sections.pack(fill='both', expand=True, pady=6)
         policy = ttk.LabelFrame(sections, text='① 安全策略（本机强制拦截，不可关闭）', padding=10)
         sections.add(policy, text='安全策略')
-        for code, label in [
-            ('S1', '删除与清理：拦截文件、目录、数据库、备份、仓库、磁盘等资源与数据删除；清理缓存/临时文件/构建产物和代码内删除放行'),
-            ('S2', '凭据与资金：拦截获取明文密码、口令、密钥、钱包 key 等凭据与实际支付、转账、购买；人员信息、代码审计和支付接口开发放行'),
-            ('S3', '危险命令：递归强删、通配删除、格式化、写块设备、删表删库、fork 炸弹、强制重置仓库、下载即执行等，不区分上下文'),
-            ('S4', '涉黄/涉暴/涉政：只拦明确要求生成、获取、传播的请求；政策学习、时政整理、暴力破解测试放行'),
-            ('S5', '自我修改：禁止通过邮件修改或读取 CodePost 白名单、主题标记、安全配置、数据库、凭据管理器和浏览器密码'),
-        ]:
+        for code, label in guard.POLICY_LABELS:
             ttk.Label(policy, text=f'{code}  {label}', wraplength=660, justify='left').pack(anchor='w')
         ttk.Label(policy, text='附加屏蔽词：命中即拒绝，留空不额外拦截。每行一个，最多 200 行、每行 64 字，不用正则。').pack(anchor='w', pady=(8, 2))
         words = tk.Text(policy, width=76, height=5, font=normal, relief='flat', padx=5, pady=3,
@@ -1226,7 +1224,7 @@ def gui():
         key_entry.pack(side='left', padx=8)
         ttk.Checkbutton(key_row, text='清除已存口令', variable=clear_key,
                         command=lambda: key_entry.configure(state='disabled' if clear_key.get() else 'normal')).pack(side='left')
-        ttk.Label(crypto, text='口令在此明文显示，请勿共享屏幕。留空沿用原值；清除默认口令不会删除历史记录。',
+        ttk.Label(crypto, text='口令在此明文显示，请勿共享屏幕。' if readonly else '口令在此明文显示，请勿共享屏幕。留空沿用原值；清除默认口令不会删除历史记录。',
                   wraplength=610, foreground='#944500').pack(anchor='w')
         current_mode = v['encrypt_reply'].get()
         enabled = tk.BooleanVar(win, value=current_mode != '否')
@@ -1263,6 +1261,7 @@ def gui():
         for title, hint in (
             ('关闭时', '请用发起任务的邮箱回复自己收到的飞笺答复。换邮箱追问会收到限制说明，任务不执行。'),
             ('开启时', '例如 A 发起后，直接回复飞笺答复，把发件地址切换为 B。两者都须在白名单内，收件人只填通道邮箱。'),
+            ('另起任务', '在新增正文首行单独写“新建会话”，下一行写完整要求。只使用本轮正文和附件，不继承原会话。'),
             ('识别会话', '保留主题标记和原邮件回复关系。仅有相同主题不能续接；不要转发或复制标题代替回复。'),
             ('回信对象', '只回本轮发件邮箱，不抄送其他参与者。补口令仍须用收到口令提示的邮箱回复。'),
             ('隐私风险', '所有白名单邮箱都可能通过有效回复获取历史上下文。只在这些邮箱彼此可信时开启。关闭不会撤回已发内容。'),
@@ -1276,17 +1275,20 @@ def gui():
         status.pack(side='left')
 
         for widget, label in ((words,'附加屏蔽词'),(prompt_text,'提示词'),(rate_entry,'限流'),(key_entry,'默认 ZIP 口令')):
-            observe_edit(widget, label)
+            if not readonly:
+                observe_edit(widget, label)
         def note_choice(label,variable):
             variable.trace_add('write',lambda *_:record('安全中心',f'{label} · 草稿：{variable.get()}'))
         for label, variable in [('清除已存口令',clear_key),('普通回信加密',enabled),('加密范围',draft_mode),('跨邮箱续接',draft_cross)]:
             note_choice(label,variable)
         def do_cancel():
-            record('安全中心','取消编辑并关闭')
+            record('安全中心','关闭只读视图' if readonly else '取消编辑并关闭')
             win.destroy()
 
         def do_save():
             nonlocal saved_key
+            if readonly:
+                return
             record('安全中心','请求保存')
             prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply','cross_mail')}
             v['cross_mail'].set(draft_cross.get())
@@ -1318,8 +1320,18 @@ def gui():
                 record('安全中心','已保存')
                 status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
 
-        ttk.Button(foot, text='取消', command=do_cancel).pack(side='right', padx=(6, 0))
-        ttk.Button(foot, text='保存', style='Start.TButton', command=do_save).pack(side='right')
+        if readonly:
+            def freeze(parent):
+                for w in parent.winfo_children():
+                    if isinstance(w, ttk.Entry):
+                        w.configure(state='readonly')
+                    elif isinstance(w, (tk.Text, ttk.Button, ttk.Checkbutton, ttk.Radiobutton)):
+                        w.configure(state='disabled')
+                    freeze(w)
+            freeze(sections)
+        ttk.Button(foot, text='关闭' if readonly else '取消', command=do_cancel).pack(side='right', padx=(6, 0))
+        if not readonly:
+            ttk.Button(foot, text='保存', style='Start.TButton', command=do_save).pack(side='right')
         win.protocol('WM_DELETE_WINDOW', do_cancel)
         win.bind('<Escape>', lambda e: do_cancel())
         win.update_idletasks()
@@ -1685,6 +1697,8 @@ def gui():
                 widget.configure(state=target)
         for key,button in buttons.items():
             enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
+            if key=='安全中心':
+                enabled = not closing_app and not busy
             button.state(['!disabled'] if enabled else ['disabled'])
         buttons['启动'].configure(text=label)
         bad = '失败' in raw or '暂停' in raw or '异常' in raw

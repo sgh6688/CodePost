@@ -105,6 +105,27 @@ class Sealed(unittest.TestCase):
         m.add_attachment(buf.getvalue(), maintype='application', subtype='zip', filename='test.zip')
         return m
 
+    def test_fresh_reply_isolation(self):
+        first = mail('a',text='口令：initial-test-key\n原任务')
+        first.add_attachment(b'old',maintype='text',subtype='plain',filename='old.txt')
+        reply = self.process(first)
+        self.check_zip(reply,'initial-test-key')
+        follow = mail('b', B, str(reply['Message-ID']), '新建会话\n分析新文件')
+        follow.add_attachment(b'new',maintype='text',subtype='plain',filename='new.txt')
+        result = self.process(follow,dict(C,cross_mail='否'))
+        self.assertEqual(result['To'],B)
+        self.assertIn('secret response',result.get_content())
+        self.assertIn('new.txt',self.asked[-1])
+        for item in ('old.txt','原任务','initial-test-key'):
+            self.assertNotIn(item,self.asked[-1])
+        self.assertEqual(self.db.execute('SELECT parent FROM jobs ORDER BY rowid DESC LIMIT 1').fetchone()[0],'')
+
+    def test_fresh_reply_not_password(self):
+        first = self.process(self.archive())
+        self.process(mail('2',parent=str(first['Message-ID']),text='新建会话\n写摘要'))
+        self.assertFalse(self.asked)
+        self.assertIn('无法解压',self.sent[-1].get_content())
+
     def test_unlock_by_reply(self):
         self.keys['zip/default/'+C['account']] = 'bad-default'
         first = self.process(self.archive())

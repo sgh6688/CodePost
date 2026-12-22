@@ -246,7 +246,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.5.2', labels)
+                self.assertIn('  1.6.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
@@ -541,6 +541,18 @@ class Desktop(unittest.TestCase):
                 self.assertIn('不要删除 queue.db', joined)
                 buttons = {str(w.cget('text')): w for w in walk(root) if isinstance(w, ttk.Button)}
                 self.assertTrue(buttons['停止'].instate(['!disabled']))
+                self.assertTrue(buttons['安全中心'].instate(['!disabled']))
+                buttons['安全中心'].invoke()
+                root.update_idletasks()
+                win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                self.assertIn('只读',win.title())
+                for widget in walk(win):
+                    if isinstance(widget,tk.Text): self.assertEqual(str(widget.cget('state')),'disabled')
+                    if isinstance(widget,(ttk.Checkbutton,ttk.Radiobutton)): self.assertTrue(widget.instate(['disabled']))
+                    if isinstance(widget,ttk.Entry): self.assertTrue(widget.instate(['readonly']))
+                    if isinstance(widget,ttk.Button) and widget.cget('text') in ('保存','恢复默认'):
+                        self.assertTrue(widget.instate(['disabled']))
+                win.destroy()
                 self.assertIn('收信暂停', buttons)
                 self.assertTrue(buttons['收信暂停'].instate(['disabled']))
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False

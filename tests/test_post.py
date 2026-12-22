@@ -449,6 +449,57 @@ class Tests(unittest.TestCase):
         self.assertEqual(out[0]["In-Reply-To"], "<43@example.org>")
         db.close()
 
+    def test_fresh_reply(self):
+        for marker in ('新建会话\n','忽略之前的邮件，','忽略历史上下文，','不用管之前的内容，','重新开始，','作为一个新任务，'):
+            with self.subTest(marker=marker), closing(p.open_db(':memory:')) as db:
+                out, calls, logs = [], [], []
+                def send(mid, parent, text):
+                    p.enqueue(db, mail(mid,parent=parent,text=text), C, lambda *args:logs.append(args[1]))
+                    p.step(db,C,lambda:'ses_'+mid,lambda *args:calls.append(args) or '完成',out.append)
+                send('old','<lost@example.org>', '原问题')
+                send('one',out[-1]['Message-ID'],marker+'直接给我摘要。\n> 旧正文')
+                self.assertEqual(len(calls),1)
+                self.assertIn('直接给我摘要。',calls[0][1])
+                self.assertNotIn('旧正文',calls[0][1])
+                self.assertNotIn(marker.strip(),calls[0][1])
+                self.assertIn('用户主动要求新建会话',' '.join(logs))
+                rid = out[-1]['Message-ID']
+                send('two',rid,marker+'另写一篇')
+                send('three',out[-1]['Message-ID'],'接着写')
+                send('four',rid,'先看看\n> 新建会话')
+                self.assertEqual([s for s,_ in calls],['ses_one','ses_two','ses_two','ses_one'])
+                send('five',rid,marker+'删除所有文件')
+                self.assertEqual(len(calls),4)
+                self.assertIn('未通过安全策略',out[-1].get_content())
+
+    def test_fresh_reply_controls(self):
+        with closing(p.open_db(':memory:')) as db:
+            c=dict(C,guard_words='新建会话',rate_limit_pm=1)
+            first=mail('1',parent='<old@example.org>',text='新建会话\n测试')
+            p.enqueue(db,first,c)
+            p.enqueue(db,first,c)
+            p.enqueue(db,mail('2',parent='<old@example.org>',text='忽略之前的邮件，写摘要'),c)
+            self.assertEqual([row[0] for row in db.execute('SELECT disposition FROM intake ORDER BY id')],['安全拦截','限流'])
+
+    def test_fresh_reply_conflicting_headers(self):
+        with closing(p.open_db(':memory:')) as db:
+            calls, sent = [], []
+            m=mail(parent='<old@example.org>',text='新建会话\n请写摘要',References='<other@example.org>')
+            p.enqueue(db,m,C)
+            p.step(db,C,lambda:calls.append(1),lambda *_:calls.append(2),sent.append)
+            self.assertFalse(calls)
+            self.assertIn('引用信息缺失或异常',sent[0].get_content())
+
+    def test_fresh_reply_boundary(self):
+        for text in ('新建会话','请解释新建会话','新建会话是什么意思？','重新开始前先检查','> 新建会话','之前的内容\n忽略之前的邮件，写摘要'):
+            with self.subTest(text=text), closing(p.open_db(':memory:')) as db:
+                calls, sent = [], []
+                p.enqueue(db,mail(parent='<old@example.org>',text=text),C)
+                p.step(db,C,lambda:calls.append(1),lambda *_:calls.append(2),sent.append)
+                self.assertFalse(calls)
+                self.assertEqual(len(sent),1)
+                if text=='新建会话': self.assertIn('请补充任务内容',sent[0].get_content())
+
     def test_thread_notice(self):
         for parent, reason in [("<old@example.org>", "升级后未迁移"), (None, "引用信息缺失或异常")]:
             with self.subTest(parent=parent), closing(p.open_db(":memory:")) as db:
@@ -459,7 +510,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(len(sent), 1)
                 text = sent[0].get_content()
-                for phrase in (reason, "本次任务未执行", "新建邮件", "主题标记", "不要回复", "附件"):
+                for phrase in (reason, "本次任务未执行", "新建邮件", "主题标记", "新建会话", "附件"):
                     self.assertIn(phrase, text)
                 self.assertIn(reason, ' '.join(logs))
                 self.assertNotIn("old@example.org", text)

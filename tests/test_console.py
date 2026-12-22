@@ -26,6 +26,43 @@ class Console(unittest.TestCase):
                 SELECT a.received,j.account,j.owner,j.mid,j.subject,substr(a.question,1,2000),'已建任务',j.rowid
                 FROM jobs j JOIN archive a ON a.job=j.rowid ORDER BY j.rowid""")
 
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_security_view(self):
+        import os
+        from unittest.mock import patch
+        from playwright.sync_api import sync_playwright, expect
+        settings = dict(account='bot@example.org', guard_words='词例', guard_prompt='自定义模板<svg>',
+                        cross_mail='是', encrypt_reply='仅附件',rate_limit_pm=17, password='never-include')
+        path=self.home/'settings.json'
+        path.write_text(json.dumps(settings),encoding='utf8')
+        with patch('sealed.default_key',return_value='local-only-key'), audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
+            page=browser.new_page()
+            page.set_default_timeout(2500)
+            url=audit.publish_console(self.home,viewer)
+            page.goto(url.as_uri())
+            for endpoint in ('security','default-key'):
+                response = page.request.post(f'http://127.0.0.1:{viewer.port}/'+endpoint,
+                    headers={'Origin':'null','Content-Type':'text/plain'},data=viewer.info['events'])
+                self.assertEqual(response.status,403)
+            page.click('#t-security')
+            view=page.locator('#securityView')
+            for text in ['S5','词例','自定义模板<svg>','17 封','仅附件加密','跨邮箱续接','开启']:
+                expect(view).to_contain_text(text)
+            expect(view.locator('input,textarea,select,svg')).to_have_count(0)
+            self.assertNotIn('never-include',page.content())
+            expect(view).not_to_contain_text('local-only-key')
+            view.get_by_text('查看默认口令',exact=True).click()
+            expect(view).to_contain_text('local-only-key')
+            page.click('#t-flow')
+            expect(view).not_to_contain_text('local-only-key')
+            for secret in ('local-only-key','never-include','自定义模板'):
+                self.assertNotIn(secret,url.read_text(encoding='utf8')+audit.log_path(self.home).read_text(encoding='utf8'))
+            page.context.set_offline(True)
+            page.click('#t-security')
+            expect(view).to_contain_text('重新打开')
+            browser.close()
+
     def test_render_does_not_lock_worker(self):
         from unittest.mock import patch
         real = audit.atomic

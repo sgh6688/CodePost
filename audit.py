@@ -104,6 +104,8 @@ PAGE_CHARS = 4_000_000
 
 # Only fixed action identifiers and numeric references cross the browser boundary.
 ACTIONS = {
+    'security':'安全中心（只读）','reloadPolicy':'重新读取安全策略','showDefault':'请求查看默认 ZIP 口令',
+    'policyError':'安全策略读取失败，请从飞笺重新打开控制台',
     'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'失败件',
     'stats':'统计分析','diag':'运行与诊断','config':'配置变更','today':'今日','7d':'近 7 天',
     '30d':'近 30 天','all':'全部','bad':'切换仅异常','reset':'重置筛选','disp':'处置筛选',
@@ -144,6 +146,7 @@ class KeyViewer:
             return hmac.digest(secret, f'{job}:{rid}'.encode('utf8'), 'sha256').hex()
         self.ticket = ticket
 
+        policy_auth = secrets.token_urlsafe(32)
         event_auth = secrets.token_urlsafe(32)
         def access(text, level):
             try:
@@ -160,7 +163,7 @@ class KeyViewer:
                 self.connection.settimeout(3)
 
             def do_POST(self):
-                if (self.path not in ('/','/events') or self.headers.get('Origin') != 'null' or
+                if (self.path not in ('/','/events','/security','/default-key') or self.headers.get('Origin') != 'null' or
                         self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or
                         self.headers.get_content_type() != 'text/plain'):
                     return self.send_error(403)
@@ -183,6 +186,9 @@ class KeyViewer:
                         return
                     if not 1 <= size <= 100:
                         raise ValueError()
+                    if self.path in ('/security','/default-key'):
+                        auth = self.rfile.read(size).decode('ascii')
+                        return self.security(auth)
                     auth, job = self.rfile.read(size).decode('ascii').split(':')
                     if len(auth)!=64 or not job.isdecimal() or len(job)>18:
                         raise ValueError()
@@ -201,6 +207,39 @@ class KeyViewer:
                     access(f'#{job} 口令读取失败 · '+reason(exc),'ERROR')
                     return self.send_error(403)
                 access(f'#{job} 本机口令读取成功','INFO')
+                self.respond(value)
+
+            def security(self, auth):
+                import guard
+                import post
+                from checks import reason
+                if self.path == '/security' and not secrets.compare_digest(auth, policy_auth):
+                    raise ValueError()
+                try:
+                    config = json.loads((folder/'settings.json').read_text(encoding='utf8'))
+                    account = config['account']
+                    if not isinstance(account,str) or not account:
+                        raise ValueError()
+                    key_ticket = ticket('default-key', account)
+                    if self.path == '/default-key':
+                        if not secrets.compare_digest(auth,key_ticket):
+                            access('默认口令查看被拒绝 · 票据或账号不匹配','WARN')
+                            return self.send_error(403)
+                        key = sealed.default_key(account)
+                        access('查看默认 ZIP 口令 · '+('读取成功' if key else '未设置或不可用'),'INFO')
+                        return self.respond((key or '未设置或不可用').encode('utf8'))
+                    # Whitelist the visible fields. Never send the settings object or credentials.
+                    policy = dict(rules=guard.POLICY_LABELS, words=config.get('guard_words',''),
+                                  prompt=post.guard_template(config), rate=post.rate_limit(config),
+                                  cross=config.get('cross_mail')=='是', ticket=key_ticket,
+                                  scope={'否':'不加密','仅附件':'仅附件加密','是':'附件和正文均加密'}[config.get('encrypt_reply','否')])
+                except (OSError,ValueError,TypeError,KeyError) as exc:
+                    access('安全设置读取失败 · '+reason(exc),'WARN')
+                    return self.send_error(503)
+                access('读取安全中心 · 只读','INFO')
+                self.respond(json.dumps(policy,ensure_ascii=False).encode('utf8'))
+
+            def respond(self, value):
                 self.send_response(200)
                 self.send_header('Content-Type','text/plain; charset=utf-8')
                 self.send_header('Access-Control-Allow-Origin','null')
@@ -212,7 +251,7 @@ class KeyViewer:
 
         self.server = HTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.server.server_port
-        self.info = dict(port=self.port, events=event_auth)
+        self.info = dict(port=self.port, events=event_auth, security=policy_auth)
         self.thread = Thread(target=self.server.serve_forever, args=(.1,), daemon=True)
 
     def __enter__(self):

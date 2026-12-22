@@ -531,6 +531,13 @@ def resolve_parent(db, c, sender, parent, subject):
     return sid, not sid and row['state'] == '安全拦截', None
 
 
+# Only a leading instruction in newly written text can detach a thread.
+FRESH_TASK = re.compile(
+    r'\A\s*(?:请[ \t]*)?(?:新建会话|忽略之前的邮件|忽略历史上下文|不用管之前的内容|重新开始|作为一个新任务)'
+    r'[ \t]*(?:[，,。；;:：！!]|\n|\Z)\s*'
+)
+
+
 def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
     from diagnostics import is_diagnostic
     if is_diagnostic(m):
@@ -645,6 +652,19 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             finish_intake(db, iid, '已忽略', detail='补口令请求已处理，忽略重复回复')
             return
         q, parent, mode = pending['question'], pending['parent'], pending['encrypted']
+    # Never reinterpret a password challenge, quoted history, or a ZIP entry as a command.
+    malformed = parent == '?' and ('In-Reply-To' in m or 'References' in m)
+    fresh = FRESH_TASK.match(q) if q and not pending and not problem and not malformed else None
+    if fresh:
+        q = q[fresh.end():].strip()
+        parent = ''
+        if not q:
+            problem = '本次任务未执行。请补充任务内容，在“新建会话”下一行写明具体要求。'
+        with db:
+            db.execute('UPDATE intake SET question=? WHERE id=?', (q[:2000], iid))
+        note = '用户主动要求新建会话，不继承历史上下文'
+        intake_note(db, iid, '会话', note)
+        emit('会话', f'流水 #{iid} · {note}', 'INFO')
     # Freeze denials at intake; step rechecks access before calling OpenCode.
     psid, _, refusal = resolve_parent(db, c, a, parent, subject)
     if refusal:
@@ -682,7 +702,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         emit("收件", f"#{jid} 安全拦截 · 规则 {hit.code}", "WARN")
         return True
 
-    if blocked(q):
+    if (fresh and blocked(fresh.string)) or blocked(q):
         return
     finish_intake(db, iid, "已建任务", job=jid)
     intake_note(db, iid, "入队", f"任务 #{jid}")
@@ -916,7 +936,7 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
                       if j["parent"] == "?" else
                       "飞笺找不到这封邮件对应的可用会话。如果你回复的是旧版飞笺的邮件，可能是升级后未迁移历史会话记录。")
             result = ("已收到你的邮件，但本次任务未执行。\n\n" + detail +
-                      "\n\n请新建邮件，不要回复或转发。请在主题中保留任务所需的主题标记，"
+                      "\n\n请新建邮件，或直接回复本提示并在正文首行单独写“新建会话”。请保留主题标记，"
                       "在正文中写明任务要求和必要的背景，并重新附上所需附件。")
             emit("解析", f"#{j['rowid']} 本次任务未执行 · {detail} · 将发送处理提示", "WARN")
         elif sid or not j["parent"] or blocked_parent:
