@@ -326,13 +326,14 @@ const ISSUE_NOTES={
   '限流提醒未发送':'发件人限流提示未能发出，请查看运行日志确认 SMTP 原因。',
   '限流提醒未知':'发件人限流提示的投递状态未知，请先核对发件箱或服务器记录。'
 };
+const GUARD_CATEGORIES={'S1':'删除与清理','S2':'凭据与资金','S3':'危险命令','S4':'涉黄/涉暴/涉政','S5':'自我修改','W':'附加屏蔽词'};
 function replyText(i){
   if(i.disposition==='限流')return i.reply==='SMTP已接收'?'是':i.reply==='未知'?'不确定':'否';
   return i.delivery==='SMTP已接收'?'是':i.delivery==='投递未知'?'不确定':'否';
 }
 function why(i){
   const p=[];
-  if(i.disposition==='安全拦截')p.push('命中安全策略 '+i.code);
+  if(i.disposition==='安全拦截')p.push('命中安全策略 '+i.code+(i.detail?' · 命中片段：'+i.detail:''));
   if(i.disposition==='限流')p.push('发件人限流（'+(i.detail||'')+'）');
   if(i.state==='已撤销')p.push('授权或主题标记已变更，任务取消');
   if(i.state==='未提交')p.push('未调用模型，详见回复详情和运行日志');
@@ -414,6 +415,11 @@ function renderIntakeDetail(parent,i){
   ]);
   if(i.job)cryptoDetail(parent,i.crypto);
   const bad=why(i);if(bad)el(parent,'div','问题原因：'+bad,'note-warn');
+  if(i.disposition==='安全拦截'){
+    const cat=GUARD_CATEGORIES[String(i.code||'').split('-')[0]]||'';
+    el(parent,'span','安全策略命中','label');
+    el(parent,'pre','规则：'+(i.code||'—')+(cat?'（'+cat+'）':'')+'\n命中片段：'+(i.detail||'（未记录）'));
+  }
   el(parent,'span','邮件原文','label');el(parent,'pre',i.question||'（未提取或未留存正文）');
   if(i.task_question&&i.task_question.trim()!==(i.question||'').trim()){
     el(parent,'span','实际执行的任务正文','label');el(parent,'pre',i.task_question);
@@ -588,6 +594,7 @@ function render(){
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
       statusTag(h,i);
       const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.disposition==='限流'?('提醒：'+(i.reply||'—')):('投递：'+(i.delivery||'—')));
+      if(i.disposition==='安全拦截')el(m,'span','命中 '+(i.code||'—'));
       b.onclick=()=>{auditAction('intake',i.id);focusFlow=String(i.id);render()};
     }
     const pick=items.find(x=>String(x.id)===focusFlow)||items[0];renderIntakeDetail(view,pick);

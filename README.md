@@ -7,7 +7,7 @@
 <p align="center"><strong>用邮件给本机 OpenCode 下任务：结果可回复，附件可留档，过程可审计。</strong></p>
 
 <p align="center">
-  Windows 10/11 · Python 3.11+ · MIT License · v1.9.1
+  Windows 10/11 · Python 3.11+ · MIT License · v1.9.2
 </p>
 
 ## 快速开始

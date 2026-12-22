@@ -17,24 +17,63 @@ def enable_bundle(base, platform):
 enable_bundle(Path(__file__).resolve().parent, sysconfig.get_platform())
 
 
+_SEP = r'[:：]|为|是'
+_FIELD = (r'(?:(?:本次|新的?|回信|回复|解压|加密|压缩包|自定义|临时|一次性|邮件|ZIP)\s*)*(?:口令|密码)'
+          r'|password|passcode|回复加密|回信加密|不加密|加密')
 CONTROL_RE = re.compile(
     r'\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?'
-    r'((?:(?:本次|新的?|回信|回复|解压|加密|压缩包|自定义|临时|一次性|ZIP)\s*)*(?:口令|密码)|password|passcode|回复加密|回信加密|加密)\s*[:：](.*)',
+    rf'(?P<field>{_FIELD})\s*(?P<sep>{_SEP})\s*(?P<value>.*)',
     re.I,
 )
 PASSWORD_HINT = re.compile(
-    r'^(\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?[^\n]{0,24}(?:口令|密码|password|passcode)\s*[:：]\s*)(.*)$',
+    r'^(\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?[^\n]{0,24}(?:口令|密码|password|passcode)\s*(?:[:：]|为|是)\s*)(.*)$',
     re.I,
 )
+_SPLIT = re.compile(rf'(\s*[，,；;]\s*)(?=(?:{_FIELD})\s*(?:{_SEP}))', re.I)
+_BARE_MODES = {'加密': True, '回复加密': True, '回信加密': True, '不加密': False}
 
 
 def _is_secret(field):
     return field.lower() in ('password', 'passcode') or field.endswith(('口令', '密码'))
 
 
+def _strip_bullet(part):
+    return re.sub(r'^\s*(?:[-*•·]\s*|\d{1,2}[.、)]\s*)?', '', part).strip()
+
+
+def _parse_line(line):
+    parts = _SPLIT.split(line)
+    segments, found, key, mode = [], False, '', None
+    for pos in range(0, len(parts), 2):
+        text = parts[pos]
+        delim = parts[pos + 1] if pos + 1 < len(parts) else ''
+        match = CONTROL_RE.fullmatch(text)
+        field = value = None
+        if match:
+            field, value = match['field'], match['value'].strip()
+        elif _strip_bullet(text) in _BARE_MODES:
+            field = _strip_bullet(text)
+            value = ''
+        if field is None:
+            segments.append((text, delim, None, None, None))
+            continue
+        found = True
+        if _is_secret(field):
+            if value and not key:
+                key = value
+        elif mode is None:
+            if field in _BARE_MODES and not match:
+                mode = _BARE_MODES[field]
+            else:
+                mode = value.lower() not in ('否', '不加密', '关闭', 'no')
+        segments.append((text, delim, match, field, value))
+    return segments, found, key, mode
+
+
 def unparsed_key(text):
     for line in (text or '').splitlines()[:8]:
-        if PASSWORD_HINT.fullmatch(line) and not CONTROL_RE.fullmatch(line):
+        _, found, _, _ = _parse_line(line)
+        if PASSWORD_HINT.fullmatch(line) and not found:
             return True
     return False
 
@@ -47,16 +86,18 @@ def strip_key_lines(text):
 def controls(text):
     lines, key, mode = [], '', None
     for line in (text or '').splitlines():
-        match = CONTROL_RE.fullmatch(line)
-        if not match:
+        segments, found, line_key, line_mode = _parse_line(line)
+        if not found:
             lines.append(line)
             continue
-        field, value = match[1], match[2].strip()
-        # New instructions are at the top; quoted history below must not override them.
-        if _is_secret(field) and not key:
-            key = value
-        elif not _is_secret(field) and mode is None:
-            mode = value not in ('否', '不加密', '关闭', 'no')
+        if line_key and not key:
+            key = line_key
+        if line_mode is not None and mode is None:
+            mode = line_mode
+        leftover = ''.join(part + delim for part, delim, match, field, _ in segments if field is None)
+        leftover = leftover.strip().strip('，,；;').strip()
+        if leftover:
+            lines.append(leftover)
     return '\n'.join(lines) or None, key, mode
 
 
@@ -64,12 +105,14 @@ def redact_controls(text):
     """Keep the original mail readable for the local console, masking only secrets."""
     lines = []
     for line in (text or '').splitlines():
-        match = CONTROL_RE.fullmatch(line)
-        if match and _is_secret(match[1]):
-            line = line[:match.start(2)] + '[已隐藏]'
+        segments, found, _, _ = _parse_line(line)
+        if found:
+            line = ''.join((part[:match.start('value')] + '[已隐藏]' if match and _is_secret(field)
+                            else part) + delim
+                           for part, delim, match, field, _ in segments)
         else:
             hint = PASSWORD_HINT.fullmatch(line)
-            if hint and not (match and not _is_secret(match[1])):
+            if hint:
                 line = hint.group(1) + '[已隐藏]'
         lines.append(line)
     return '\n'.join(lines)
