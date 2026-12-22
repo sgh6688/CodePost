@@ -265,25 +265,76 @@ def html_text(source):
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip('\n')
 
 
+def _part_text(part):
+    try:
+        return part.get_content(errors='strict')
+    except (LookupError, UnicodeDecodeError, AssertionError):
+        payload = part.get_payload(decode=True) or b''
+        for encoding in (part.get_content_charset(), 'utf-8', 'gb18030'):
+            if not encoding:
+                continue
+            try:
+                return payload.decode(encoding)
+            except (LookupError, UnicodeDecodeError):
+                pass
+        return payload.decode('utf-8', 'replace')
+
+
+def flowed_text(source, delsp=False):
+    lines, opened = [], ''
+    for raw in source.splitlines():
+        if raw.startswith('>'):
+            if opened:
+                lines.append(opened)
+                opened = ''
+            continue
+        line = raw[1:] if raw.startswith(' ') else raw
+        if line == '-- ':
+            if opened:
+                lines.append(opened)
+                opened = ''
+            lines.append(line)
+            continue
+        if line.endswith(' ') and line.strip():
+            opened += line[:-1] if delsp else line
+            continue
+        opened += line
+        lines.append(opened)
+        opened = ''
+    if opened or not lines:
+        lines.append(opened)
+    return '\n'.join(lines)
+
+
+def _content_parts(m, ctype):
+    found = []
+    def visit(part):
+        if part.is_multipart():
+            for child in part.get_payload():
+                visit(child)
+            return
+        if (part.get_content_type() == ctype and not part.is_attachment()
+                and not part.get_filename()):
+            found.append(part)
+    visit(m)
+    return found
+
+
 def body(m):
-    parts = [
-        x
-        for x in m.walk()
-        if x.get_content_type() == "text/plain" and not x.is_attachment() and not x.get_filename()
-    ]
+    parts = _content_parts(m, "text/plain")
     if len(parts) == 1:
         part = parts[0]
-        if part.defects or part.get_param("format") == "flowed":
+        if part.defects:
             raise ValueError()
-        text = part.get_content(errors="strict")
+        text = _part_text(part)
+        if str(part.get_param("format") or '').lower() == 'flowed':
+            delsp = str(part.get_param("delsp") or '').lower() == 'yes'
+            text = flowed_text(text, delsp)
     elif not parts:
-        html_parts = [
-            x for x in m.walk()
-            if x.get_content_type() == "text/html" and not x.is_attachment() and not x.get_filename()
-        ]
+        html_parts = _content_parts(m, "text/html")
         if len(html_parts) != 1 or html_parts[0].defects:
             raise ValueError()
-        text = html_text(html_parts[0].get_content(errors="strict"))
+        text = html_text(_part_text(html_parts[0]))
     else:
         raise ValueError()
     out = []
@@ -294,11 +345,9 @@ def body(m):
             fence = not fence
         if not fence:
             if line.lstrip().startswith(">"):
-                if any(x.strip() and not x.lstrip().startswith(">") for x in lines[i:]):
-                    raise ValueError()
-                break
+                continue
             if re.match(
-                r"^(-- ?$|[- ]*(Original Message|原始邮件|原邮件)[- ]*$|On .+wrote:|在.+写道[:：]|发件人[:：]|From: |Sent from my |发自我的|免责声明[:：]|Confidentiality Notice[:：])",
+                r"^(-- ?$|[- ]*(Original Message|原始邮件|原邮件)[- ]*$|On .+wrote:|在.+写道[:：]|发件人[:：]|From: |Sent from (?:my |Mail|Outlook)|发自我的|发送自|来自我的|免责声明[:：]|Confidentiality Notice[:：])",
                 line,
                 re.I,
             ):

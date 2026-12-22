@@ -37,8 +37,7 @@ def _message(c, target):
 
 def _matches(c, sent, m, stage):
     subject = str(sent['Subject'])
-    if (m.defects or len(m.get_all('Auto-Submitted', [])) > 1
-            or 'Cc' in m or 'Bcc' in m):
+    if len(m.get_all('Auto-Submitted', [])) > 1 or 'Cc' in m or 'Bcc' in m:
         return False
     if stage == '回信':
         # post.reply intentionally marks automated replies; require both headers

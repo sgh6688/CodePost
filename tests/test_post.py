@@ -173,8 +173,16 @@ class Tests(unittest.TestCase):
             p.body(mail(text="代码\n```\n    test\n> x\n```\n-- \nsig")),
             "代码\n```\n    test\n> x\n```",
         )
+        self.assertEqual(p.body(mail(text="> old\nnew")), 'new')
         with self.assertRaises(ValueError):
-            p.body(mail(text="> old\nnew"))
+            p.body(mail(text="> old"))
+        m = mail(text='这是 \n测试\n\n> 旧内容\n新内容')
+        m.set_param('format', 'flowed')
+        m.set_param('delsp', 'yes')
+        self.assertEqual(p.body(m), '这是测试\n\n新内容')
+        m = mail(text='unknown-charset')
+        m.set_param('charset', 'x-unknown')
+        self.assertEqual(p.body(m), 'unknown-charset')
         m = mail()
         m.clear_content()
         m.set_content('<html><body><p>你好，<b>测试</b></p><div class="gmail_quote">旧邮件内容</div>'
