@@ -446,59 +446,101 @@ def mail_attachments(m, limit=None):
     return items, problems
 
 
+def _publish_attachment(path, data, digest):
+    if path.parent.resolve() != path.parent:
+        raise OSError
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path
+    for attempt in range(3):
+        if attempt:
+            path = original.with_name('conflict-' + uuid.uuid4().hex + '-' + original.name)
+        temp = path.with_name(uuid.uuid4().hex + '.part')
+        stream = temp.open('xb')
+        try:
+            with stream:
+                stream.write(data)
+            _read_verified(temp, len(data), digest, archive=True)
+            # Require absence atomically, even if another writer just arrived.
+            try:
+                if os.name == 'nt':
+                    temp.rename(path)  # Windows rename never replaces a file.
+                else:
+                    os.link(temp, path)
+            except FileExistsError:
+                continue
+        finally:
+            temp.unlink(missing_ok=True)
+        try:
+            _read_verified(path, len(data), digest, archive=True)
+        except (ValueError, OverflowError, OSError):
+            continue  # Preserve external edits and restage from the original bytes.
+        return path
+    raise AttachmentRejected('changed')
+
+
 def save_attachments(db, job, direction, items, emit=lambda *args: None):
     root = attachment_root(db)
     if root is None:
         if items:
             emit("附件", f"#{job} 无法保存附件 · 数据库不在文件目录", "WARN")
         return []
-    saved = []
+    saved, rows = [], []
     for position, item in enumerate(items, 1):
         data = item.get("data") or b""
         filename = safe_filename(item.get("filename"))
         stored = f"{int(job):06d}/{direction}/{position:02d}-{filename}"
-        path = root / stored
+        digest = hashlib.sha256(data).hexdigest()
         try:
-            if path.parent.resolve() != path.parent:
-                raise OSError
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(uuid.uuid4().hex + '.part')
-            with temp.open('xb') as stream:
-                stream.write(data)
-            temp.replace(path)
-        except (OSError, RuntimeError) as e:
+            path = _publish_attachment(root / stored, data, digest)
+            if path != root / stored:
+                emit('附件', f'#{job} 第 {position} 项目标冲突，已另存副本', 'WARN')
+            stored = path.relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError, OverflowError) as e:
             if direction == 'sent':
                 _attachment_issue(db, emit, job, position, 'save')
             else:
                 emit("附件", f"#{job} 附件保存失败 · 原因：{type(e).__name__}", "WARN")
             continue
-        digest = hashlib.sha256(data).hexdigest()
         content_type = item.get("content_type") or "application/octet-stream"
-        with db:
-            db.execute(
-                "INSERT OR IGNORE INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,origin,created) VALUES(?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now','localtime'))",
-                (job, direction, position, filename, content_type, len(data), digest, stored, item.get('origin')),
-            )
+        rows.append((job, direction, position, filename, content_type, len(data), digest, stored, item.get('origin')))
         saved.append(dict(job=job, direction=direction, filename=filename,
                           content_type=content_type, size=len(data), sha256=digest,
                           stored=stored, path=str(path), exists=True))
+    # Publish one complete manifest; never retry stale positions from a prior batch.
+    with db:
+        db.execute('DELETE FROM attachments WHERE job=? AND direction=?', (job, direction))
+        db.executemany(
+            "INSERT INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,origin,created) "
+            "VALUES(?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now','localtime'))", rows)
     if saved:
         emit("附件", f"#{job} " + ("收到" if direction == "received" else "备份发送") + f" {len(saved)} 个附件", "INFO")
     return saved
 
 
 def saved_attachments(db, job, direction):
+    items = _attachment_records(db, job, direction)
+    for item in items:
+        try:
+            _read_verified(Path(item['path']), item['size'], item['sha256'], archive=True)
+        except (ValueError, OverflowError, OSError, RuntimeError):
+            item['exists'] = False
+        else:
+            item['exists'] = True
+    return items
+
+
+def _attachment_records(db, job, direction):
     root = attachment_root(db)
     rows = db.execute(
-        "SELECT filename,content_type,size,sha256,stored,origin FROM attachments WHERE job=? AND direction=? ORDER BY position",
+        "SELECT position,filename,content_type,size,sha256,stored,origin FROM attachments WHERE job=? AND direction=? ORDER BY position",
         (job, direction),
     ).fetchall()
     result = []
     for r in rows:
         path = (root / r["stored"]) if root else None
-        result.append(dict(filename=r["filename"], content_type=r["content_type"], origin=r["origin"],
+        result.append(dict(position=r["position"], filename=r["filename"], content_type=r["content_type"], origin=r["origin"],
                            size=r["size"], sha256=r["sha256"], stored=r["stored"],
-                           path=str(path) if path else "", exists=bool(path and path.is_file())))
+                           path=str(path) if path else ""))
     return result
 
 
@@ -584,8 +626,10 @@ def _regular(path):
     return info
 
 
-def _read_verified(path, limit, digest=None):
+def _read_verified(path, limit, digest=None, *, archive=False):
     before = _regular(path)
+    if archive and (not digest or before.st_size != limit):
+        raise AttachmentRejected('changed')
     if before.st_size > limit:
         raise OverflowError(before.st_size)
     with path.open('rb') as stream:
@@ -596,14 +640,14 @@ def _read_verified(path, limit, digest=None):
     if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
             or len(data) != before.st_size or (digest and hashlib.sha256(data).hexdigest() != digest)):
         raise AttachmentRejected('changed')
-    if data.startswith(b'SQLite format 3\x00') or re.search(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', data):
+    if not archive and (data.startswith(b'SQLite format 3\x00') or re.search(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', data)):
         raise AttachmentRejected('content')
     return data
 
 
-def _output_dir(root, job):
+def _output_dir(root, job, prefix="output-"):
     if root:
-        folder = root / f'{job:06d}' / ('output-' + uuid.uuid4().hex)
+        folder = root / f'{job:06d}' / (prefix + uuid.uuid4().hex)
         try:
             if folder.resolve() == folder:
                 folder.mkdir(parents=True, mode=0o700)
@@ -708,9 +752,10 @@ def prepare_outgoing(specs, emit, job, limit, *, root, output, received, questio
 
 def _delivery_files(db, job, limit, emit):
     root = attachment_root(db)
-    copies = saved_attachments(db, job, 'sent')
+    copies = _attachment_records(db, job, 'sent')
     checked, issues = [], []
-    for index, item in enumerate(copies, 1):
+    for item in copies:
+        index = item['position']
         path = Path(item['path'])
         try:
             if not root or path.parent != root / f'{job:06d}' / 'sent':
@@ -1353,12 +1398,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     ambiguous = bool(raw and not supplied and sealed.unparsed_key(raw))
     try:
         if pending:
-            mail_files = saved_attachments(db, pending['id'], 'received')
+            mail_files = _attachment_records(db, pending['id'], 'received')
             for item in mail_files:
-                data = Path(item['path']).read_bytes()
-                if hashlib.sha256(data).hexdigest() != item['sha256']:
-                    raise sealed.InvalidArchive()
-                item['data'] = data
+                item['data'] = _read_verified(Path(item['path']), item['size'], item['sha256'], archive=True)
         locked = sealed.inspect_files(mail_files)
         # Ordinary-mail preferences must not weaken protected requests.
         encrypt = REPLY_MODES[c.get('encrypt_reply', '否')]
@@ -1651,6 +1693,9 @@ def _process(db, c, create, ask, send, emit, j, lane):
                 if output:
                     question += (f'\n\n【本轮成果目录】\n{output}\n新生成的回信附件必须直接保存在此目录。'
                                  '不要复制已有文件到此目录；回传来件或用户明确要求发送的文件请直接引用原路径。')
+                temp = _output_dir(root, j['rowid'], 'temp-')
+                if temp:
+                    question += f'\n\n【本轮临时目录】\n{temp}\n请将临时文件保存在此目录，不要覆盖原件。'
                 result = execution.invoke(db, ask, sid, question, final=True)
                 result, specs = split_reply_attachments(result)
                 attach_issues = []
