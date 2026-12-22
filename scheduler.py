@@ -281,6 +281,7 @@ class Pool:
         self.through = 0
         self.error = None
         self.health_lock = Lock()
+        self.outage_generation = 0
         self.down = False
         self.smtp_down = False
         self.retry_at = 0
@@ -303,18 +304,24 @@ class Pool:
             self.recheck_requested.set()
 
     def probe(self):
+        with self.health_lock:
+            generation = self.outage_generation
         try:
             self.api.probe()
         except Exception as exc:
             raise post.Unavailable('probe') from exc
         with self.health_lock:
+            if generation != self.outage_generation:
+                return generation
             if not self.down:
                 self.emit('OpenCode', '本机检查通过', 'INFO')
             elif self.down == 'probe':
                 self._recovered()
+        return generation
 
     def unavailable(self, *, probe=False):
         with self.health_lock:
+            self.outage_generation += 1
             self.retry_at = time.monotonic() + 30
             self.emit('OpenCode', '本机通道不可用 · 未提交任务保留排队', 'INFO' if self.down else 'ERROR')
             # A passing probe alone cannot clear repeated create/launch failures.
@@ -326,9 +333,9 @@ class Pool:
         self.down = False
         self.retry_at = 0
 
-    def available(self):
+    def available(self, generation):
         with self.health_lock:
-            if self.down:
+            if self.down and generation == self.outage_generation:
                 self._recovered()
 
     def send_answer(self, message):

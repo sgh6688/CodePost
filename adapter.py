@@ -11,10 +11,19 @@ import managed
 import post
 import scheduler
 
-_GATE = '''import subprocess, sys
+# Only the gate can return 125. Never infer non-submission from CLI diagnostics.
+_GATE = '''import os, subprocess, sys
 if sys.stdin.buffer.read(1) != b'1': sys.exit(1)
-args = sys.argv[1] if len(sys.argv)==2 else sys.argv[1:]
-sys.exit(subprocess.run(args,input=sys.stdin.buffer.read(),creationflags=subprocess.CREATE_NO_WINDOW).returncode)
+body = sys.stdin.buffer.read()
+target = sys.argv[1]
+args = sys.argv[2] if target.lower().endswith(('.cmd', '.bat')) else sys.argv[2:]
+if isinstance(args, str) and not os.path.isfile(target): sys.exit(125)
+try:
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+except OSError:
+    sys.exit(125)
+proc.communicate(body)
+sys.exit(1 if proc.returncode & 255 == 125 else proc.returncode)
 '''
 
 
@@ -67,7 +76,7 @@ class Channel(managed.Service):
         win = os.name == 'nt'
         opts = dict(start_new_session=True)
         if win:
-            command = [sys.executable, '-I', '-c', _GATE, *managed._windows_args(command)]
+            command = [sys.executable, '-I', '-c', _GATE, self.executable, *managed._windows_args(command)]
             opts = dict(creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             process = subprocess.Popen(command, cwd=self.directory, stdin=subprocess.PIPE,
@@ -127,6 +136,8 @@ class Channel(managed.Service):
         elapsed = round((time.monotonic()-started)*1000)
         info = f'{stage} · 退出码 {proc.returncode} · {elapsed} ms'
         if proc.returncode:
+            if win and execution and proc.returncode == 125:
+                raise post.Unavailable()
             error = (err[:8192]+out[:2048]).lower()
             hint = '请在同一工程核对 opencode --version、api --help 和 run --help'
             for pattern, tip in [(b'401|403|unauthorized|api.key','核对模型认证与权限'),

@@ -1673,10 +1673,9 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
                     "INFO",
                 )
                 def prepare():
-                    if channel:
-                        channel.probe()
+                    generation = channel.probe() if channel else None
                     try:
-                        return sid or create()
+                        return sid or create(), generation
                     except Exception as exc:
                         # A standalone caller may reject invalid input permanently.
                         if channel is None and isinstance(exc, ValueError):
@@ -1685,7 +1684,7 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
                         raise Unavailable() from exc
 
                 if channel or not sid:
-                    sid = execution.invoke(db, prepare)
+                    sid, generation = execution.invoke(db, prepare)
                 if db.execute(
                     "SELECT 1 FROM jobs WHERE account=? AND sid=? AND state IN ('处理未知','处理失败')",
                     (c['account'], sid),
@@ -1711,7 +1710,7 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
                     question += f'\n\n【本轮临时目录】\n{temp}\n请将临时文件保存在此目录，不要覆盖原件。'
                 result = execution.invoke(db, ask, sid, question, final=True)
                 if channel:
-                    channel.available()
+                    channel.available(generation)
                 result, specs = split_reply_attachments(result)
                 attach_issues = []
                 attached = False

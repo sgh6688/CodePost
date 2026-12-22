@@ -1,9 +1,11 @@
+import sys
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import adapter
 import audit
 import desk
 import inbox_console
@@ -84,6 +86,40 @@ class Recovery(TestCase):
         self.assertEqual([a.args[0] for a in api.ask.call_args_list], ['ses_a', 'ses_a'])
         self.assertEqual((api.create.call_count, len(sent)), (3, 2))
         self.assertIn('恢复', self.health('opencode'))
+
+    def test_old_answer_cannot_clear_new_submit_outage(self):
+        db = self.enterContext(closing(post.open_db(self.path)))
+        api = Mock()
+        pool = scheduler.Pool(self.home, C, api, Mock(), desk.record)
+        api.create.return_value = 'ses_a'
+        deadlines = []
+
+        def answer(*args):
+            pool.unavailable()
+            deadlines.append(pool.retry_at)
+            return 'answer'
+
+        api.ask.side_effect = answer
+        post.enqueue(db, mail(), C)
+        pool.publish(db)
+        self.assertTrue(pool.work(db, 'model'))
+        self.assertEqual((pool.down, pool.retry_at), ('submit', deadlines[0]))
+        self.assertIn('不可用', self.health('opencode'))
+
+    def test_old_probe_cannot_clear_new_probe_outage(self):
+        api = Mock()
+        pool = scheduler.Pool(self.home, C, api, Mock(), Mock())
+        pool.unavailable(probe=True)
+        deadlines = []
+
+        def delayed_probe():
+            pool.unavailable(probe=True)
+            deadlines.append(pool.retry_at)
+
+        api.probe.side_effect = delayed_probe
+        pool.probe()
+        self.assertEqual((pool.down, pool.retry_at), ('probe', deadlines[0]))
+
     def test_direct_create_failure_releases_claim(self):
         db = self.enterContext(closing(post.open_db(self.path)))
         post.enqueue(db, mail(), C)
@@ -114,6 +150,26 @@ class Recovery(TestCase):
         self.assertFalse(pool.work(db, 'model'))
         self.assertEqual(api.ask.call_count, 1)
         self.assertEqual(db.execute('SELECT state FROM jobs WHERE rowid=2').fetchone()[0], '处理未知')
+
+    def test_windows_gate_only_requeues_before_cli_launch(self):
+        api = adapter.Channel(self.home, Mock())
+        api.executable = str(self.home / 'missing.exe')
+        # Exercise both real subprocesses even on non-Windows hosts.
+        flags = getattr(adapter.subprocess, 'CREATE_NO_WINDOW', 0)
+        gate = f'import subprocess; subprocess.CREATE_NO_WINDOW = {flags}\n' + adapter._GATE
+        with patch('adapter.os') as platform, \
+                patch('adapter.subprocess.CREATE_NO_WINDOW', flags, create=True), \
+                patch('adapter._GATE', gate), patch('managed.windows_job'), \
+                patch('scheduler.current', return_value=scheduler.Execution(1, 1, Mock())):
+            platform.name = 'nt'
+            with self.assertRaises(post.Unavailable):
+                api.call('run', ['run'], b'question')
+            api.executable = sys.executable
+            echo = 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())'
+            self.assertEqual(api.call('run', ['-c', echo], b'question'), b'question')
+            script = "import sys; print('FileNotFoundError', file=sys.stderr); sys.exit(125)"
+            with self.assertRaises(post.ChannelError):
+                api.call('run', ['-c', script], b'question')
 
     def test_service_process_exit_and_connection_refused_before_request(self):
         db = self.enterContext(closing(post.open_db(self.path)))
