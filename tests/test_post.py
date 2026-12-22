@@ -53,6 +53,13 @@ class Tests(unittest.TestCase):
         m = mail()
         del m["From"]
         self.assertIsNone(p.admit(m, C))
+        from email import message_from_bytes, policy
+        raw = ('From: "=?utf-8?B?5byg5LiJ?=" <a@example.org>\r\n'
+               'To: bot@example.org\r\nSubject: [OC] 验收入口\r\n'
+               'Message-ID: <quoted-encoded@example.org>\r\n\r\nhello').encode()
+        quirky = message_from_bytes(raw, policy=policy.default)
+        self.assertTrue(quirky['From'].defects)
+        self.assertEqual(p.admit(quirky, C), A)
         for args in (
             dict(key=" "),
             dict(allow=[]),

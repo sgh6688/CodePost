@@ -21,6 +21,8 @@ import sealed
 ADDRESS = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
 REPLY_MODES = {"否": 0, "是": 1, "仅附件": 2}  # Preserve legacy envelope values.
 MID = r"<[^<>\s@]+@[^<>\s@]+>"
+BENIGN_FROM_DEFECTS = {'encoded word inside quoted string',
+                       'missing trailing whitespace after encoded-word'}
 SIGNATURE = "--\nCodePost 飞笺\n很惭愧，只做了一点微小的工作"
 MAIL_MB = 20
 MAX_MAIL_MB = 200
@@ -183,7 +185,7 @@ def admit(m, c, emit=lambda *args: None):
         return reject("系统邮件或自动回复")
     # Authentication is enforced by the internal mail system, not by this parser.
     f = m["From"]
-    if f.defects or len(f.addresses) != 1:
+    if len(f.addresses) != 1 or any(str(d).lower() not in BENIGN_FROM_DEFECTS for d in f.defects):
         return reject("发件人格式异常")
     a = f.addresses[0].addr_spec
     if a not in c["allow"]:
