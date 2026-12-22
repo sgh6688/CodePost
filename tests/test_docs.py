@@ -38,7 +38,7 @@ class Documentation(unittest.TestCase):
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
         self.assertIn('v2.3.0', read(ROOT / 'README.md'))
-        self.assertIn('## [2.3.0] - 2026-12-22', read(ROOT / 'CHANGELOG.md'))
+        self.assertIn('## [2.3.0] - 2026-12-23', read(ROOT / 'CHANGELOG.md'))
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
             self.assertIn('**产品版本：2.3.0**', read(DOCS / (name + '.md')), name)
         self.assertIn('CodePost-2.3.0.zip', read(DOCS / '使用手册.md'))
