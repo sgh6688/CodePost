@@ -113,6 +113,11 @@ def prompt(question, files=(), guard_text=None):
     return "\n".join(lines)
 
 def validate(c):
+    for name, label, default, maximum in [('concurrency', '并发上限', '3', 8),
+                                          ('timeout_minutes', '任务超时（分钟）', '60', 240)]:
+        value = c.get(name, default)
+        if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,2}', value) or int(value) > maximum:
+            raise ValueError(f'{label}：请填写 1–{maximum} 之间的整数')
     interval=c.get('poll_seconds',30)
     if type(interval) is not int or not 10 <= interval <= 900:
         raise ValueError('收信间隔：请填写 10–900 之间的整数（秒）')
@@ -155,6 +160,10 @@ def validate(c):
         from pathlib import Path
         work = Path(c['workspace']).resolve()
         app = Path(__file__).resolve().parent
+        if c.get('data_dir'):
+            data = Path(c['data_dir']).resolve()
+            if work == data or work in data.parents or data in work.parents:
+                raise ValueError('工程目录和数据目录不能相同或相互包含')
         if not Path(c['workspace']).is_absolute() or work == app or work in app.parents or app in work.parents or (work.exists() and not work.is_dir()):
             raise ValueError('请使用与程序目录相互独立的专用工作目录（绝对路径）')
     for k in ("imap", "smtp", "api"):
@@ -170,12 +179,22 @@ def validate(c):
     return c
 
 
+def _header_values(m, name):
+    # Use wire values: the structured Message-ID parser can discard trailing junk.
+    return [' '.join(str(value).split()) for key, value in m.raw_items()
+            if key.lower() == name.lower()]
+
+
+def _message_id(m):
+    return next((v for v in reversed(_header_values(m, 'Message-ID')) if re.fullmatch(MID, v)), '')
+
+
 def admit(m, c, emit=lambda *args: None):
     def reject(reason):
         emit("收件", "未回复 · 忽略：" + reason, "INFO")
 
     validate(c)
-    if any(len(m.get_all(k, [])) != 1 for k in ("From", "Subject", "Message-ID")):
+    if any(len(m.get_all(k, [])) != 1 for k in ("From", "Subject")):
         return reject("必要邮件头缺失或重复")
     if (
         any(
@@ -203,7 +222,7 @@ def admit(m, c, emit=lambda *args: None):
         return reject("发件人格式异常")
     if a not in c["allow"]:
         return reject("不在白名单")
-    if c["key"] not in str(m["Subject"]) or not re.fullmatch(MID, str(m["Message-ID"])):
+    if c["key"] not in str(m["Subject"]) or not _message_id(m):
         return reject("主题标记或邮件标识不符合")
     if (
         len(m.get_all("To", [])) != 1
@@ -506,6 +525,14 @@ def prepare_outgoing(specs, emit=lambda *args: None, job=0, limit=None):
 
 def open_db(path, emit=lambda *args: None):
     db = sqlite3.connect(path, timeout=10)
+    try:
+        return _initialize_db(db, emit)
+    except BaseException:
+        db.close()
+        raise
+
+
+def _initialize_db(db, emit):
     db.row_factory = sqlite3.Row
     db.executescript("""
     PRAGMA secure_delete=ON;
@@ -540,10 +567,24 @@ def open_db(path, emit=lambda *args: None):
     CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY);
     INSERT OR IGNORE INTO archive SELECT rowid,question,result,NULL FROM jobs WHERE NOT EXISTS (SELECT 1 FROM migrations WHERE name='archive_v1') AND rowid NOT IN (SELECT job FROM archive);
     INSERT OR IGNORE INTO migrations VALUES('archive_v1');
+    CREATE TABLE IF NOT EXISTS claims(job INTEGER PRIMARY KEY, phase TEXT, sid TEXT, started REAL,
+        minutes INTEGER, cancelled INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS exceptions(job INTEGER PRIMARY KEY, code TEXT, elapsed INTEGER, minutes INTEGER);
+    BEGIN IMMEDIATE;
     CREATE TEMP TABLE recovering AS SELECT rowid AS id,state,delivery FROM jobs WHERE state='处理中' OR delivery='发送中';
+    INSERT OR REPLACE INTO exceptions SELECT j.rowid,
+        CASE WHEN j.state='已收到' THEN 'cancel-before' WHEN c.cancelled=1 THEN 'cancel' ELSE 'restart' END,
+        NULL,c.minutes FROM jobs j LEFT JOIN claims c ON c.job=j.rowid
+        WHERE j.state='处理中' OR (c.cancelled=1 AND j.state='已收到');
+    UPDATE jobs SET state='未提交',question=NULL,result='手动终止，任务未提交。',delivery='待投递'
+        WHERE state='已收到' AND rowid IN (SELECT job FROM claims WHERE cancelled=1);
+    DELETE FROM claims;
     UPDATE jobs SET state='处理未知',question=NULL,result='处理状态未知，服务曾中断，请联系管理员核实，不要重复提交。',delivery='待投递' WHERE state='处理中';
     UPDATE jobs SET delivery='投递未知' WHERE delivery='发送中';
+    COMMIT;
     CREATE TABLE IF NOT EXISTS intake(id INTEGER PRIMARY KEY,stamp TEXT,uid INTEGER,box TEXT,account TEXT,owner TEXT,mid TEXT,subject TEXT,question TEXT,disposition TEXT,code TEXT,detail TEXT,job INTEGER,rid TEXT,reply TEXT,replied TEXT,UNIQUE(account,owner,mid));
+    UPDATE intake SET reply='未知' WHERE reply='提醒发送中';
+    CREATE INDEX IF NOT EXISTS pending_rate ON intake(account) WHERE reply='待提醒';
     CREATE INDEX IF NOT EXISTS intake_time ON intake(stamp);
     CREATE INDEX IF NOT EXISTS intake_owner ON intake(owner,stamp);
     CREATE INDEX IF NOT EXISTS intake_disp ON intake(disposition);
@@ -586,6 +627,12 @@ def finish_intake(db, iid, disposition, code="", detail="", job=None):
 
 
 def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
+    import scheduler
+    if scheduler.defer_rate():
+        with db:
+            db.execute("UPDATE intake SET reply='待提醒',replied=? WHERE id=?", (stamp_now(), iid))
+        emit('限流', f'流水 #{iid} 提醒已排队', 'INFO')
+        return
     status = "未发送"
     from checks import reason
     if send_notice is not None:
@@ -666,6 +713,76 @@ FRESH_TASK = re.compile(
 )
 
 
+def _reference_job(db, account, token):
+    rows = db.execute('SELECT rowid AS id, owner, rid, sid FROM jobs '
+                      'WHERE account=? AND (mid=? OR rid=?) LIMIT 2',
+                      (account, token, token)).fetchall()
+    return rows
+
+
+def _reply_reference(db, account, sender, m, subject, emit):
+    direct = _header_values(m, 'In-Reply-To')
+    chains = _header_values(m, 'References')
+    parents = {token for value in direct for token in value.split()}
+    tails = {value.split()[-1] for value in chains if value}
+    # Ignore duplicate placeholder fields only when a valid sibling exists.
+    # A second plausible identifier is never discarded to force a match.
+    def clean(values):
+        if any(re.fullmatch(MID, v) for v in values):
+            return {v for v in values if any(ch in v for ch in '<>@')}
+        return values
+    if len(direct) > 1:
+        parents = clean(parents)
+    if len(chains) > 1:
+        tails = clean(tails)
+    candidates = parents | tails
+    invalid = any(not re.fullmatch(MID, token) for token in candidates)
+    conflict = len(parents) > 1 or len(tails) > 1
+    if not invalid and not conflict and len(candidates) == 2:
+        # Only accept a stale tail for a unique local parent, never for a
+        # different conversation or a cross-mail continuation.
+        rows = _reference_job(db, account, next(iter(parents)))
+        tail = _reference_job(db, account, next(iter(tails)))
+        conflict = (len(rows) != 1 or rows[0]['owner'] != sender
+                    or (rows[0]['sid'] and session_owner(db, account, rows[0]['sid']) != sender)
+                    or len(tail) > 1)
+        if not conflict and tail and tail[0]['id'] != rows[0]['id']:
+            conflict = (tail[0]['owner'] != sender or not rows[0]['sid']
+                        or rows[0]['sid'] != tail[0]['sid'])
+    reply = re.match(r'^(re|回复|答复|转发|fw|fwd)\s*[:：]', subject, re.I)
+    if invalid or conflict or (not candidates and (direct or chains or reply)):
+        parent = '?'
+    else:
+        parent = next(iter(parents or tails), '')
+    if direct or chains or reply:
+        status = '格式异常' if invalid else '冲突' if conflict else '缺失' if not candidates else '有效'
+        agreement = '未知' if not parents or not tails else '是' if parents == tails else '否'
+        emit('收件', f'引用摘要 · In-Reply-To={len(direct)} · References={len(chains)} · '
+             f'候选数={len(candidates)} · 末项一致={agreement} · {status}', 'INFO')
+    return parent, candidates
+
+
+def _own_fresh_target(db, account, sender, candidates):
+    # Evidence for detachment only. Never select a thread from conflicting IDs.
+    if len(candidates) > 16:  # bound database work on malformed input
+        return False
+    known = False
+    for token in candidates:
+        if not re.fullmatch(MID, token):
+            continue
+        rows = _reference_job(db, account, token)
+        if not rows:
+            continue
+        if len(rows) != 1 or rows[0]['owner'] != sender:
+            return False
+        if db.execute('SELECT 1 FROM envelopes WHERE job=? AND waiting=1',
+                      (rows[0]['id'],)).fetchone():
+            return False
+        if sender != account or token == rows[0]['rid']:
+            known = True
+    return known
+
+
 def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
     from diagnostics import is_diagnostic
     if is_diagnostic(m):
@@ -674,38 +791,14 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     a = admit(m, c, emit)
     if not a:
         return
+    mid = _message_id(m)
     if db.execute(
-        'SELECT 1 FROM jobs WHERE account=? AND rid=?', (c['account'], str(m['Message-ID']))
+        'SELECT 1 FROM jobs WHERE account=? AND rid=?', (c['account'], mid)
     ).fetchone():
         emit('收件', '未回复 · 忽略本机已生成的回复', 'INFO')
         return
     subject = str(m["Subject"])
-    mid = str(m["Message-ID"])
-    parent = str(m.get("In-Reply-To", "")).strip()
-    refs = str(m.get("References", "")).split()
-    if not parent and refs:
-        parent = refs[-1]
-    if a == c['account']:
-        # Self-mail must reply to our outgoing ID, never to the original request.
-        if (parent and not db.execute('SELECT 1 FROM jobs WHERE account=? AND rid=?',
-                (a,parent)).fetchone()) or (not parent and re.match(r'^(re|回复|答复)\s*[:：]',subject,re.I)):
-            emit('收件','未回复 · 单邮箱防回环：请回复系统答复或新建邮件','WARN')
-            return
-    if (
-        len(m.get_all("In-Reply-To", [])) > 1
-        or len(m.get_all("References", [])) > 1
-        or (parent and not re.fullmatch(MID, parent))
-        or (refs and refs[-1] != parent)
-        or (
-            not parent
-            and (
-                "In-Reply-To" in m
-                or "References" in m
-                or re.search(r"^(re|回复|答复|转发|fw|fwd)\s*[:：]", subject, re.I)
-            )
-        )
-    ):
-        parent = "?"
+    parent, candidates = _reply_reference(db, c['account'], a, m, subject, emit)
     if db.execute(
         'SELECT 1 FROM jobs WHERE account=? AND owner=? AND mid=?',
         (c["account"], a, mid),
@@ -718,6 +811,14 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             raw = body(m)
         except (ValueError, LookupError):
             raw = None
+    malformed = parent == '?' and ('In-Reply-To' in m or 'References' in m)
+    detach = (malformed and raw and raw.strip().splitlines()[0].strip() == '新建会话'
+              and _own_fresh_target(db, c['account'], a, candidates))
+    if a == c['account'] and parent and not detach:
+        # Self-mail must reply to our outgoing ID, never to the original request.
+        if not db.execute('SELECT 1 FROM jobs WHERE account=? AND rid=?', (a, parent)).fetchone():
+            emit('收件','未回复 · 单邮箱防回环：请回复系统答复或新建邮件','WARN')
+            return
     q, supplied, mode = sealed.controls(raw)
     email_text = sealed.redact_controls(raw) if raw is not None else None
     pending = db.execute(
@@ -754,12 +855,16 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     if not cur.rowcount:
         emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
         return
+    meta["intake"] = iid
     intake_note(db, iid, "已收件", brief(subject, 100))
 
     since = stamp_now(timedelta(seconds=60))
     count = db.execute(
-        "SELECT COUNT(*) FROM intake WHERE account=? AND owner=? AND stamp>? AND disposition IN ('已建任务','安全拦截','限流')",
-        (c["account"], a, since),
+        # Earlier committed reservations count even if the other process is
+        # still admitting its mail. Later reservations must not penalize us.
+        "SELECT COUNT(*) FROM intake WHERE account=? AND owner=? AND stamp>? AND id<? "
+        "AND (disposition IS NULL OR disposition IN ('已建任务','安全拦截','限流'))",
+        (c["account"], a, since, iid),
     ).fetchone()[0]
     limit = rate_limit(c)
     if count >= limit:
@@ -771,11 +876,13 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             )
         intake_note(db, iid, "限流", f"窗口 {count}/{limit}")
         emit("收件", f"限流 · 发件人 {a} · 窗口 {count}/{limit}", "WARN")
-        prior = db.execute(
-            "SELECT 1 FROM intake WHERE account=? AND owner=? AND stamp>? AND disposition='限流' AND replied IS NOT NULL LIMIT 1",
-            (c["account"], a, since),
-        ).fetchone()
-        if prior:
+        # Reserve the window before either a slow SMTP call or async dispatch.
+        with db:
+            reserved = db.execute("""UPDATE intake SET reply='提醒发送中',replied=? WHERE id=?
+                AND NOT EXISTS (SELECT 1 FROM intake WHERE account=? AND owner=? AND stamp>?
+                AND disposition='限流' AND replied IS NOT NULL)""",
+                (stamp_now(), iid, c['account'], a, since)).rowcount
+        if not reserved:
             emit('限流', f'流水 #{iid} 窗口内已提醒，不再发送', 'INFO')
         else:
             _rate_notice(db, c, iid, a, subject, mid, rid, send_notice, emit)
@@ -788,8 +895,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             return
         q, parent, mode = pending['question'], pending['parent'], pending['encrypted']
     # Never reinterpret a password challenge, quoted history, or a ZIP entry as a command.
-    malformed = parent == '?' and ('In-Reply-To' in m or 'References' in m)
-    fresh = FRESH_TASK.match(q) if q and not pending and not problem and not malformed else None
+    fresh = None
+    if q and not pending and not problem and (not malformed or detach):
+        fresh = FRESH_TASK.match(q)
     if fresh:
         q = q[fresh.end():].strip()
         parent = ''
@@ -809,6 +917,11 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             (c["account"], a, mid, parent, subject, q, problem or "收件处理曾中断，未执行，请重发。", rid),
         )
         jid = cur.lastrowid
+        if cur.rowcount and meta.get('manual'):
+            # Manual intake runs outside the worker poll/publish barrier. Reserve
+            # the new job in the same commit until guard, ZIP and files finish.
+            db.execute("INSERT INTO claims(job,phase) VALUES(?,'intake')", (jid,))
+            meta['reserved'] = jid
     if not cur.rowcount:
         emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
         return
@@ -821,6 +934,18 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         intake_note(db, iid, "入队", f"任务 #{jid} · 失败说明")
         emit("解析", f"#{jid} 未处理 · 原因：{brief(problem, 300)}", "WARN")
         return
+    if pending:
+        # Competing manual and automatic replies can both have read consumed=0.
+        # Only the winner may unlock files or publish a successor challenge.
+        with db:
+            won = db.execute('UPDATE envelopes SET consumed=1 WHERE job=? AND consumed=0',
+                             (pending['id'],)).rowcount
+            if not won:
+                db.execute("UPDATE jobs SET state='已撤销',delivery='取消',question=NULL,result=NULL WHERE rowid=?", (jid,))
+        if not won:
+            finish_intake(db, iid, '已忽略', detail='补口令请求已处理，忽略重复回复')
+            emit('加密', f'流水 #{iid} 补口令请求已处理，忽略重复回复', 'WARN')
+            return
     def blocked(question):
         hit = guard.check(question, guard_words(c)) if question else None
         if not hit:
@@ -903,9 +1028,6 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 mail_files.remove(request)
                 q = ((q or '').strip() + '\n' + task).strip()
                 if blocked(q):
-                    if pending:
-                        with db:
-                            db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
                     return
             if requests or not q or not q.strip():
                 q = q if q and q.strip() else '请阅读附件并概述内容。'
@@ -932,8 +1054,6 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                    ('无法解压加密 ZIP。' if locked else '加密回信缺少口令。')) +
                   '请直接回复本邮件，正文单独一行填写“口令：你的口令”，无需重发附件。邮件中口令是明文，请勿使用登录密码。')
         with db:
-            if pending:
-                db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
             db.execute('INSERT INTO crypto_history VALUES(?,?,?,?,NULL,?)',
                        (jid, incoming, scope, '待补口令', '仅发送补口令提示'))
             db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(?,?,1)', (jid, int(encrypt)))
@@ -979,8 +1099,6 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             emit("附件", f"#{jid} 未处理 · 附件保存失败", "WARN")
             return
     with db:
-        if pending:
-            db.execute('UPDATE envelopes SET consumed=1 WHERE job=?', (pending['id'],))
         db.execute('UPDATE jobs SET result=NULL WHERE rowid=?', (jid,))
     emit('队列', f'#{jid} 入队 · {incoming} · {scope} · 口令来源：{source} · 附件 {len(mail_files)} 个', 'INFO')
     if not q:
@@ -1036,16 +1154,22 @@ def reply(j, attachments=(), note="", encrypted=False):
     return m
 
 
-def step(db, c, create, ask, send, emit=lambda *args: None):
+def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None):
+    import scheduler
+    validate(c)
+    j = scheduler.claim(db, c, lane, through)
+    if j is None:
+        return False
+    try:
+        return _process(db, c, create, ask, send, emit, j, lane)
+    finally:
+        scheduler.release(db, j['rowid'])
+
+
+def _process(db, c, create, ask, send, emit, j, lane):
+    import scheduler
     from checks import reason
 
-    validate(c)
-    j = db.execute(
-        "SELECT rowid,* FROM jobs WHERE account=? AND (state='已收到' OR delivery='待投递') AND (state='已收到' OR due<=?) ORDER BY rowid LIMIT 1",
-        (c["account"], time.time()),
-    ).fetchone()
-    if not j:
-        return False
     emit('队列', f"#{j['rowid']} 取出任务 · {j['state']} / {j['delivery']} · 已失败 {j['attempt']} 次", 'INFO')
     envelope = db.execute('SELECT encrypted FROM envelopes WHERE job=? AND waiting=0', (j['rowid'],)).fetchone()
     encrypted = envelope[0] if envelope else 0
@@ -1066,6 +1190,7 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
             emit('投递', f"#{j['rowid']} 会话授权或关联已变化，取消重投", 'WARN')
             return True
     if j["state"] == "已收到":
+        failure = None
         sid, blocked_parent, refusal = resolve_parent(db, c, j['owner'], j['parent'], j['subject'])
         state = "未提交"
         result = ""
@@ -1089,24 +1214,29 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
                       "在正文中写明任务要求和必要的背景，并重新附上所需附件。")
             emit("解析", f"#{j['rowid']} 本次任务未执行 · {detail} · 将发送处理提示", "WARN")
         elif sid or not j["parent"] or blocked_parent:
+            execution = scheduler.Execution(j['rowid'], int(c.get('timeout_minutes', 60)), emit)
             try:
                 emit(
                     "OpenCode",
                     f"#{j['rowid']} " + ("续接会话" if sid else "创建会话"),
                     "INFO",
                 )
-                sid = sid or create()
+                sid = sid or execution.invoke(db, create)
                 if db.execute(
-                    "SELECT 1 FROM jobs WHERE sid=? AND state IN ('处理未知','处理失败')",
-                    (sid,),
+                    "SELECT 1 FROM jobs WHERE account=? AND sid=? AND state IN ('处理未知','处理失败')",
+                    (c['account'], sid),
                 ).fetchone():
+                    failure = 'blocked'
                     raise ValueError()
-                change(db, j, state="处理中", sid=sid)
+                with db:
+                    db.execute('UPDATE claims SET sid=? WHERE job=?', (sid, j['rowid']))
+                    db.execute("UPDATE jobs SET state='处理中',sid=? WHERE rowid=?", (sid, j['rowid']))
                 state = "处理未知"
                 result = "处理状态未知，请联系管理员核实，不要重复提交。"
                 started = time.monotonic()
                 emit("OpenCode", f"#{j['rowid']} 已定位会话，提交本轮问题", "INFO")
-                result = ask(sid, prompt(j["question"], saved_attachments(db, j["rowid"], "received"), guard_template(c)))
+                question = prompt(j['question'], saved_attachments(db, j['rowid'], 'received'), guard_template(c))
+                result = execution.invoke(db, ask, sid, question, final=True)
                 result, specs = split_reply_attachments(result)
                 attach_issues = []
                 attached = False
@@ -1130,23 +1260,43 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
                     "INFO",
                 )
                 state = "已有答复"
+            except scheduler.Stopped as exc:
+                failure = exc.args[0]
+                if state == '未提交':
+                    failure += '-before'
+                elif execution.terminated:
+                    failure += '-killed'
             except ModelError:
+                failure = 'model'
                 emit("OpenCode", f"#{j['rowid']} 处理失败 · 原因：模型报告错误 · 将发送失败说明", "ERROR")
                 state = "处理失败"
-                result = "OpenCode 处理失败，请先核实执行情况再新建邮件。"
             except Exception as e:
+                failure = failure or ('create' if state == '未提交' else 'error')
                 emit("OpenCode", f"#{j['rowid']} 处理异常 · 原因：{reason(e)} · 将发送" + ("未提交" if state == "未提交" else "处理未知") + "说明", "ERROR")
-                if state == "未提交":
-                    result = "未提交：服务不可用或会话中断，请核实后新建邮件。"
-        change(
-            db, j, state=state, question=None, result=result, delivery="待投递", sid=sid
-        )
+        with db:
+            if failure:
+                fields = (j['rowid'], failure, int(execution.elapsed()), execution.minutes)
+                result = scheduler.notice(*fields)
+                db.execute('INSERT INTO exceptions VALUES(?,?,?,?)', fields)
+            db.execute("UPDATE jobs SET state=?,question=NULL,result=?,delivery='待投递',sid=? WHERE rowid=?",
+                       (state, result, sid, j['rowid']))
+            db.execute("UPDATE claims SET phase='send' WHERE job=?", (j['rowid'],))
+        if failure:
+            emit('OpenCode', result, 'WARN')
+        if lane == 'model':
+            return True
         j = db.execute(
             "SELECT rowid,* FROM jobs WHERE rowid=?", (j["rowid"],)
         ).fetchone()
     change(db, j, delivery="发送中")
     subj = "Re: " + re.sub("^(Re: )+", "", j["subject"], flags=re.I)
-    all_outgoing = saved_attachments(db, j["rowid"], "sent")
+    failure = db.execute('SELECT * FROM exceptions WHERE job=?', (j['rowid'],)).fetchone()
+    cleanup_key = encrypted
+    if failure:
+        # Never take plaintext from jobs.result, even on manual redelivery.
+        j = dict(j, subject='飞笺任务处理提示', result=scheduler.notice(*failure))
+        encrypted = 0
+    all_outgoing = [] if failure else saved_attachments(db, j["rowid"], "sent")
     outgoing = [a for a in all_outgoing if a["exists"]]
     note = ""
     if len(outgoing) != len(all_outgoing):
@@ -1201,7 +1351,7 @@ def step(db, c, create, ask, send, emit=lambda *args: None):
             "INFO",
         )
         change(db, j, delivery="SMTP已接收", result=None)
-        if encrypted:
+        if cleanup_key:
             sealed.forget(j["rid"])
     return True
 
@@ -1239,15 +1389,21 @@ class API:
         if not password:
             raise ValueError("请设置 OpenCode 服务密码")
         self.port = c["api_port"]
+        self.timeout = int(c.get('timeout_minutes', 60)) * 60
         self.auth = (
             "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
         )
 
     def request(self, method, url, data=None):
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", self.port, timeout=600 if url.endswith("/message") else 20
-        )
+        import scheduler
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=20)
         try:
+            if url.endswith('/message'):
+                execution = scheduler.current()
+                conn.connect()
+                if execution:
+                    execution.check()
+                conn.sock.settimeout(execution.seconds if execution else self.timeout)
             conn.request(
                 method,
                 url,
@@ -1446,8 +1602,72 @@ def poll(db, c, pw, emit=lambda *args: None):
     return result
 
 
-def _poll(db, c, pw, emit, mark):
+def receive_uid(db, c, pw, box, key, uid, emit, mark, expected=None):
     from checks import reason
+    mark(f'读取 UID {int(uid)}')
+    meta = {"uid": int(uid), "box": key}
+    notice = lambda msg: smtp(c, pw, msg, lambda text: emit('SMTP', f'限流提醒 UID {int(uid)} · {text}', 'INFO'))
+
+    def submit(message, problem=None):
+        if expected and (admit(message, c), _message_id(message)) != expected:
+            emit('收件', '未回复 · 手动选择与当前邮件不匹配', 'WARN')
+            return
+        meta['manual'] = expected is not None
+        handle = None
+        if expected:
+            import desk
+            handle = desk.lock_open(attachment_root(db).parent,'admission.lock')
+            if handle is None:
+                raise RuntimeError('正在恢复历史，请稍后重试')
+        try:
+            enqueue(db, message, c, emit, problem=problem, meta=meta, send_notice=notice)
+        finally:
+            try:
+                if 'reserved' in meta:
+                    with db:
+                        db.execute("DELETE FROM claims WHERE job=? AND phase='intake'", (meta.pop('reserved'),))
+            finally:
+                if handle is not None:
+                    desk.lock_close(handle)
+
+    try:
+        m = fetch(box, uid, c)
+        if m:
+            mark(f'解析和准入 UID {int(uid)}')
+            submit(m)
+        else:
+            emit("收件", "邮件已移除或无法读取，未回复", "WARN")
+    except Oversize as e:
+        emit('收件', f'UID {int(uid)} 超过读取上限 {e.limit} 字节 · 仅处理邮件头', 'WARN')
+        problem = (
+            f"邮件未处理：邮件或附件过大。当前附件上限为 {fmt_mb(mail_bytes(c))} MB，"
+            f"整封邮件含编码读取上限约 {fmt_mb(e.limit)} MB。"
+            "请压缩、拆分附件，或在设置中调高「附件上限」后重发。"
+        )
+        submit(e.message, problem)
+    except (
+        ValueError,
+        IndexError,
+        UnicodeError,
+        LookupError,
+        AttributeError,
+        RecursionError,
+    ) as exc:
+        emit('收件', f'UID {int(uid)} 邮件解析异常 · {type(exc).__name__} · 尝试仅取邮件头', 'WARN')
+        try:
+            header = fetch_headers(box, uid)
+            if header:
+                submit(header, "邮件未处理：邮件内容解析失败或格式异常，请改用纯文本、规范格式重发。")
+            else:
+                emit('收件', f'UID {int(uid)} 无可用邮件头，未回复', 'WARN')
+        except Exception as exc:
+            emit('收件', f'UID {int(uid)} 邮件头补读或提示入队失败 · {reason(exc)} · 请人工核对该邮件', 'ERROR')
+            if isinstance(exc,(OSError,sqlite3.Error,imaplib.IMAP4.error)):
+                raise
+    return meta.get('intake')
+
+
+def _poll(db, c, pw, emit, mark):
     with inbox(c, pw, mark) as box:
         mark('读取邮箱世代和收件进度')
         validity, next_uid = mailbox_ids(box, defer_search=True)
@@ -1470,43 +1690,7 @@ def _poll(db, c, pw, emit, mark):
         found = [u for u in data[0].split() if int(u) > last]
         mark(f'发现 {len(found)} 封 · 本轮处理 {min(30,len(found))} 封')
         for uid in found[:30]:
-            mark(f'读取 UID {int(uid)}')
-            meta = {"uid": int(uid), "box": key}
-            notice = lambda msg: smtp(c, pw, msg, lambda text: emit('SMTP', f'限流提醒 UID {int(uid)} · {text}', 'INFO'))
-            try:
-                m = fetch(box, uid, c)
-                if m:
-                    mark(f'解析和准入 UID {int(uid)}')
-                    enqueue(db, m, c, emit, meta=meta, send_notice=notice)
-                else:
-                    emit("收件", "邮件已移除或无法读取，未回复", "WARN")
-            except Oversize as e:
-                emit('收件', f'UID {int(uid)} 超过读取上限 {e.limit} 字节 · 仅处理邮件头', 'WARN')
-                problem = (
-                    f"邮件未处理：邮件或附件过大。当前附件上限为 {fmt_mb(mail_bytes(c))} MB，"
-                    f"整封邮件含编码读取上限约 {fmt_mb(e.limit)} MB。"
-                    "请压缩、拆分附件，或在设置中调高「附件上限」后重发。"
-                )
-                enqueue(db, e.message, c, emit, problem=problem, meta=meta, send_notice=notice)
-            except (
-                ValueError,
-                IndexError,
-                UnicodeError,
-                LookupError,
-                AttributeError,
-                RecursionError,
-            ) as exc:
-                emit('收件', f'UID {int(uid)} 邮件解析异常 · {type(exc).__name__} · 尝试仅取邮件头', 'WARN')
-                try:
-                    header = fetch_headers(box, uid)
-                    if header:
-                        enqueue(db, header, c, emit, problem="邮件未处理：邮件内容解析失败或格式异常，请改用纯文本、规范格式重发。", meta=meta, send_notice=notice)
-                    else:
-                        emit('收件', f'UID {int(uid)} 无可用邮件头，未回复', 'WARN')
-                except Exception as exc:
-                    emit('收件', f'UID {int(uid)} 邮件头补读或提示入队失败 · {reason(exc)} · 请人工核对该邮件', 'ERROR')
-                    if isinstance(exc,(OSError,sqlite3.Error,imaplib.IMAP4.error)):
-                        raise
+            receive_uid(db, c, pw, box, key, uid, emit, mark)
             with db:
                 db.execute("UPDATE cursor SET uid=? WHERE box=?", (int(uid), key))
             mark(f'进度已提交 UID {int(uid)}')
@@ -1516,6 +1700,12 @@ def _poll(db, c, pw, emit, mark):
 def retry(db, c, number):
     validate(c)
     with db:
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        row = db.execute("SELECT owner,subject FROM jobs WHERE rowid=? AND account=? "
+                         "AND rowid NOT IN (SELECT job FROM claims)", (number, c['account'])).fetchone()
+        if not row or row[0] not in c['allow'] or c['key'] not in (row[1] or ''):
+            return False
         return (
             db.execute(
                 "UPDATE jobs SET delivery='待投递',attempt=0,due=0 WHERE rowid=? AND account=? AND delivery='投递失败' AND result IS NOT NULL",

@@ -1,6 +1,7 @@
 """Local read-only management snapshot and bounded diagnostic log."""
 
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -17,14 +18,27 @@ def console_dir(folder):
     return (folder.parent if folder.name == 'data' else folder) / 'console'
 
 
-def log_path(folder):
+LOG_TABLES = {'task': 'task_ops', 'system': 'ops'}
+TASK_AREAS = {'收件', '邮件', '任务', '附件', '恢复', '限流', '加密', '会话', '解析', '队列', '投递', '重投', '模型', '安全拦截'}
+
+
+def log_kind(area, detail):
+    # Self-checks share protocol names with job events, but never a job prefix.
+    if area == 'OpenCode' and re.match(r'^#[0-9]+ 运行中 · 已耗时 ', detail):
+        return 'system'
+    if area in ('SMTP', 'OpenCode', 'IMAP'):
+        return 'task' if detail.startswith(('#', '任务 #', '限流提醒 UID ', '流水 #')) else 'system'
+    return 'task' if area in TASK_AREAS else 'system'
+
+
+def log_path(folder, kind='system'):
     base = folder.parent if folder.name == 'data' else folder
-    return base / 'log' / 'CodePost.log'
+    return base / 'log' / ('CodePost.task.log' if kind == 'task' else 'CodePost.log')
 
 
-def append_log(folder, line):
+def append_log(folder, line, kind='system'):
     # Called inside the ops write transaction: one rotator across GUI and worker.
-    path = log_path(folder)
+    path = log_path(folder, kind)
     path.parent.mkdir(exist_ok=True)
     raw = line.encode('utf8')
     if path.exists() and path.stat().st_size + len(raw) > LOG_LIMIT:
@@ -57,10 +71,23 @@ def init(db):
     db.execute(
         "CREATE TABLE IF NOT EXISTS ops(id INTEGER PRIMARY KEY,stamp TEXT,area TEXT,detail TEXT,level TEXT)"
     )
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='task_ops'").fetchone():
+        # Classify pre-split history once. A savepoint also works inside a caller transaction.
+        db.execute('SAVEPOINT split_ops')
+        try:
+            db.execute('CREATE TABLE IF NOT EXISTS task_ops(id INTEGER PRIMARY KEY,stamp TEXT,area TEXT,detail TEXT,level TEXT)')
+            ids = [(i,) for i, area, detail in db.execute('SELECT id,area,detail FROM ops')
+                   if log_kind(area, detail or '') == 'task']
+            db.executemany('INSERT INTO task_ops SELECT * FROM ops WHERE id=?', ids)
+            db.executemany('DELETE FROM ops WHERE id=?', ids)
+        except Exception:
+            db.execute('ROLLBACK TO split_ops')
+            raise
+        finally:
+            db.execute('RELEASE split_ops')
 
 
 def log(folder, area, detail, level="INFO", *, event_id=None):
-    import re
     detail = re.sub(r'[\x00-\x1f\x7f]+',' ',str(detail))[:1024]
     # Only application-owned strings go here, never protocol responses or message content.
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:
@@ -70,18 +97,110 @@ def log(folder, area, detail, level="INFO", *, event_id=None):
             if not db.execute('INSERT OR IGNORE INTO console_events(event) VALUES(?)',(event_id,)).rowcount:
                 return
             db.execute('DELETE FROM console_events WHERE id <= (SELECT max(id)-5000 FROM console_events)')
+        kind = log_kind(area, detail)
+        table = LOG_TABLES[kind]
         db.execute(
-            "INSERT INTO ops VALUES(NULL,strftime('%Y-%m-%d %H:%M:%f','now','localtime'),?,?,?)",
+            f"INSERT INTO {table} VALUES(NULL,strftime('%Y-%m-%d %H:%M:%f','now','localtime'),?,?,?)",
             (area, detail, level),
         )
-        db.execute("DELETE FROM ops WHERE id <= (SELECT max(id)-5000 FROM ops)")
-        stamp = db.execute("SELECT stamp FROM ops ORDER BY id DESC LIMIT 1").fetchone()[
+        db.execute(f"DELETE FROM {table} WHERE id <= (SELECT max(id)-5000 FROM {table})")
+        stamp = db.execute(f"SELECT stamp FROM {table} ORDER BY id DESC LIMIT 1").fetchone()[
             0
         ]
         try:
-            append_log(folder, f"{stamp}  {level:<5} {area} | {detail[:1024]}\n")
+            append_log(folder, f"{stamp}  {level:<5} {area} | {detail[:1024]}\n", kind)
         except OSError:
             pass  # SQLite remains authoritative if a viewer locks the log.
+
+
+LOG_STAGES = TASK_AREAS | {'IMAP', 'SMTP', 'OpenCode', '后台', '设置', '控制台', '安全中心',
+                           '帮助', '面板', '自检', '诊断', '心跳', '回环', '快照', '通信', '系统'}
+LOG_LEVELS = {'INFO', 'WARN', 'ERROR'}
+OUTCOMES = ('执行超时', '手动终止', '服务曾中断', '模型报告错误', '服务通信或结果处理异常', '前序会话状态异常', '会话创建失败',
+            '运行中', '已接收', '安全拦截', '入队', '取出任务', '创建会话', '续接会话', '已定位会话',
+            '收到回答', '处理失败', '处理异常', '开始投递', '回信打包完成', '回复成功', '回复失败',
+            '回复状态未知', '未执行', '未回复', '未处理', '轮询完成', '收信中断', '通过', '已停止',
+            '成功', '失败', '已保存', '超时', '已取消', '等待补充口令', '已启动')
+ERROR_TYPES = {'TimeoutError', 'ValueError', 'RuntimeError', 'OSError', 'PermissionError', 'FileNotFoundError',
+               'ConnectionError', 'ConnectionRefusedError', 'ConnectionResetError', 'SSLError', 'gaierror',
+               'SMTPAuthenticationError', 'SMTPRecipientsRefused', 'SMTPResponseException', 'SMTPDataError',
+               'SMTPServerDisconnected', 'OperationalError', 'IntegrityError', 'HttpFailure', 'NotSent',
+               'ServiceExit', 'UIDError', 'ChannelError', 'BadZipFile', 'TimeoutExpired', 'error', 'abort'}
+
+
+def diagnostic_row(kind, stamp, area, detail, level):
+    # Never return a free-form substring. Only decode known prefixes, before any
+    # subject, address, attachment name, model output or exception description.
+    context = {}
+    row = dict(kind=kind, time=stamp, stage=area if area in LOG_STAGES else '其他',
+               level=level if level in LOG_LEVELS else 'UNKNOWN', context=context)
+    text = detail if isinstance(detail, str) else ''
+    ref = re.match(r'(流水 |任务 )?#([1-9][0-9]{0,17})(?: |$)', text)
+    if ref and area in LOG_STAGES:
+        row['intake' if ref[1] == '流水 ' else 'job'] = int(ref[2])
+        text = text[ref.end():].removeprefix('· ')
+    row['outcome'] = next((key for key in OUTCOMES if text.startswith(key)),
+                          {'ERROR':'异常', 'WARN':'警告'}.get(level, '记录'))
+    received = re.match(r'已接收 · 流水 #([0-9]{1,18}) · UID ([0-9]{1,10})(?: |$)', text)
+    if area == '收件' and received:
+        row['intake'], context['uid'] = map(int, received.groups())
+    attempt = re.match(r'开始投递 · 第 ([0-9]{1,3}) 次', text)
+    if area == 'SMTP' and attempt:
+        context['attempt'] = int(attempt[1])
+    duration = re.match(r'(?:收到回答 · ([0-9]{1,6})\.([0-9]{2})s|通过 · ([0-9]{1,9}) ms)', text)
+    heartbeat = re.fullmatch(r'运行中 · 已耗时 ([0-9]{1,8}) 秒 · 上限 ([0-9]{1,3}) 分钟', text)
+    if not heartbeat and ref and ref[1] == '任务 ':
+        heartbeat = re.match(r'[^。]{1,16}。实际耗时：([0-9]{1,8}) 秒；上限：([0-9]{1,3}) 分钟。', text)
+    if heartbeat and area == 'OpenCode':
+        context['elapsed_seconds'], context['limit_minutes'] = map(int, heartbeat.groups())
+    if duration:
+        context['elapsed_ms'] = int(duration[3]) if duration[3] else int(duration[1]+duration[2])*10
+    if level in ('WARN', 'ERROR'):
+        # Do not scan inside stringified objects, filenames, or exception text.
+        prefix = re.match(r'(?:(?:回复失败 · 是否回复：否|回复状态未知 · 是否回复：不确定|处理异常|处理压缩包失败|'
+                          r'无法准备回信密钥|本轮失败|调度中断|回信加密失败，已停止投递，不发送明文|'
+                          r'收信中断 · 阶段：[^·]{1,40}|[^·]{1,30} 失败) · )?(?:原因：)?', text)
+        name, *codes = text[prefix.end():].split(' · ', 6)
+        if name in ERROR_TYPES:
+            row['error_type'] = name
+            for code in codes:
+                match = re.fullmatch(r'(errno|winerror|smtp_code|sqlite_errorcode|verify_code)=(-?[0-9]{1,6})', code)
+                if not match:
+                    break
+                context[match[1]] = int(match[2])
+    return row
+
+
+def export_logs(folder, data):
+    from datetime import date
+    if not isinstance(data, dict):
+        raise ValueError('Invalid filters')
+    start, end, job, level = (data.get(k, '') for k in ('start', 'end', 'job', 'level'))
+    for day in (start, end):
+        if not isinstance(day, str) or (day and date.fromisoformat(day).isoformat() != day):
+            raise ValueError('Invalid date')
+    if start and end and start > end:
+        raise ValueError('Invalid interval')
+    if not isinstance(level, str) or (level and level not in LOG_LEVELS):
+        raise ValueError('Invalid level')
+    if job != '':
+        if not re.fullmatch(r'#?[1-9][0-9]{0,17}', str(job)):
+            raise ValueError('Invalid job')
+        job = int(str(job).lstrip('#'))
+    rows = []
+    with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db:
+        init(db)
+        db.execute('BEGIN')
+        for kind, table in LOG_TABLES.items():
+            for record in db.execute(f'SELECT stamp,area,detail,level FROM {table} ORDER BY id'):
+                if isinstance(record[0], str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?', record[0]):
+                    day = record[0][:10]
+                    if (start and day < start) or (end and day > end) or (level and record[3] != level):
+                        continue
+                    row = diagnostic_row(kind, *record)
+                    if not job or row.get('job') == job:
+                        rows.append(row)
+    return sorted(rows, key=lambda row: row['time'])
 
 
 def atomic(path, content):
@@ -104,6 +223,9 @@ PAGE_CHARS = 4_000_000
 
 # Only fixed action identifiers and numeric references cross the browser boundary.
 ACTIONS = {
+    'stopJob':'确认终止任务','keepJob':'取消终止','stopAccepted':'已受理终止请求','stopDenied':'未受理终止请求',
+    'logKind':'切换日志类别','logJob':'日志任务筛选','logLevel':'日志级别筛选',
+    'exportLogs':'请求导出诊断','exportReady':'诊断下载已请求','exportError':'诊断导出失败',
     'security':'安全中心（只读）','reloadPolicy':'重新读取安全策略','showDefault':'请求查看默认 ZIP 口令',
     'policyError':'安全策略读取失败，请从飞笺重新打开控制台',
     'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'异常件',
@@ -136,7 +258,8 @@ def console_event(folder, event):
 class KeyViewer:
     """Local-only, per-process viewer. No password in URLs, HTML or access logs."""
     def __init__(self, folder):
-        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import re
         import secrets
         from threading import Thread
         import sealed
@@ -146,6 +269,9 @@ class KeyViewer:
             return hmac.digest(secret, f'{job}:{rid}'.encode('utf8'), 'sha256').hex()
         self.ticket = ticket
 
+        from inbox_console import Console
+        commands = Console(folder)
+        prefix = '/' + secrets.token_urlsafe(32) + '/'
         policy_auth = secrets.token_urlsafe(32)
         event_auth = secrets.token_urlsafe(32)
         def access(text, level):
@@ -162,9 +288,68 @@ class KeyViewer:
                 super().setup()
                 self.connection.settimeout(3)
 
+            def local(self):
+                return self.headers.get_all('Host') == [authority]
+
+            def do_GET(self):
+                if not self.local() or not self.path.startswith(prefix):
+                    return self.send_error(403)
+                name = self.path[len(prefix):]
+                match = re.fullmatch(r'attachment/([1-9][0-9]{0,18})', name)
+                if match:
+                    import shutil, os
+                    from urllib.parse import quote
+                    try:
+                        path = commands.attachment(int(match[1]))
+                        stream = path.open('rb')
+                    except (OSError, ValueError, sqlite3.Error):
+                        return self.send_error(403)
+                    with stream:
+                        self.send_response(200)
+                        self.send_header('Content-Type','application/octet-stream')
+                        self.send_header('Content-Disposition',"attachment; filename*=UTF-8''" + quote(path.name))
+                        self.send_header('Content-Length',str(os.fstat(stream.fileno()).st_size))
+                        self.send_header('Cache-Control','no-store')
+                        self.send_header('X-Content-Type-Options','nosniff')
+                        self.send_header('Content-Security-Policy',"sandbox; default-src 'none'")
+                        self.end_headers()
+                        shutil.copyfileobj(stream, self.wfile)
+                    return
+                if not re.fullmatch(r'records(?:-[1-9][0-9]{0,8})?\.html', name):
+                    return self.send_error(403)
+                page = console_dir(folder) / name
+                if page.is_symlink():
+                    return self.send_error(403)
+                try:
+                    content = page.read_bytes()
+                except OSError:
+                    return self.send_error(404)
+                self.respond(content, 'text/html')
+
             def do_POST(self):
-                if (self.path not in ('/','/events','/security','/default-key') or self.headers.get('Origin') != 'null' or
-                        self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}' or
+                if not self.local():
+                    return self.send_error(403)
+                if self.path.startswith(prefix):
+                    if (self.headers.get_all('Origin') != ['http://' + authority] or
+                            self.headers.get_content_type() != 'application/json'):
+                        return self.send_error(403)
+                    try:
+                        size = int(self.headers.get('Content-Length', '0'))
+                        if not 1 <= size <= 16384 or 'Transfer-Encoding' in self.headers:
+                            raise ValueError()
+                        data = json.loads(self.rfile.read(size).decode('utf8'))
+                        if not isinstance(data, dict):
+                            raise ValueError()
+                        value = commands.dispatch(self.path[len(prefix):], data)
+                        content = json.dumps(value, ensure_ascii=False).encode('utf8')
+                    except (ValueError, OverflowError, RecursionError):
+                        return self.send_error(403)
+                    except Exception as exc:
+                        access('本机操作失败 · ' + type(exc).__name__, 'ERROR')
+                        return self.send_error(503)
+                    return self.respond(content, 'application/json')
+                if (self.path not in ('/','/events','/security','/default-key') or
+                        self.headers.get_all('Origin') not in (['null'], ['http://' + authority]) or
                         self.headers.get_content_type() != 'text/plain'):
                     return self.send_error(403)
                 try:
@@ -239,17 +424,26 @@ class KeyViewer:
                 access('读取安全中心 · 只读','INFO')
                 self.respond(json.dumps(policy,ensure_ascii=False).encode('utf8'))
 
-            def respond(self, value):
+            def respond(self, value, mime='text/plain'):
                 self.send_response(200)
-                self.send_header('Content-Type','text/plain; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin','null')
+                self.send_header('Content-Type',mime+'; charset=utf-8')
+                self.send_header('Referrer-Policy','no-referrer')
+                self.send_header('X-Frame-Options','DENY')
+                self.send_header('Cross-Origin-Resource-Policy','same-origin' if mime != 'text/plain' else 'cross-origin')
+                if mime == 'text/plain':
+                    self.send_header('Access-Control-Allow-Origin','null')
                 self.send_header('Cache-Control','no-store')
                 self.send_header('X-Content-Type-Options','nosniff')
                 self.send_header('Content-Length',str(len(value)))
                 self.end_headers()
                 self.wfile.write(value)
 
-        self.server = HTTPServer(('127.0.0.1', 0), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        # Do not let an in-flight command outlive the active data directory.
+        self.server.daemon_threads = False
+        self.commands = commands
+        authority = f'127.0.0.1:{self.server.server_port}'
+        self.url = 'http://' + authority + prefix + 'records.html'
         self.port = self.server.server_port
         self.info = dict(port=self.port, events=event_auth, security=policy_auth)
         self.thread = Thread(target=self.server.serve_forever, args=(.1,), daemon=True)
@@ -259,6 +453,7 @@ class KeyViewer:
         return self
 
     def __exit__(self, *args):
+        self.commands.closed.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
@@ -305,7 +500,7 @@ def _event_rows(db, jobs, intakes, attachments_root):
                 (lo, hi))]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
             for a in db.execute(
-                "SELECT job,direction,filename,content_type,size,sha256,stored FROM attachments WHERE job BETWEEN ? AND ? ORDER BY id",
+                "SELECT id,job,direction,filename,content_type,size,sha256,stored FROM attachments WHERE job BETWEEN ? AND ? ORDER BY id",
                 (lo, hi),
             ):
                 item = dict(a)
@@ -622,7 +817,8 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         payload = dict(
             full=full,
             page_kind='records' if full else ('dashboard' if end is None else 'history'),
-            ops=rows('SELECT id,stamp,area,level,substr(detail,1,512) detail FROM ops ORDER BY id DESC LIMIT 250'),
+            ops={kind: rows(f'SELECT id,stamp,area,level,substr(detail,1,512) detail FROM {table} ORDER BY id DESC LIMIT 250')
+                 for kind, table in LOG_TABLES.items()},
             changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100'),
             stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
             stats=stats,
@@ -753,8 +949,11 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             atomic(first, PAGE.replace('@@DATA@@', data))
             return first
 
-        log_file = log_path(files_root.parent)
-        payload['log_url'] = log_file.resolve().as_uri() if log_file.is_file() else ''
+        payload['log_urls'] = {}
+        for kind in LOG_TABLES:
+            log_file = log_path(files_root.parent, kind)
+            if log_file.is_file():
+                payload['log_urls'][kind] = log_file.resolve().as_uri()
 
         def embed(obj):
             return (json.dumps(obj, ensure_ascii=False).replace('<', r'\u003c')
@@ -828,6 +1027,7 @@ def settings(folder, old, new, mail_pw, api_pw):
             "rate_limit_pm",
             "encrypt_reply",
             "cross_mail",
+            "concurrency", "timeout_minutes", "data_dir",
             "guard_words",
             "guard_prompt",
         )

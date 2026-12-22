@@ -9,13 +9,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import managed
+import storage
 import audit
 import checks
 import guard
 import post as p
-
-home = audit.ROOT / "data"
-
 
 def profile_folder():
     override = os.environ.get("CODEPOST_PROFILE_DIR")
@@ -26,6 +24,10 @@ def profile_folder():
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "CodePost"
+
+
+# The launcher may create this directory; never create program-local data.
+home = _initial_home = profile_folder() / 'data'
 
 
 def profile_path():
@@ -73,14 +75,17 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes data_dir".split()
 
 
 def save(path, c):
     p.validate(c)
+    payload = {k: c[k] for k in fields if k in c}
+    if 'data_dir' in c:
+        payload['data_dir'] = str(storage.checked(c['data_dir']))
     tmp = path.with_suffix(".new")
     tmp.write_text(
-        json.dumps({k: c[k] for k in fields if k in c}, ensure_ascii=False, indent=2),
+        json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf8",
     )
     tmp.replace(path)
@@ -88,6 +93,8 @@ def save(path, c):
 
 def load(path):
     c=json.loads(path.read_text(encoding="utf8"))
+    c.setdefault('concurrency','3')
+    c.setdefault('timeout_minutes','60')
     c.setdefault("poll_seconds",30)
     c.setdefault("mail_limit_mb",20)
     c.setdefault("guard_words","")
@@ -96,8 +103,56 @@ def load(path):
     return p.validate(c)
 
 
-def lock_open():
-    f = (home / "worker.lock").open("a+b")
+def startup_home():
+    shared = profile_path()
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    if shared.exists():
+        config = json.loads(shared.read_text(encoding='utf8'))
+        if 'data_dir' in config:
+            active = storage.checked(config['data_dir'])
+            if not (active / 'queue.db').is_file():
+                raise ValueError('当前目录缺少 queue.db，请恢复数据后重试；不会自动启用旧副本')
+            return active
+    target = storage.checked(shared.parent / 'data', create=True)
+    old = audit.ROOT / 'data'
+    return move_data(old, target, upgrade=True)
+
+
+def move_data(source, target, *, upgrade=False):
+    target = storage.checked(target, source=source)
+    if not upgrade:
+        shared = profile_path()
+        if not shared.is_file() or json.loads(shared.read_text(encoding='utf8')).get('data_dir') != str(source):
+            raise ValueError('数据目录已变更，请重新启动')
+        if not (source / 'queue.db').is_file():
+            raise ValueError('原数据库不可用，请恢复后重试')
+    handle = lock_open(source) if source.is_dir() else lock_open(profile_folder(), 'setup.lock')
+    if handle is None:
+        raise ValueError('请先停止后台再迁移')
+    try:
+        with storage.staged_copy(source, target):
+            cfg = target / 'settings.json'
+            if cfg.exists():
+                c = dict(load(cfg), data_dir=str(target))
+                save(cfg, c)
+            elif profile_path().exists() and 'account' in json.loads(profile_path().read_text(encoding='utf8')):
+                c = dict(load(profile_path()), data_dir=str(target))
+            else:
+                c = None
+            if c:
+                save_profile(c)
+            else:
+                # No account yet: pin the verified queue without fabricating settings.
+                tmp = profile_path().with_suffix('.new')
+                tmp.write_text(json.dumps({'data_dir': str(target)}), encoding='utf8')
+                tmp.replace(profile_path())
+        return target
+    finally:
+        lock_close(handle)
+
+
+def lock_open(folder=None, name="worker.lock"):
+    f = ((folder or home) / name).open("a+b")
     try:
         f.seek(0)
         if os.name == "nt":
@@ -131,11 +186,19 @@ def lock_close(f):
         f.close()
 
 
+_worker_entry = __name__ == '__main__' and sys.argv[1:] == ['worker']
+
+
 @contextmanager
 def lock():
     f = lock_open()
     try:
-        yield f is not None
+        # A worker may have resolved the old profile just before a migration.
+        if f is not None and _worker_entry:
+            selected = json.loads(profile_path().read_text(encoding='utf8'))['data_dir']
+            yield Path(selected).resolve() == home
+        else:
+            yield f is not None
     finally:
         if f is not None:
             lock_close(f)
@@ -211,6 +274,7 @@ def start_label(active, starting, stopping, status):
 
 
 def worker(preflight=False):
+    import scheduler
     with lock() as acquired:
         if not acquired:
             return
@@ -231,12 +295,18 @@ def worker(preflight=False):
                 )
                 snapshot()
 
-        api = db = None
+        api = db = pool = None
         try:
             c = load(cfg)
             pw = credential(c["account"])
             api = service(c, record)
-            db = p.open_db(home / "queue.db", record)
+            gate = lock_open(home, 'admission.lock')
+            if gate is None:
+                raise ValueError('手动收信正在入库，请待完成后重新启动')
+            try:
+                db = p.open_db(home / "queue.db", record)
+            finally:
+                lock_close(gate)
             if preflight:
                 report('正在检查 IMAP、SMTP 和 OpenCode · 尚未开始收信')
                 errors = []
@@ -258,13 +328,10 @@ def worker(preflight=False):
             report('首次收信 · 正在建立收件进度')
             delay = c['poll_seconds']
             due = 0
-            def task_event(area, text, level):
-                record(area, text, level)
-                if area in ('OpenCode', 'SMTP') and text.startswith('#'):
-                    report(f'{area} · {text} · 当前任务结束后继续收信')
+            pool = scheduler.Pool(home, c, api, lambda m: p.smtp(c, pw, m, lambda step: record('SMTP', step)), record)
+            pool.start(db)
+            last_version = None
             while not stop.exists():
-                api.tick()
-                last_version = db.execute("pragma data_version").fetchone()[0]
                 if load(cfg) != c:
                     report("配置已变，请重启")
                     return
@@ -275,7 +342,7 @@ def worker(preflight=False):
                         if '暂停' in status_in:
                             report(status_in)
                         else:
-                            report('收信：' + status_in + f' · 空闲时约每 {delay} 秒检查一次')
+                            report('收信：' + status_in + f' · 约每 {delay} 秒检查一次')
                     except Exception as e:
                         record("收件", "本轮失败 · " + checks.reason(e), "ERROR")
                         status_in = "收信失败 · " + checks.reason(e)
@@ -284,34 +351,36 @@ def worker(preflight=False):
                     due = time.monotonic() + delay
                 if stop.exists():
                     break
-                if p.step(
-                    db, c, api.create, api.ask, lambda m: p.smtp(c, pw, m, lambda step: record('SMTP', step)), task_event
-                ):
-                    report('收信：' + status_in + ' · 正在检查任务队列')
+                pool.publish(db)
+                version = db.execute('pragma data_version').fetchone()[0]
+                if version != last_version:
                     snapshot()
-                else:
-                    if db.execute("pragma data_version").fetchone()[0] != last_version:
-                        snapshot()
-                    time.sleep(3)
+                    last_version = version
+                time.sleep(3)
+            pool.close()
+            pool = None
             api.close()
             report("已停止")
         except Exception as e:
             report('后台失败 · ' + (str(e) if type(e) is ValueError else checks.reason(e)))
         finally:
+            if pool:
+                pool.close()
             if db is not None:
                 db.close()
             if api:
                 api.close()
 
 
-def log_text(folder):
+def log_text(folder, kind='task'):
     dbfile = folder / 'queue.db'
     if not dbfile.exists():
         return ''
     from contextlib import closing
     try:
         with closing(sqlite3.connect(dbfile.resolve().as_uri()+'?mode=ro', uri=True,timeout=.15)) as db:
-            rows = db.execute('SELECT stamp,level,area,detail FROM ops ORDER BY id DESC LIMIT 120').fetchall()
+            table = audit.LOG_TABLES[kind]
+            rows = db.execute(f'SELECT stamp,level,area,detail FROM {table} ORDER BY id DESC LIMIT 120').fetchall()
         return '\n'.join(f'{t[11:19]}  {level}  {area} | {detail}' for t,level,area,detail in reversed(rows))
     except sqlite3.Error:
         return ''
@@ -339,6 +408,8 @@ def exit_ready(stop, free, busy):
 
 
 HELP = {
+    'concurrency': ('并发上限','默认 3，范围 1–8。同会话按顺序处理。不同会话共用工程目录，若可能同时修改同一文件，请设为 1。'),
+    'timeout_minutes': ('任务超时','默认 60 分钟，范围 1–240。超时或手动终止后，服务端可能仍在执行，请先核对结果。异常通知为明文，不含业务答复。'),
     'account': ('邮箱账号', '这是CodePost用来收取任务、发送答复的通道邮箱。\n\n例如：codepost@example.org。发送任务时，收件人栏只填这个地址。如需自己发任务，可将它加入允许通信的邮箱。'),
     'password': ('邮箱密码', '用于登录 IMAP 和 SMTP。请按邮件服务要求填写邮箱密码或邮件客户端授权码，不是模型密钥。\n\n保存后，凭据由当前 Windows 用户的凭据管理器保管。****** 只表示已保存，不是实际密码。留空沿用，输入新值并保存即可更新。'),
     'login': ('登录名（选填）', '这是连接邮件服务器时使用的用户名。默认留空，程序会使用完整邮箱地址。\n\n只有在邮件服务器要求用工号、短用户名等方式登录时才填写。它不会改变收发邮件的地址。'),
@@ -362,7 +433,12 @@ def help_text(key, marker=''):
             '只有发件人在允许名单内、收件人栏仅填写通道邮箱时，带标记的邮件才可能被受理。')
 
 
+def open_console(viewer):
+    os.startfile(viewer.url)
+
+
 def gui():
+    global home
     import tkinter as tk
     from queue import Queue
     from threading import Thread, Event
@@ -376,7 +452,6 @@ def gui():
         ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID('CodePost.Desktop')
     root = tk.Tk()
     root.withdraw()
-    record('面板', '打开飞笺')
     def callback_failure(kind, error, trace):
         import traceback
         frames = traceback.extract_tb(trace)
@@ -403,9 +478,24 @@ def gui():
     root.bind_all('<<Copy>>',lambda e:record('面板','复制所选内容'),add='+')
     tray = Tray(icon)
     if tray.secondary:
-        record('面板','已有实例，转交打开请求')
         root.destroy()
         return
+    desktop_lock = None
+    try:
+        profile_folder().mkdir(parents=True, exist_ok=True)
+        desktop_lock = lock_open(profile_folder(), 'desktop.lock')
+        if desktop_lock is None:
+            raise ValueError('请先关闭其他飞笺窗口')
+        if home is _initial_home:
+            home = startup_home()
+    except Exception as exc:
+        messagebox.showerror('数据目录不可用', f'未启动，未切换到其他数据库。请核对原目录、磁盘空间和访问权限。\n{exc}', parent=root)
+        if desktop_lock:
+            lock_close(desktop_lock)
+        tray.close()
+        root.destroy()
+        return
+    record('面板', '打开飞笺')
     face = 'Microsoft YaHei' if os.name=='nt' else 'PingFang SC'
     normal = (face,10 if os.name=='nt' else 13)
     for name in font.names(root):
@@ -447,7 +537,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    1.10.0")
+    root.title("CodePost 飞笺    2.0.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -457,6 +547,7 @@ def gui():
     stop = home / "stop"
     status = home / "status.txt"
     defaults = dict(
+        concurrency='3', timeout_minutes='60',
         poll_seconds=30,
         mail_limit_mb=20,
         imap_port=993,
@@ -483,8 +574,9 @@ def gui():
         shared = profile_path()
         if shared.exists():
             try:
-                defaults.update(load(shared))
-                startup_msg = f"已载入上次保存的配置（不含密码），请核对后保存。来源：{shared}"
+                if 'account' in json.loads(shared.read_text(encoding='utf8')):
+                    defaults.update(load(shared))
+                    startup_msg = f"已载入上次保存的配置（不含密码），请核对后保存。来源：{shared}"
             except Exception:
                 messagebox.showwarning(
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
@@ -565,7 +657,26 @@ def gui():
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
     ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',font=(face,11)).pack(side='right',padx=6)
-    ttk.Label(header,text='  1.10.0',foreground='#597489').pack(side='left')
+    def changelog():
+        from tkinter.scrolledtext import ScrolledText
+        try:
+            content = (Path(__file__).with_name('CHANGELOG.md')).read_text(encoding='utf8')
+        except OSError:
+            record('面板','更新日志读取失败','WARN')
+            messagebox.showwarning('更新日志','无法读取 CHANGELOG.md，请检查安装目录。',parent=root)
+            return
+        win = tk.Toplevel(root)
+        win.title('飞笺 · 更新日志')
+        view = ScrolledText(win, wrap='word', width=76, height=26, padx=18, pady=14, spacing3=5, font=normal)
+        view.pack(fill='both', expand=True)
+        view.tag_configure('heading', font=(face,14,'bold'), foreground='#086e82', spacing1=12)
+        for line in content.splitlines():
+            view.insert('end', line.lstrip('# ').replace('**','').replace('`','')+'\n', 'heading' if line.startswith('#') else 'body')
+        view.configure(state='disabled')
+        record('面板','查看更新日志')
+        win.bind('<Destroy>',lambda e: record('面板','关闭更新日志') if e.widget is win else None)
+    ttk.Button(header,text='更新日志',command=changelog).pack(side='right',padx=6)
+    ttk.Label(header,text='  2.0.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -676,15 +787,66 @@ def gui():
     ttk.Label(srv, text="桌面版：resources 下的 opencode-cli.exe").grid(row=3,column=3,columnspan=3)
 
     field(srv, 4, 0, 'poll_seconds', '收信间隔（秒）')
-    ttk.Label(srv,text='默认 30，范围 10–900；任务结束后继续收信。').grid(row=4,column=2,columnspan=4)
+    ttk.Label(srv,text='默认 30，范围 10–900；独立轮询收信。').grid(row=4,column=2,columnspan=4)
     field(srv, 5, 0, 'mail_limit_mb', '附件上限（MB）')
     ttk.Label(srv,text='默认 20，范围 1–200；超限会回复失败说明。').grid(row=5,column=2,columnspan=4)
+    field(srv, 6, 0, 'concurrency', '并发上限')
+    field(srv, 6, 2, 'timeout_minutes', '任务超时（分钟）')
     for btn in srv.winfo_children():
         if isinstance(btn,ttk.Button):
             inputs.append((btn,'normal'))
 
+    data_page = ttk.Frame(tabs, padding=12)
+    tabs.add(data_page, text='数据存储')
+    location = tk.StringVar(value=str(home))
+    ttk.Label(data_page, text='当前数据目录（队列、附件及运行记录）').pack(anchor='w')
+    ttk.Entry(data_page, textvariable=location, state='readonly').pack(fill='x', pady=6)
+    ttk.Label(data_page, text='请先停止后台，再选择程序目录外的本机空目录。复制校验完成后切换，原数据保留。').pack(anchor='w')
+
+    def choose_storage():
+        global home
+        nonlocal cfg, stop, status, publisher, console_requests
+        if busy or closing_app or (child and child.poll() is None):
+            return
+        folder = filedialog.askdirectory(title='选择本机空目录', mustexist=True, parent=root)
+        if not folder or not messagebox.askyesno('迁移数据',
+                f'从 {home}\n复制到 {folder}\n校验成功后立即切换，原目录保留作备份。大文件可能需要较长时间，请勿关闭程序。确认迁移？', parent=root):
+            record('设置', '取消迁移数据')
+            return
+        record('设置', '开始迁移数据')
+        msg.set('正在复制并校验，请勿关闭程序…')
+        root.update_idletasks()
+        console_requests.put('stop')
+        publisher.join()
+        try:
+            old = load(cfg) if cfg.exists() else {}
+            home = move_data(home, Path(folder))
+            cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
+            location.set(str(home))
+            defaults['data_dir'] = str(home)
+        except Exception as exc:
+            record('设置', '迁移数据失败 · ' + checks.reason(exc), 'ERROR')
+            msg.set('迁移失败，仍使用原目录。')
+            messagebox.showerror('迁移失败', f'仍使用原目录。请核对目标、权限和空间。\n{exc}', parent=root)
+        else:
+            record('设置', '数据已校验并切换，原目录保留')
+            msg.set('已迁移，原目录保留。请重新打开控制台。')
+            if old:
+                audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
+            snapshot()
+        finally:
+            console_requests = Queue()
+            publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
+            publisher.start()
+
+    migrate = ttk.Button(data_page, text='迁移数据', command=choose_storage)
+    migrate.pack(anchor='w', pady=8)
+    inputs.append((migrate, 'normal'))
+
     def form():
         c = {k: x.get().strip() for k, x in v.items() if k in fields}
+        if 'data_dir' in defaults or home == profile_folder() / 'data':
+            c['data_dir'] = str(home)
         c['opencode_path'] = c.get('opencode_path','').strip(chr(34))
         if not c.get('opencode_path'):
             c.pop('opencode_path', None)
@@ -745,12 +907,8 @@ def gui():
                     version = db.execute('PRAGMA data_version').fetchone()[0]
                     if opening or version != published:
                         if opening and viewer is None:
-                            try:
-                                viewer = resources.enter_context(audit.KeyViewer(home))
-                            except OSError as exc:
-                                record('控制台','本机服务启动失败 · '+checks.reason(exc),'ERROR')
-                                results.put('本机口令查看不可用，其他控制台功能不受影响。')
-                        page = audit.publish_console(home, viewer)
+                            viewer = resources.enter_context(audit.KeyViewer(home))
+                        audit.publish_console(home, viewer)
                         published = version
                         enabled = True
                         if warned:
@@ -758,8 +916,8 @@ def gui():
                             results.put('控制台快照已恢复更新。')
                             warned = False
                         if opening:
-                            os.startfile(str(page))
-                            record('控制台','已请求浏览器打开快照')
+                            open_console(viewer)
+                            record('控制台','已请求浏览器打开本机控制台')
                             results.put('控制台已打开 · 数据变化后，按 F5 查看最新快照。')
                 except Exception as exc:
                     if opening or not warned:
@@ -1127,6 +1285,7 @@ def gui():
             except (ValueError, TypeError, KeyError):
                 old = {}
             save(cfg, c)
+            defaults.update(c)
             audit.settings(
                 home,
                 old,
@@ -1264,7 +1423,7 @@ def gui():
             provider = '加密组件可用'
         except (ImportError, OSError):
             provider = '加密组件不可用：请确认使用 x64 Python 并完整解压正式发布包。'
-        for hint in (provider, '启用后请先设置默认口令，否则会先提示补口令。收到加密 ZIP 或临时口令时，默认保护正文和附件。',
+        for hint in (provider, '超时、终止等异常仅发送固定明文提示，不含业务结果或附件。业务回信加密失败时不发送明文。', '启用后请先设置默认口令，否则会先提示补口令。收到加密 ZIP 或临时口令时，默认保护正文和附件。',
                      '单独写「回信加密：是」可指定全部加密，「回信加密：否」指定明文。「口令：临时口令」仅用于本次。'):
             ttk.Label(crypto, text=hint, wraplength=610, justify='left').pack(anchor='w', pady=(6, 0))
 
@@ -1375,7 +1534,7 @@ def gui():
             if cmd == '管理平台':
                 record('设置','打开控制台')
                 console_button.state(['disabled'])
-                msg.set('正在生成离线控制台…')
+                msg.set('正在打开本机控制台…')
                 console_requests.put('open')
                 return
             if cmd == "停止":
@@ -1571,16 +1730,19 @@ def gui():
     events()
     usage=tk.StringVar()
     row=ttk.Frame(base);row.pack(fill='x',pady=(8,2))
-    ttk.Label(row,text='运行日志',font=(face,10,'bold'),foreground='#31506b').pack(side='left')
+    log_selector = ttk.Combobox(row, values=('任务日志','系统日志'), state='readonly', width=9)
+    log_selector.current(0)
+    log_selector.pack(side='left')
     ttk.Label(row,text='· 只读，可选中复制',foreground='#6a8299').pack(side='left',padx=(6,0))
     ttk.Button(row,text='清屏',style='Link.TButton',command=lambda:clear_log()).pack(side='left',padx=(2,0))
     ttk.Label(row,textvariable=usage,foreground='#6a8299').pack(side='right')
-    history = ScrolledText(base,height=7,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
+    history = ScrolledText(base,height=10,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
     history.pack(fill='both',expand=True,pady=4)
 
     last_log = None
-    cleared_prefix = ''
-    log_lines = 7
+    log_kind = 'task'
+    cleared = {}
+    log_lines = 10
     log_line_h = 20
 
     def fit_log_height(shrink=False):
@@ -1600,29 +1762,31 @@ def gui():
             root.geometry(f'{root.winfo_width()}x{new_h}')
         log_lines = want
 
+    def switch_logs(event):
+        nonlocal log_kind, last_log
+        log_kind = 'system' if log_selector.current() else 'task'
+        record('面板','切换至' + log_selector.get())
+        last_log = None
+        update_log()
+
+    log_selector.bind('<<ComboboxSelected>>', switch_logs)
+
     def clear_log():
-        nonlocal cleared_prefix, last_log
+        nonlocal last_log
         record('面板','运行日志清屏 · 保留历史')
-        cleared_prefix = log_text(home)
-        last_log = cleared_prefix
+        last_log = cleared[log_kind] = log_text(home, log_kind)
         history.configure(state='normal')
         history.delete('1.0', 'end')
-        history.insert('end', '已清屏 · 新日志会继续显示；历史仍保存在 log/CodePost.log')
+        history.insert('end', '已清屏 · 新日志会继续显示；历史仍保存在 log/' + audit.log_path(home, log_kind).name)
         history.configure(state='disabled')
         fit_log_height(shrink=True)
 
     def update_log():
         nonlocal last_log
-        full = log_text(home)
+        full = log_text(home, log_kind)
         if full == last_log or (not full and last_log):
             return
-        text = full
-        if cleared_prefix:
-            if full == cleared_prefix:
-                return
-            text = after_clear(cleared_prefix, full)
-            if not text:
-                return
+        text = after_clear(cleared.get(log_kind), full)
         follow = last_log is None or history.yview()[1] >= .995
         pos = history.yview()[0]
         history.configure(state='normal')
@@ -1751,7 +1915,13 @@ def gui():
             if root.state() not in ('withdrawn','iconic') or last_log is None:
                 update_log()
                 size = (home/'queue.db').stat().st_size if (home/'queue.db').exists() else 0
-                usage.set(f'队列与历史库 {size/1048576:.2f} / {audit.DB_LIMIT//1048576} MiB（满后暂停收信）')
+                import scheduler
+                try:
+                    live = scheduler.status(home, defaults) if defaults.get('account') else None
+                except (sqlite3.Error, ValueError, KeyError):
+                    live = None
+                counts = f"运行 {live['running']}/{live['limit']} · 排队 {live['queued']} · " if live else ''
+                usage.set(counts + f'队列与历史库 {size/1048576:.2f} / {audit.DB_LIMIT//1048576} MiB（满后暂停收信）')
         except OSError as exc:
             state.set('无法读取后台状态 · ' + checks.reason(exc))
         finally:
@@ -1775,12 +1945,13 @@ def gui():
         publisher.join()
         tray.close()
         record('面板','关闭窗口并退出')
+        lock_close(desktop_lock)
         root.destroy()
 
 
 if __name__ == "__main__":
-    home.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:] == ["worker"]:
+        home = startup_home()
         worker(preflight=True)
     else:
         gui()

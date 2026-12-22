@@ -18,7 +18,7 @@ class Desktop(unittest.TestCase):
             folder = Path(tmp)/'data'
             folder.mkdir()
             browser = pw.chromium.launch(executable_path=os.environ['CODEPOST_CHROMIUM'])
-            page = browser.new_page(offline=True)
+            page = browser.new_page()
             tray = Mock(events=[], available=True, secondary=False)
             def inspect(root):
                 root.update()
@@ -33,8 +33,9 @@ class Desktop(unittest.TestCase):
                 while not opened.called and time.monotonic()<deadline:
                     root.update(); time.sleep(.05)
                 opened.assert_called_once()
-                path = Path(opened.call_args.args[0])
-                page.goto(path.as_uri())
+                path = audit.console_dir(folder)/'records.html'
+                self.assertTrue(opened.call_args.args[0].startswith('http://127.0.0.1:'))
+                page.goto(opened.call_args.args[0])
                 expect(page.locator('aside button')).to_have_count(0)
                 root.tk.call(root.protocol('WM_DELETE_WINDOW'))
                 def refresh_until(text):
@@ -75,7 +76,7 @@ class Desktop(unittest.TestCase):
             folder=Path(t)
             audit.log(folder,'后台','已启动')
             audit.log(folder,'IMAP','已连接')
-            text=desk.log_text(folder)
+            text=desk.log_text(folder,'system')
             self.assertLess(text.index('已启动'),text.index('已连接'))
 
     def test_after_clear(self):
@@ -96,7 +97,7 @@ class Desktop(unittest.TestCase):
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
                 path = desk.save_profile(cfg)
                 self.assertEqual(path, profile / 'settings.json')
-                self.assertEqual(desk.load(path), cfg)
+                self.assertEqual(desk.load(path), dict(cfg, concurrency='3', timeout_minutes='60'))
                 self.assertNotIn('password', path.read_text(encoding='utf8'))
                 desk.save(old / 'data' / 'settings.json', old_cfg)
                 self.assertEqual(desk.history_settings(old), old / 'data' / 'settings.json')
@@ -122,10 +123,16 @@ class Desktop(unittest.TestCase):
                 root.update_idletasks();items=list(walk(root))
                 labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
                 self.assertIn('很惭愧，只做了一点微小的工作',labels)
+                labels['更新日志'].invoke();root.update()
+                win=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
+                notes=next(x for x in walk(win) if isinstance(x,tk.Text))
+                for version in ('2.0.0','1.10.0'):
+                    self.assertIn(version, notes.get('1.0','end'))
+                win.destroy()
                 self.assertIn('******',labels)
                 self.assertIn('选择程序',labels)
                 buttons={x.help_key:x for x in items if hasattr(x,'help_key')}
-                self.assertEqual(set(buttons),{'account','password','login','key','allow','imap','smtp','workspace','opencode_path','mail_limit_mb'})
+                self.assertEqual(set(buttons),{'account','password','login','key','allow','imap','smtp','workspace','opencode_path','mail_limit_mb','concurrency','timeout_minutes'})
                 for k,needle in [('key','[OC]'),('allow','每行一个'),('workspace','工程'),('opencode_path','opencode.exe')]:
                     buttons[k].invoke();root.update_idletasks()
                     popup=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
@@ -246,9 +253,11 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  1.10.0', labels)
+                self.assertIn('  2.0.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
+                selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
+                selector.current(1);selector.event_generate('<<ComboboxSelected>>');root.update()
                 log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
                 before=log.get('1.0','end');self.assertIn('已保存',before)
                 log.insert('end','bad');self.assertEqual(log.get('1.0','end'),before)
@@ -279,7 +288,7 @@ class Desktop(unittest.TestCase):
                 cleared=log.get('1.0','end')
                 self.assertIn('已清屏',cleared)
                 self.assertNotIn('已保存',cleared)
-                actions_log = audit.log_path(folder).read_text(encoding='utf8')
+                actions_log = ''.join(audit.log_path(folder,kind).read_text(encoding='utf8') for kind in ('task','system'))
                 for label in ('已保存','帮助','跨邮箱续接','清除已存口令','取消','清屏','安全中心','重投'):
                     self.assertIn(label,actions_log)
                 self.assertNotIn('new-zip-value',actions_log)
@@ -316,12 +325,14 @@ class Desktop(unittest.TestCase):
                 root.update_idletasks()
                 items = list(walk(root))
                 labels = {str(x.cget('text')): x for x in items if 'text' in x.keys()}
+                selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
+                selector.current(1);selector.event_generate('<<ComboboxSelected>>');root.update()
                 key_entry = next(x for x in items if isinstance(x, ttk.Entry) and x.get() == C['key'])
                 key_entry.delete(0, 'end')
                 labels['保存设置'].invoke()
                 root.update_idletasks()
                 self.assertEqual(desk.load(folder / 'settings.json')['key'], C['key'])
-                self.assertIn('主题标记', desk.log_text(folder))
+                self.assertIn('主题标记', desk.log_text(folder,'system'))
                 with patch.object(desk.subprocess, 'Popen') as popen:
                     labels['启动'].invoke()
                     root.update_idletasks()
@@ -417,7 +428,7 @@ class Desktop(unittest.TestCase):
                         for x in items if 'textvariable' in x.keys() and str(x.cget('textvariable'))))
                     pw = next(x for x in items if isinstance(x, ttk.Entry) and str(x.cget('show')) == '*')
                     self.assertEqual(pw.get(), '')
-                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), dict(old_cfg, guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6))
+                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), dict(old_cfg, concurrency='3', timeout_minutes='60', guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6))
                     labels['保存设置'].invoke()
                     root.update_idletasks()
                     saved = desk.load(folder / 'settings.json')

@@ -1,0 +1,295 @@
+import http.client
+import json
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+import audit
+import post
+from test_post import C, mail
+
+
+class Manual(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.home / 'settings.json').write_text(json.dumps(C), encoding='utf8')
+        self.db = self.enterContext(closing(post.open_db(self.home / 'queue.db')))
+        self.viewer = self.enterContext(audit.KeyViewer(self.home))
+        audit.publish_console(self.home, self.viewer)
+        url = urlsplit(self.viewer.url)
+        self.base = url.path.rsplit('/', 1)[0] + '/'
+        self.origin = 'http://' + url.netloc
+
+    def request(self, path, data=None, **headers):
+        with closing(http.client.HTTPConnection('127.0.0.1', self.viewer.port, timeout=4)) as conn:
+            if data is None:
+                conn.request('GET', path, headers=headers)
+            else:
+                conn.request('POST', path, json.dumps(data),
+                             {'Origin': self.origin, 'Content-Type': 'application/json', **headers})
+            result = conn.getresponse()
+            return result.status, result.read()
+
+    def api(self, name, data=None):
+        status, body = self.request(self.base + name, data or {})
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def test_unconfigured_console_has_no_live_jobs(self):
+        post.enqueue(self.db, mail(), C)
+        (self.home / 'settings.json').unlink()
+        self.assertEqual(self.api('status'), dict(running=0, limit=3, queued=0, items=[]))
+
+    def test_scheduler_routes(self):
+        from types import SimpleNamespace
+        scheduler = SimpleNamespace(status=lambda folder, c: [c['key']], cancel=lambda folder, n: n == 7)
+        with patch.dict('sys.modules', scheduler=scheduler), patch.object(audit, 'export_logs', create=True,
+                                                                         side_effect=lambda folder, d: [d['kind']]):
+            self.assertEqual(self.api('status'), [C['key']])
+            self.assertEqual(self.api('export', {'kind': 'task'}), ['task'])
+            for value in (False, 'true', 1):
+                self.assertEqual(self.request(self.base + 'cancel', {'confirmed': value, 'id': 7})[0], 403)
+            self.assertEqual(self.api('cancel', {'confirmed': True, 'id': '7'}), {'ok': True})
+
+    def mailbox(self):
+        box = self.enterContext(patch('post.inbox')).return_value.__enter__.return_value
+        self.enterContext(patch('desk.credential', return_value='never-send'))
+        self.validity = b'42'
+        box.response.side_effect = lambda name: (name, [self.validity if name == 'UIDVALIDITY' else b'5'])
+        self.messages = {1: mail('1'), 2: mail('2', text='private-body'),
+                         3: mail('3', sender='other@example.org'), 4: mail('4', **{'Auto-Submitted': 'auto-replied'})}
+        self.reads = []
+
+        def command(name, uid, part, *rest):
+            if name == 'SEARCH':
+                return 'OK', [b'1 2 3 4']
+            self.assertIn('BODY.PEEK', part)
+            if 'HEADER' not in part:
+                self.reads.append(int(uid))
+            return 'OK', [(b'', self.messages[int(uid)].as_bytes())]
+        box.uid.side_effect = command
+
+    def test_scan_and_select(self):
+        self.mailbox()
+        result = self.api('scan')
+        self.assertNotIn('private-body', str(result))
+        self.assertNotIn('never-send', str(result))
+        self.assertEqual(self.reads, [])
+        self.assertEqual([r['uid'] for r in result['items']], [2, 1])
+        selected = {'selected': [result['items'][0]['ticket']]}
+        self.assertEqual(self.api('enqueue', selected)['accepted'], 1)
+        self.assertEqual(self.reads, [2])
+        self.assertFalse(self.db.execute('SELECT * FROM cursor').fetchall())
+        self.assertEqual(self.db.execute('SELECT mid FROM jobs').fetchone()[0], '<2@example.org>')
+        self.assertEqual([r['uid'] for r in self.api('scan')['items']], [1])
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_checkboxes(self):
+        from playwright.sync_api import sync_playwright
+        import os
+        self.mailbox()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=os.environ.get('CODEPOST_CHROMIUM'))
+            page = browser.new_page()
+            page.set_default_timeout(3500)
+            page.goto(self.viewer.url)
+            page.click('#scanInbox')
+            choices = page.locator('#inboxList input')
+            choices.first.wait_for()
+            self.assertEqual(choices.count(), 2)
+            self.assertTrue(page.is_disabled('#queueSelected'))
+            choices.first.check()
+            page.click('#queueSelected')
+            page.get_by_text('新增流水 1 条', exact=False).first.wait_for()
+            self.assertEqual(self.reads, [2])
+            browser.close()
+
+    @unittest.skipUnless(__import__('os').environ.get('CODEPOST_BROWSER_TEST'), 'requires Chromium')
+    def test_live_queue_and_history(self):
+        import os, scheduler, desk
+        from playwright.sync_api import sync_playwright
+        cfg = desk.load(self.home/'settings.json')
+        self.assertEqual((cfg.get('concurrency'),cfg.get('timeout_minutes')),('3','60'))
+        for i in range(3):
+            post.enqueue(self.db, mail(str(i+11)), C)
+        scheduler.claim(self.db,C,'model')
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=os.environ.get('CODEPOST_CHROMIUM'))
+            page=browser.new_page();page.set_default_timeout(4000);page.goto(self.viewer.url)
+            page.get_by_text('运行 1/3 · 排队 2',exact=True).wait_for()
+            page.on('dialog',lambda d:d.accept())
+            page.click('#liveQueue button')
+            page.get_by_text('正在终止',exact=False).first.wait_for()
+            self.assertEqual(self.db.execute('select job from claims where cancelled=1').fetchone()[0],1)
+            order=page.evaluate("""()=>{const box=document.createElement('div');
+              const g=[3,1,2].map(id=>({id,received:'2026-01-0'+id,attachments:[]}));
+              renderTaskDetail(box,g[0],g);return Array.from(box.querySelectorAll('section[data-ref]'),e=>e.dataset.ref)}""")
+            self.assertEqual(order,['1','2','3'])
+            browser.close()
+
+    def test_open_console(self):
+        import desk
+        with patch.object(desk.os, 'startfile', create=True) as launch:
+            desk.open_console(self.viewer)
+            launch.assert_called_once_with(self.viewer.url)
+
+    def test_stale_selection(self):
+        self.mailbox()
+        ticket = self.api('scan')['items'][0]['ticket']
+        self.validity = b'99'
+        for ids in ([], ['2'], [ticket, ticket], [ticket]):
+            self.assertEqual(self.request(self.base + 'enqueue', {'selected': ids})[0], 403)
+        self.assertFalse(self.reads)
+        self.validity = b'42'
+        self.messages[2] = mail('replacement')
+        self.assertEqual(self.api('enqueue', {'selected': [ticket]})['accepted'], 0)
+        self.assertFalse(self.db.execute('SELECT * FROM jobs').fetchall())
+
+    def test_automatic_manual_race(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        self.mailbox()
+        ticket = self.api('scan')['items'][0]['ticket']
+        with self.db:
+            self.db.execute('INSERT INTO cursor VALUES(?,1)', (json.dumps([C['account'], C['imap'], 42]),))
+        barrier = threading.Barrier(2, timeout=3)
+        fetch = post.fetch
+
+        def overlap(box, uid, c):
+            if int(uid) == 2:
+                barrier.wait()
+            return fetch(box, uid, c)
+        with patch('post.fetch', overlap), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.api, 'enqueue', {'selected': [ticket]})
+            post.poll(self.db, C, 'never-send')
+            future.result()
+        for table in ('intake', 'jobs'):
+            self.assertEqual(self.db.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0], 1)
+        self.assertEqual([r['uid'] for r in self.api('scan')['items']], [1])
+
+    def test_manual_intake_excludes_worker_recovery(self):
+        import desk
+        self.mailbox()
+        ticket = self.api('scan')['items'][0]['ticket']
+        handle = desk.lock_open(self.home,'admission.lock')
+        try:
+            self.assertNotEqual(self.request(self.base+'enqueue',{'selected':[ticket]})[0],200)
+            self.assertIsNone(self.db.execute('SELECT 1 FROM jobs').fetchone())
+        finally:
+            desk.lock_close(handle)
+        self.assertEqual(self.api('enqueue',{'selected':[ticket]})['accepted'],1)
+
+    def test_scan_never_runs_worker_recovery(self):
+        self.mailbox()
+        with self.db:
+            self.db.execute("INSERT INTO jobs(account,owner,mid,state) VALUES('a','b','old','处理中')")
+        self.api('scan')
+        self.assertEqual(self.db.execute('SELECT state FROM jobs').fetchone()[0], '处理中')
+
+    def test_scheduler_cannot_take_partially_admitted_mail(self):
+        import scheduler
+        self.mailbox()
+        ticket = self.api('scan')['items'][0]['ticket']
+        observed = []
+        original = post.mail_attachments
+
+        def inspect(*args):
+            with closing(scheduler.connect(self.home)) as worker:
+                observed.append(scheduler.claim(worker, C))
+            return original(*args)
+        with patch('post.mail_attachments', inspect):
+            self.api('enqueue', {'selected': [ticket]})
+        self.assertEqual(observed, [None])
+        self.assertIsNotNone(scheduler.claim(self.db, C))
+
+    def test_rate_includes_concurrent_automatic_intake(self):
+        self.mailbox()
+        settings = dict(C, rate_limit_pm=1)
+        (self.home / 'settings.json').write_text(json.dumps(settings), encoding='utf8')
+        ticket = self.api('scan')['items'][0]['ticket']
+        with self.db:
+            self.db.execute('INSERT INTO intake(account,owner,mid,stamp) VALUES(?,?,?,?)',
+                            (C['account'], C['allow'][0], '<earlier@example.org>', post.stamp_now()))
+        with patch('post.smtp'):
+            self.api('enqueue', {'selected': [ticket]})
+        self.assertEqual(self.db.execute('SELECT disposition FROM intake WHERE uid=2').fetchone()[0], '限流')
+        self.assertFalse(self.db.execute('SELECT * FROM jobs').fetchall())
+
+    def test_first_manual_scan_before_worker_started(self):
+        import sqlite3
+        self.mailbox()
+        self.db.close()
+        path = self.home / 'queue.db'
+        path.unlink()
+        with closing(sqlite3.connect(path)):
+            pass
+        ticket = self.api('scan')['items'][0]['ticket']
+        with patch('audit.capacity', return_value='暂停收信'):
+            self.assertNotEqual(self.request(self.base + 'enqueue', {'selected': [ticket]})[0], 200)
+        self.assertFalse(self.reads)
+        self.assertEqual(self.api('enqueue', {'selected': [ticket]})['accepted'], 1)
+
+    def test_scan_filters_loop_and_duplicate_candidates(self):
+        self.mailbox()
+        c = dict(C, allow=C['allow']+[C['account']])
+        (self.home / 'settings.json').write_text(json.dumps(c), encoding='utf8')
+        self.messages[3] = mail('3', sender=C['account'], subject='Re: [OC] hello')
+        self.messages[4] = self.messages[1]
+        self.assertEqual([row['uid'] for row in self.api('scan')['items']], [4, 2])
+
+    def test_close_drains_active_requests_before_storage_switch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        import time
+        started, finished = Event(), Event()
+
+        def export(*args):
+            started.set()
+            time.sleep(.25)
+            finished.set()
+            return []
+        with patch.object(audit, 'export_logs', side_effect=export), ThreadPoolExecutor(1) as pool:
+            with audit.KeyViewer(self.home) as viewer:
+                self.viewer = viewer
+                url = urlsplit(viewer.url)
+                self.origin, self.base = 'http://' + url.netloc, url.path.rsplit('/', 1)[0] + '/'
+                future = pool.submit(self.api, 'export')
+                self.assertTrue(started.wait(2))
+            self.assertTrue(finished.is_set())
+            self.assertEqual(future.result(), [])
+
+    def test_http_local_file_actions(self):
+        import os
+        msg=mail('doc')
+        msg.add_attachment(b'sample',maintype='application',subtype='octet-stream',filename='demo.txt')
+        post.enqueue(self.db,msg,C)
+        num,stored=self.db.execute('SELECT id,stored FROM attachments').fetchone()
+        path=self.home/'attachments'/stored
+        audit.log(self.home,'任务','#1 入队')
+        with patch.object(os,'startfile',create=True) as launch:
+            self.assertEqual(self.request(self.base+'attachment/'+str(num)),(200,b'sample'))
+            launch.assert_not_called()
+            self.api('folder',{'id':num})
+            launch.assert_called_once_with(path.parent.resolve())
+            self.api('log',{'kind':'task'})
+            self.assertEqual(launch.call_args.args[0],audit.log_path(self.home,'task').resolve())
+            self.assertEqual(self.request(self.base+'log',{'kind':'../settings.json'})[0],403)
+            with self.db:
+                self.db.execute("UPDATE attachments SET stored='../settings.json'")
+            self.assertEqual(self.request(self.base+'attachment/'+str(num))[0],403)
+            self.assertEqual(self.request(self.base+'folder',{'id':num})[0],403)
+            self.assertEqual(launch.call_count,2)
+
+    def test_local_page(self):
+        self.assertEqual(self.viewer.server.server_address[0], '127.0.0.1')
+        self.assertEqual(self.request(self.base + 'records.html')[0], 200)
+        for path in ['/records.html', self.base + '../settings.json', self.base + '%2e%2e/queue.db']:
+            self.assertEqual(self.request(path)[0], 403)
+        self.assertEqual(self.request(self.base + 'records.html', Host='elsewhere')[0], 403)
+        for headers in [{'Origin': 'null'}, {'Origin': 'https://example.org'}, {'Host': 'elsewhere'},
+                        {'Content-Type': 'text/plain'}]:
+            self.assertEqual(self.request(self.base + 'scan', {}, **headers)[0], 403)
+        self.assertEqual(self.request('/scan', {})[0], 403)

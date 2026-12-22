@@ -15,6 +15,9 @@
 !/panel.py
 !/post.py
 !/sealed.py
+!/scheduler.py
+!/storage.py
+!/inbox_console.py
 !/build_release.py
 !/tray.py
 !/README.md
@@ -33,9 +36,9 @@
 !/tests/
 /tests/*
 !/tests/*.py
-!/文档/
-/文档/*
-!/文档/*.md
+!/docs/
+/docs/*
+!/docs/*.md
 
 # Never commit runtime state, local secrets or generated pages.
 /data/

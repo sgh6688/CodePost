@@ -9,6 +9,7 @@ import time
 
 import managed
 import post
+import scheduler
 
 _GATE = '''import subprocess, sys
 if sys.stdin.buffer.read(1) != b'1': sys.exit(1)
@@ -49,6 +50,9 @@ class Channel(managed.Service):
     v2 = False
 
     def call(self, stage, args, body=b'', timeout=30):
+        execution = scheduler.current() if stage == 'run' else None
+        if execution:
+            execution.check()
         started = time.monotonic()
         command = [self.executable, *args]
         release = None
@@ -59,22 +63,46 @@ class Channel(managed.Service):
             opts = dict(creationflags=subprocess.CREATE_NO_WINDOW)
         with subprocess.Popen(command, cwd=self.directory, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, **opts) as proc:
+            def kill():
+                nonlocal release
+                if proc.poll() is not None:
+                    return False
+                if release:
+                    release()  # KILL_ON_JOB_CLOSE also stops CLI descendants.
+                    release = None
+                elif win:
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    return False
+                return True
+
             try:
                 if win:
                     release = managed.windows_job(proc)
+                if execution:
+                    with execution.lock:
+                        execution.check()
+                        execution.kill = kill
                 out, err = proc.communicate((b'1' if win else b'') + body, timeout=timeout)
             except BaseException as exc:
-                if win:
-                    proc.kill()
+                if execution:
+                    with execution.lock:
+                        execution.terminated = execution.terminated or kill()
                 else:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    kill()
                 if isinstance(exc, subprocess.TimeoutExpired):
-                    raise post.ChannelError(f'{stage} 超过 {timeout} 秒，已终止专用进程；请核对模型响应和插件') from None
+                    if execution:
+                        raise TimeoutError() from None
+                    raise post.ChannelError(f'{stage} 超过 {timeout} 秒，已请求终止专用进程；请核对模型响应和插件') from None
                 raise
             finally:
+                if execution:
+                    with execution.lock:
+                        execution.kill = None
                 if release:
                     release()
         elapsed = round((time.monotonic()-started)*1000)
@@ -145,4 +173,6 @@ class Channel(managed.Service):
             return super().ask(sid,text)
         if not re.fullmatch(r'ses_[a-zA-Z0-9_-]+',sid):
             raise post.ChannelError('会话编号无效')
-        return parse_answer(self.call('run',['run','--standalone','--session',sid,'--format','json'],text.encode('utf8'),600),sid)
+        execution = scheduler.current()
+        timeout = execution.seconds if execution else 3600
+        return parse_answer(self.call('run',['run','--standalone','--session',sid,'--format','json'],text.encode('utf8'),timeout),sid)

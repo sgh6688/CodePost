@@ -249,6 +249,26 @@ class Sealed(unittest.TestCase):
         self.assertFalse(self.asked)
         self.assertIn('无法解压',self.sent[-1].get_content())
 
+    def test_concurrent_supplements_consume_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        from threading import Barrier
+        import scheduler
+        first = self.process(self.archive())
+        parent = str(first['Message-ID'])
+        barrier = Barrier(2,timeout=5)
+        def submit(i):
+            with closing(scheduler.connect(self.folder)) as conn:
+                def emit(area,text,level):
+                    if '已接收 · 流水' in text:
+                        barrier.wait()
+                post.enqueue(conn,mail(str(i),parent=parent,text='口令：oak-key-997'),C,emit)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(submit, (2,3)))
+        while post.step(self.db,C,lambda:'session',lambda s,q:self.asked.append(q) or 'ok',self.sent.append):
+            pass
+        self.assertEqual(len(self.asked),1)
+
     def test_unlock_by_reply(self):
         self.keys['zip/default/'+C['account']] = 'bad-default'
         first = self.process(self.archive())

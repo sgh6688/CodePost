@@ -1,7 +1,8 @@
-"""Private on-demand OpenCode instance. Single-threaded owner."""
+"""Private on-demand OpenCode instance. Serialize lifecycle transitions, not requests."""
 import os, secrets, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
-from threading import Thread
+from threading import Thread, RLock
+from contextlib import contextmanager
 import checks
 import post
 
@@ -140,6 +141,8 @@ class Service:
         self.pure = pure
         self.proc = self.release = self.api = None
         self.last = 0
+        self._lock = RLock()
+        self._active = 0
 
     def __enter__(self):
         return self
@@ -173,8 +176,14 @@ class Service:
         self.emit('OpenCode', '托管实例已释放', 'INFO')
 
     def tick(self, now=None):
-        if self.proc and (self.proc.poll() is not None or (time.monotonic() if now is None else now) - self.last >= 900):
-            self.close()
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if not self._active and self.proc and (self.proc.poll() is not None or
+                    (time.monotonic() if now is None else now) - self.last >= 900):
+                self.close()
+        finally:
+            self._lock.release()
 
     def start(self):
         started = time.monotonic()
@@ -282,11 +291,28 @@ class Service:
         mark('检查自动启动及认证')
         self.ready().check(mark)
 
+    @contextmanager
+    def _request(self):
+        import scheduler
+        with self._lock:
+            execution = scheduler.current()
+            if execution:
+                execution.check()
+            api = self.api if self._active and self.api else self.ready()
+            self._active += 1
+        try:
+            if execution:
+                execution.check()
+            yield api
+        finally:
+            with self._lock:
+                self._active -= 1
+                self.last = time.monotonic()
+
     def create(self):
-        return self.ready().create()
+        with self._request() as api:
+            return api.create()
 
     def ask(self, sid, text):
-        try:
-            return self.ready().ask(sid, text)
-        finally:
-            self.last = time.monotonic()
+        with self._request() as api:
+            return api.ask(sid, text)
