@@ -49,6 +49,14 @@ def parse_answer(raw, sid):
 class Channel(managed.Service):
     v2 = False
 
+    def __init__(self, directory, emit, pure=False, executable=''):
+        def safe_emit(area, text, level):
+            # The legacy service announces its executable and working directory.
+            if text.startswith('正在启动本机专用实例'):
+                text = '正在启动本机专用实例'
+            emit(area, text, level)
+        super().__init__(directory, safe_emit, pure, executable)
+
     def call(self, stage, args, body=b'', timeout=30):
         execution = scheduler.current() if stage == 'run' else None
         if execution:
@@ -140,13 +148,13 @@ class Channel(managed.Service):
         if not exe:
             raise FileNotFoundError('opencode')
         self.executable = exe
-        mark(f'检查 CLI · {managed._path(exe)} · 工程 {managed._path(self.directory)}')
+        mark('检查 CLI')
         version = self.call('--version',['--version']).strip()
         match = re.fullmatch(rb'(?:opencode\s+)?v?([12])\.\d+\.\d+(?:[-+][\w.-]+)?',version,re.I)
         if not match:
             raise post.ChannelError('无法识别 CLI 版本，请选择 resources 下的 opencode-cli.exe 或独立 CLI，不选桌面主程序')
         self.v2 = match[1]==b'2'
-        mark('版本 ' + version.decode() + (' · 独立 CLI，不调用模型' if self.v2 else ' · 本机服务'))
+        mark('版本 ' + match[1].decode() + (' · 独立 CLI，不调用模型' if self.v2 else ' · 本机服务'))
         if not self.v2:
             return super().check(mark)
         mark('验证独立进程和会话列表接口')

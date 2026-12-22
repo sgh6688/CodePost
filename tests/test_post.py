@@ -165,7 +165,9 @@ class Tests(unittest.TestCase):
                 [sid for sid, _ in calls],
                 ["ses_0", "ses_1", "ses_2", "ses_0"],
             )
-            self.assertTrue(all(text == p.prompt("  hello", guard_text=guard.DEFAULT_PROMPT) for _, text in calls))
+            prompts = [text.split("\n\n【本轮成果目录】\n") for _, text in calls]
+            self.assertTrue(all(text == p.prompt("  hello", guard_text=guard.DEFAULT_PROMPT) for text, _ in prompts))
+            self.assertEqual(len({output.splitlines()[0] for _, output in prompts}), len(calls))
             db.close()
 
     def test_text(self):
@@ -208,9 +210,9 @@ class Tests(unittest.TestCase):
             home.mkdir()
             db = p.open_db(home / "queue.db")
             events = []
-            m = mail(text="请处理附件", subject="[OC] 附件")
+            m = mail(text=f"请处理附件并发送 {Path(d).resolve() / '回复.txt'}", subject="[OC] 附件")
             m.add_attachment(b"PDF-DATA", maintype="application", subtype="pdf", filename="报告.pdf")
-            self.assertEqual(p.body(m), "请处理附件")
+            self.assertIn("请处理附件", p.body(m))
             p.enqueue(db, m, C, lambda *a: events.append(a))
             jid = db.execute("select rowid from jobs").fetchone()[0]
             received = p.saved_attachments(db, jid, "received")
@@ -221,7 +223,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(received[0]["size"], 8)
             self.assertTrue(any(area == "附件" and "收到 1 个附件" in text for area, text, *_ in events))
             seen, sent = [], []
-            reply_file = Path(d) / "回复.txt"
+            reply_file = Path(d).resolve() / "回复.txt"
             reply_file.write_bytes(b"REPLY-FILE")
             def ask(sid, text):
                 seen.append(text)
@@ -344,11 +346,11 @@ class Tests(unittest.TestCase):
             db = p.open_db(home / "queue.db")
             big = Path(d) / "big.bin"
             big.write_bytes(b"y" * big_size)
-            m = mail(text="请发送附件", mid="big-out")
+            m = mail(text=f"请发送附件 {big.resolve()} 和 /不存在/missing.txt", mid="big-out")
             p.enqueue(db, m, c)
             out = []
             p.step(db, c, lambda: "ses_out", lambda sid, prompt: (
-                f"正文\n[[附件: {big} | big.bin]]\n[[附件: /不存在/missing.txt | missing.txt]]"
+                f"正文\n[[附件: {big.resolve()} | big.bin]]\n[[附件: /不存在/missing.txt | missing.txt]]"
             ), out.append)
             self.assertEqual(len(out), 1)
             text = p.body(out[0])
@@ -771,13 +773,15 @@ class Tests(unittest.TestCase):
         db = p.open_db(":memory:")
         received = []
         p.enqueue(db, mail(text="question"), C, lambda *a: received.append(a))
-        self.assertTrue(any("已接收" in x[1] and "主题" in x[1] for x in received))
+        self.assertTrue(any("已接收" in x[1] and "主题" not in x[1] for x in received))
         logs = []
         sent = []
         p.step(db, C, lambda: "ses_out", lambda *_: "回复内容ABC", sent.append, lambda *a: logs.append(a))
         joined = "\n".join(x[1] for x in logs)
         self.assertIn("收到回答", joined)
-        self.assertIn("回复详情：回复内容ABC", joined)
+        self.assertIn("回复 7 字", joined)
+        self.assertNotIn("回复内容ABC", joined)
+        self.assertNotIn(A, joined + str(received))
         self.assertIn("回复成功", joined)
         self.assertIn("是否回复：是", joined)
         self.assertIn("全文见控制台", joined)
@@ -793,7 +797,8 @@ class Tests(unittest.TestCase):
         self.assertIn("回复失败", joined)
         self.assertIn("是否回复：否", joined)
         self.assertIn("原因：", joined)
-        self.assertIn("回复详情：回复内容", joined)
+        self.assertNotIn("回复内容", joined)
+        self.assertNotIn(A, joined)
         db.close()
 
     def test_filter_logging(self):

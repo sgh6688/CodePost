@@ -96,6 +96,7 @@ class Manual(unittest.TestCase):
             page = browser.new_page()
             page.set_default_timeout(3500)
             page.goto(self.viewer.url)
+            page.click('#t-flow')
             page.click('#scanInbox')
             choices = page.locator('#inboxList input')
             choices.first.wait_for()

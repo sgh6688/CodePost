@@ -37,14 +37,38 @@ class Documentation(unittest.TestCase):
                     headings = re.findall(r'^#+ (.+)$', read(target), re.M)
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
+        self.assertIn('v2.1.0', read(ROOT / 'README.md'))
+        self.assertIn('## [2.1.0] - 2026-12-22', read(ROOT / 'CHANGELOG.md'))
+        for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
+            self.assertIn('**产品版本：2.1.0**', read(DOCS / (name + '.md')), name)
+        self.assertIn('CodePost-2.1.0.zip', read(DOCS / '使用手册.md'))
+        for name in ('README.md', '使用手册.md', '技术设计说明.md'):
+            path = ROOT / name if name == 'README.md' else DOCS / name
+            self.assertNotIn('2.0.0', read(path), name)
 
     def test_traceability(self):
         spec = read(DOCS / '需求规格说明.md')
         matrix = read(DOCS / '验证与验收记录.md').split('## 2. 按需求编号追溯')[1].split('## 3.')[0]
         rules, acceptance = spec.split('## 11. 验收用例')
         ids = re.findall(r'^(?:\| |\*\*|- (?:\*\*)?|### )R(\d+)(?![\d–])', rules, re.M)
-        self.assertEqual(list(map(int, ids)), list(range(1, 77)))
-        self.assertEqual(cases(acceptance), list(range(1, 137)))
+        self.assertEqual(list(map(int, ids)), list(range(1, 89)))
+        self.assertEqual(cases(acceptance), list(range(1, 149)))
         self.assertEqual(cases(matrix), cases(acceptance))
-        for number in range(66, 77):
+        for number in range(66, 89):
             self.assertIn(f'R{number}（A{number + 60}）', rules)
+        docs = {name: read(DOCS / (name + '.md'))
+                for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录')}
+        aliases = {'需求书': '需求规格说明', '技术设计': '技术设计说明'}
+        acceptance_ids = set(range(1, 149))
+        sections = {name: {m for m in re.findall(r'^#{2,4} (\d+(?:\.\d+)?)[.\s]', text, re.M)}
+                    for name, text in docs.items()}
+        for name, text in docs.items():
+            for number in re.findall(r'(?<![A-Za-z0-9])A(\d{1,3})(?![0-9])', text):
+                self.assertIn(int(number), acceptance_ids, (name, number))
+            pattern = r'(使用手册|技术设计说明|需求规格说明|需求书|技术设计)?\s*第\s*((?:\d+(?:\.\d+)?[、，,\s]*)+)节'
+            for target, numbers in re.findall(pattern, text):
+                target = aliases.get(target, target) or name
+                for number in re.split(r'[、，,\s]+', numbers.strip()):
+                    if not number:
+                        continue
+                    self.assertIn(number, sections[target], (name, number, target))

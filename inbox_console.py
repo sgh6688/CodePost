@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import secrets
+import re
 import os
 from threading import Event, Lock
 
@@ -15,6 +16,8 @@ class Console:
     def __init__(self, folder):
         self.folder = folder
         self.lock = Lock()
+        self.reading = Lock()
+        self.viewer = None
         self.closed = Event()
         self.tickets = {}
 
@@ -36,6 +39,27 @@ class Console:
         if self.closed.is_set():
             raise RuntimeError()
         folder = self.folder
+        if action in ('resolution', 'recover'):
+            import scheduler
+            iid = data.get('intake')
+            if type(iid) is not int or not 0 < iid < 2**63:
+                raise ValueError()
+            with closing(scheduler.connect(folder)) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute('SELECT 1 FROM intake WHERE id=?', (iid,)).fetchone():
+                    raise ValueError()
+                if action == 'resolution':
+                    return self.resolve(db, iid, data)
+                return self.recover(db, iid, data)
+        if action == 'facts':
+            if data:
+                raise ValueError()
+            if not self.reading.acquire(blocking=False):
+                return {'error': '正在读取流水，请稍后刷新。'}
+            try:
+                return audit._render(folder, audit.console_dir(folder), full=True, viewer=self.viewer, live=True)
+            finally:
+                self.reading.release()
         if action in ('scan', 'enqueue'):
             if not self.lock.acquire(blocking=False):
                 raise ValueError()
@@ -67,6 +91,71 @@ class Console:
             c = desk.load(folder / 'settings.json') if (folder / 'settings.json').exists() else {}
             return scheduler.status(folder, c)
         raise ValueError()
+
+    def recover(self, db, iid, data):
+        action = data.get('action')
+        if data.get('confirmed') is not True or action not in ('resend', 'fresh', 'retry'):
+            raise ValueError()
+        row = db.execute("""SELECT i.disposition,i.reply,i.job,j.state,j.delivery,j.owner,j.account,
+            j.subject,j.sid,j.parent,j.result IS NOT NULL AS ready
+            FROM intake i LEFT JOIN jobs j ON j.rowid=i.job AND j.account=i.account
+            AND j.mid=i.mid AND j.owner=i.owner WHERE i.id=?""", (iid,)).fetchone()
+        state, delivery, job = row['state'], row['delivery'], row['job']
+        if delivery == '投递未知' or row['reply'] == '未知':
+            return {'error': '投递未知，请先核对 SMTP 记录及收件人反馈，不自动重发。'}
+        if state == '处理未知':
+            return {'error': '执行结果未知，请先核对会话和产物，避免重复操作。'}
+        if state == '安全拦截' or row['disposition'] != '已建任务':
+            return {'error': '安全拦截或未建任务，不允许从控制台重新执行或投递。'}
+        if (action != 'resend' or delivery != '投递失败' or not row['ready'] or
+                state not in ('已有答复', '处理失败', '等待口令', '未提交')):
+            # The archive is not the original MIME message: no trustworthy
+            # References, complete attachments or one-time password to re-admit.
+            if state == '等待口令':
+                return {'error': '请用原邮箱回复最新补口令提示；不要在控制台输入口令。'}
+            if state == '处理失败':
+                return {'error': '先核对会话和产物，确认无重复风险后由原邮箱重新发信。'}
+            if state == '未提交' or (state == '已有答复' and not row['sid']):
+                return {'error': '归档无法还原原始引用、附件及单次口令。请核对提示，使用原邮箱新建邮件，保留主题标记并补全正文和原附件。'}
+            return {'error': '只支持明确投递失败且保留结果的任务，请核对当前状态，不重复执行。'}
+
+        if state == '等待口令' and not db.execute(
+                'SELECT 1 FROM envelopes WHERE job=? AND waiting=1 AND consumed=0', (job,)).fetchone():
+            return {'error': '补口令提示已响应或记录不完整，请核对最新流水。'}
+        c = desk.load(self.folder / 'settings.json')
+        post.validate(c)
+        if (row['account'] != c['account'] or row['owner'] not in c['allow'] or
+                c['key'] not in (row['subject'] or '')):
+            return {'error': '当前账号、发件人授权或主题标记不匹配，未重投。'}
+        if state == '已有答复' and row['sid'] and row['parent']:
+            sid, _, _ = post.resolve_parent(db, c, row['owner'], row['parent'], row['subject'])
+            if sid != row['sid']:
+                return {'error': '会话关联或跨邮箱授权已变化，未重投。'}
+        if db.execute('SELECT 1 FROM claims WHERE job=?', (job,)).fetchone():
+            return {'error': '任务仍被占用，请稍后核对投递状态。'}
+        # post.retry commits the existing IMMEDIATE transaction. Its guarded
+        # transition and the audit entry must become visible together.
+        db.execute('INSERT INTO intake_events(intake,stamp,stage,detail) VALUES(?,?,?,?)',
+                   (iid, post.stamp_now(), '人工恢复', f'任务 #{job} · 请求重投已有结果'))
+        if not post.retry(db, c, job):
+            return {'error': '状态或授权已变化，未重投。'}
+        return {'ok': True}
+
+    @staticmethod
+    def resolve(db, iid, data):
+        statuses = {'resolved': '已处理', 'deferred': '暂不处理', 'open': '恢复待处理'}
+        status, note = data.get('status'), data.get('note')
+        if (not isinstance(status, str) or status not in statuses or not isinstance(note, str)
+                or len(note) > 1000 or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]', note)
+                or re.search(r'(?i)(?:密码|口令|授权码|令牌|password|token|secret|api[_-]?key)\s*(?:[:：=]|为|是)|Bearer\s+\S+', note)):
+            raise ValueError()
+        db.execute('CREATE TABLE IF NOT EXISTS resolutions(intake INTEGER PRIMARY KEY,status TEXT,note TEXT)')
+        updated = db.execute('''INSERT INTO resolutions VALUES(?,?,?) ON CONFLICT(intake) DO UPDATE
+            SET status=excluded.status,note=excluded.note
+            WHERE status<>excluded.status OR note<>excluded.note''', (iid, status, note))
+        if updated.rowcount:
+            post.intake_note(db, iid, '人工处置', statuses[status] + (' · 有备注' if note else ''))
+        return {'ok': True}
 
     def emit(self, area, text, level='INFO'):
         audit.log(self.folder, area, text, level)

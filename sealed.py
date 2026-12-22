@@ -178,7 +178,7 @@ def pack(text, files, rid, text_name='reply.txt'):
         if text is not None:
             z.writestr(text_name, text.encode())
         for i, item in enumerate(files, 1):
-            z.writestr(f"{i:02d}-{item['filename']}", Path(item['path']).read_bytes())
+            z.writestr(f"{i:02d}-{item['filename']}", item['data'])
     return buf.getvalue()
 
 class NeedKey(Exception):

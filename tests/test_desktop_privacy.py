@@ -1,0 +1,55 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import audit
+import desk
+from test_post import C
+
+
+class DesktopPrivacy(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(desk, 'home', self.home))
+
+    def test_fallback(self):
+        with patch.object(audit, 'log', side_effect=sqlite3.OperationalError('SECRET')):
+            desk.record('投递', '#1 回复失败 · 是否回复：否 · 原因：TimeoutError · SECRET', 'ERROR')
+            desk.record('后台', {'nested': [RuntimeError('SECRET')]}, 'WARN')
+        for kind in ['system', 'task']:
+            log = audit.log_path(self.home, kind).read_text(encoding='utf8')
+            self.assertNotIn('SECRET', log)
+            self.assertIn('日志库异常', log)
+        self.assertIn('#1', audit.log_path(self.home, 'task').read_text(encoding='utf8'))
+
+    def test_status_and_preflight(self):
+        desk.save(self.home/'settings.json', C)
+        def check(c, pw, api, observe):
+            observe('OpenCode', '模型错误 · SECRET', 'ERROR')
+        with patch('desk.credential', return_value='SECRET'), patch('checks.run', check), patch('desk.snapshot'):
+            desk.worker(preflight=True)
+            self.assertNotIn('SECRET', (self.home/'status.txt').read_text(encoding='utf8'))
+            self.assertNotIn('SECRET', desk.log_text(self.home, 'system'))
+        with patch('desk.credential', side_effect=ValueError('SECRET')), patch('desk.snapshot'):
+            desk.worker()
+            self.assertNotIn('SECRET', (self.home/'status.txt').read_text(encoding='utf8'))
+
+    def test_adapter(self):
+        events = []
+        with desk.service(dict(C, workspace='SECRET'), lambda *event:events.append(event)) as channel:
+            with patch('managed.locate', return_value='SECRET'), patch.object(channel, 'call', side_effect=[b'2.1.0+SECRET', b'{"data":[]}']):
+                channel.check(events.append)
+            channel.emit('OpenCode', '正在启动本机专用实例 · SECRET · cwd=SECRET', 'INFO')
+        self.assertNotIn('SECRET', str(events))
+
+    def test_log_legacy_inputs(self):
+        desk.record('投递', '#7 回复成功 · 收件人 SECRET · 回复详情：SECRET')
+        desk.record('OpenCode', '#7 收到回答 · 0.02s · 回复 4 字 · 回复详情：SECRET')
+        desk.record('后台', '后台失败 · RuntimeError: SECRET', 'ERROR')
+        desk.record('后台', {'nested': [RuntimeError('SECRET')]}, 'WARN')
+        for kind in ['system','task']:
+            self.assertNotIn('SECRET', desk.log_text(self.home, kind))
+            self.assertNotIn('SECRET', audit.log_path(self.home, kind).read_text(encoding='utf8'))
+        self.assertNotIn('SECRET', str(audit.export_logs(self.home, {})))

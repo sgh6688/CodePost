@@ -98,6 +98,7 @@ class Sealed(unittest.TestCase):
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page()
             page.goto(html.as_uri())
+            page.click('#t-flow')
             expect(page.locator('#list')).to_contain_text('命中 S2-01')
             detail = page.locator('#detail')
             for text in ('安全策略命中', 'S2-01', '凭据与资金', '命中片段', '私钥'):
@@ -293,12 +294,13 @@ class Sealed(unittest.TestCase):
         plain = self.process(mail(), cfg)
         self.assertIn('secret response', plain.get_content())
         self.assertFalse(list(plain.iter_attachments()))
-        path = Path(self.folder)/'report.txt'
+        path = Path(self.folder).resolve().parent / (Path(self.folder).name + '-report.txt')
+        self.addCleanup(path.unlink, missing_ok=True)
         path.write_bytes(b'private file')
-        post.enqueue(self.db, mail('2'), cfg)
+        post.enqueue(self.db, mail('2', text=f'请回传 {path}'), cfg)
         def fail(_):
             raise post.NotSent()
-        post.step(self.db, cfg, lambda: 's2', lambda *_: f'visible body\n[[附件: {path}]]', fail)
+        post.step(self.db, cfg, lambda: 's2', lambda *_: f'visible body\n[[附件: {path} | report.txt]]', fail)
         with self.db:
             self.db.execute('UPDATE jobs SET due=0')
         db = post.open_db(Path(self.folder)/'queue.db')
@@ -325,9 +327,10 @@ class Sealed(unittest.TestCase):
         self.assertIn('secret response', second.get_content())
         self.assertFalse(self.keys)
         self.keys['zip/default/'+C['account']] = 'zip-example'
-        path = Path(self.folder)/'report.txt'
+        path = Path(self.folder).resolve().parent / (Path(self.folder).name + '-report.txt')
+        self.addCleanup(path.unlink, missing_ok=True)
         path.write_bytes(b'private file')
-        post.enqueue(self.db, mail('3'), cfg)
+        post.enqueue(self.db, mail('3', text=f'请回传 {path}'), cfg)
         self.keys.clear()
         post.step(self.db, cfg, lambda: 's3', lambda *_: f'body\n[[附件: {path}]]', self.sent.append)
         self.assertEqual(len(self.sent), 2)
@@ -381,12 +384,13 @@ class Sealed(unittest.TestCase):
         self.assertFalse(self.sent)
         self.assertEqual(self.db.execute('select delivery from jobs').fetchone()[0], '投递失败')
     def test_retry_after_restart_includes_attachment(self):
-        path = Path(self.folder)/'result.txt'
+        path = Path(self.folder).resolve().parent / (Path(self.folder).name + '-result.txt')
+        self.addCleanup(path.unlink, missing_ok=True)
         path.write_bytes(b'file secret')
-        post.enqueue(self.db, mail(text='口令：oak-key-997\n生成报告'), C)
+        post.enqueue(self.db, mail(text=f'口令：oak-key-997\n生成报告并发送 {path}'), C)
         def fail(m):
             raise post.NotSent()
-        post.step(self.db, C, lambda: 'id', lambda *a: f'secret response\n[[附件: {path}]]', fail)
+        post.step(self.db, C, lambda: 'id', lambda *a: f'secret response\n[[附件: {path} | result.txt]]', fail)
         with self.db:
             self.db.execute('update jobs set due=0')
         db = post.open_db(Path(self.folder)/'queue.db')

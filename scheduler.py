@@ -183,15 +183,19 @@ _REASONS = {'timeout':'执行超时', 'cancel':'手动终止', 'restart':'服务
             'create':'会话创建失败'}
 
 
-def notice(job, code, elapsed, minutes):
+def summary(job, code, elapsed, minutes):
     reason = _REASONS[code.split('-')[0]]
-    action = ('已终止专用进程' if code.endswith('-killed') else '仅停止等待，不能确认服务端已终止')
     duration = f'{elapsed} 秒' if elapsed is not None else '中断后无法确认'
     limit = f'{minutes} 分钟' if minutes else '无法确认'
-    text = f'任务 #{job} · {reason}。实际耗时：{duration}；上限：{limit}。'
+    return f'任务 #{job} · {reason}。实际耗时：{duration}；上限：{limit}。'
+
+
+def notice(job, code, elapsed, minutes):
+    text = summary(job, code, elapsed, minutes)
     if code in ('create','blocked','cancel-before','timeout-before'):
         return text + '本次任务未提交执行，请先核对会话后再提交。'
     if code.startswith(('cancel','timeout')):
+        action = ('已终止专用进程' if code.endswith('-killed') else '仅停止等待，不能确认服务端已终止')
         text += action + '。'
     return text + '任务已进入执行阶段，未收到完整结果，执行结果未知，可能已有部分操作生效。请先核对会话和产物，再决定是否重新提交。'
 

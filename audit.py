@@ -159,12 +159,13 @@ def diagnostic_row(kind, stamp, area, detail, level):
         # Do not scan inside stringified objects, filenames, or exception text.
         prefix = re.match(r'(?:(?:回复失败 · 是否回复：否|回复状态未知 · 是否回复：不确定|处理异常|处理压缩包失败|'
                           r'无法准备回信密钥|本轮失败|调度中断|回信加密失败，已停止投递，不发送明文|'
+                          r'提醒未发送，不重试|提醒提交状态未知，不重试|附件保存失败|'
                           r'收信中断 · 阶段：[^·]{1,40}|[^·]{1,30} 失败) · )?(?:原因：)?', text)
         name, *codes = text[prefix.end():].split(' · ', 6)
         if name in ERROR_TYPES:
             row['error_type'] = name
             for code in codes:
-                match = re.fullmatch(r'(errno|winerror|smtp_code|sqlite_errorcode|verify_code)=(-?[0-9]{1,6})', code)
+                match = re.fullmatch(r'(errno|winerror|smtp_code|sqlite_errorcode|verify_code|code)=(-?[0-9]{1,6})', code)
                 if not match:
                     break
                 context[match[1]] = int(match[2])
@@ -219,6 +220,9 @@ def atomic(path, content):
 # The worker publishes previews; the desktop publisher maintains full pages.
 PAGE_JOBS = 2000
 PAGE_CHARS = 4_000_000
+# Live JSON duplicates bodies across the two ledgers. Fall back to HTML
+# pagination rather than returning a truncated history as a complete one.
+LIVE_BODY_LIMIT = 64 * 1024 * 1024
 
 
 # Only fixed action identifiers and numeric references cross the browser boundary.
@@ -271,6 +275,7 @@ class KeyViewer:
 
         from inbox_console import Console
         commands = Console(folder)
+        commands.viewer = self
         prefix = '/' + secrets.token_urlsafe(32) + '/'
         policy_auth = secrets.token_urlsafe(32)
         event_auth = secrets.token_urlsafe(32)
@@ -646,25 +651,82 @@ def _status_tone(disposition, state, delivery, attempt=0, reply=None, categories
     return 'task'
 
 
+# A completed pre-model notice is stored as 已有答复 with no session and
+# the pending question cleared. Keep the stored state intact for audit.
+_NOTICE_SQL = "(j.state='已有答复' AND j.sid IS NULL AND j.question IS NULL)"
+
+
 def _enrich_status(item):
+    state = '未提交' if item.get('premodel') else item.get('state')
     attempt = item.get('attempt') or 0
-    cats = _issue_categories(item.get('disposition'), item.get('state'), item.get('delivery'),
+    cats = _issue_categories(item.get('disposition'), state, item.get('delivery'),
                              attempt, item.get('reply'))
     item['categories'] = cats
-    item['status'] = _derive_status(item.get('disposition'), item.get('state'), item.get('delivery'),
+    item['status'] = _derive_status(item.get('disposition'), state, item.get('delivery'),
                                     attempt, item.get('reply'), bool(item.get('result_ready')))
-    item['tone'] = _status_tone(item.get('disposition'), item.get('state'), item.get('delivery'),
+    item['tone'] = _status_tone(item.get('disposition'), state, item.get('delivery'),
                                 attempt, item.get('reply'), cats)
     return item
+
+
+def _outcome(item):
+    state = item.get('state')
+    # The worker also uses 已有答复 for pre-model handling notices, but
+    # explicitly clears their sid. A successful SMTP transfer proves neither
+    # model execution nor receipt by the recipient.
+    if state == '已有答复' and item.get('sid'):
+        return '执行成功', '业务回信'
+    execution = {'处理失败': '执行失败', '处理未知': '结果未知', '处理中': '执行中',
+                 '已收到': '排队中'}.get(state, '未执行')
+    if (item.get('exception') or {}).get('code', '').startswith('timeout'):
+        execution = '执行超时 · ' + execution
+    notice = state in ('已有答复', '未提交', '处理失败', '处理未知', '等待口令', '安全拦截') or (
+        item.get('disposition') == '限流' and item.get('reply'))
+    return execution, '处理提示' if notice else ''
+
+
+def _observations(db, tables):
+    health = {k: dict(stamp='', text='未知') for k in ('imap', 'smtp', 'opencode')}
+    diagnostics = {}
+    poll = None
+    for kind, table in LOG_TABLES.items():
+        if table not in tables:
+            continue
+        for stamp, area, detail, level in db.execute(
+                f'SELECT stamp,area,detail,level FROM {table} ORDER BY id DESC LIMIT 5000'):
+            key = (area or '').lower()
+            if kind == 'system' and key in health:
+                if key == 'imap' and (detail or '').startswith(('轮询完成', '收信中断')):
+                    if not poll:
+                        poll = dict(stamp=stamp, text=detail[:4])
+                elif not health[key]['stamp']:
+                    if level == 'ERROR':
+                        health[key] = dict(stamp=stamp, text='检查失败')
+                    elif re.fullmatch(r'通过 · [0-9]+ ms', detail or ''):
+                        health[key] = dict(stamp=stamp, text='自检通过')
+            if not (detail or '').startswith(('#', '任务 #', '流水 #')):
+                continue
+            row = diagnostic_row(kind, stamp, area, detail, level)
+            field = 'job' if 'job' in row else 'intake'
+            if field in row:
+                diagnostics.setdefault((field, row[field]), []).append(row)
+    check = health['imap']
+    if poll:
+        health['imap'] = poll
+        if check['stamp']:
+            poll['text'] += f" · {check['stamp']} {check['text']}"
+    elif check['stamp']:
+        check['text'] = '轮询未知 · ' + check['text']
+    return health, diagnostics
 
 
 def _stats(db, now=None):
     import datetime
     now = now or datetime.datetime.now()
     try:
-        rows = db.execute("""
+        rows = db.execute(f"""
             SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,
-                   j.rowid AS job,j.state,j.delivery,j.attempt,s.sent
+                   j.rowid AS job,j.state,j.delivery,j.attempt,j.sid,s.sent,{_NOTICE_SQL} premodel
             FROM intake i
             LEFT JOIN jobs j ON j.rowid=i.job
             LEFT JOIN (SELECT job,MIN(stamp) sent FROM timeline WHERE stage LIKE '%SMTP已接收%' GROUP BY job) s ON s.job=j.rowid
@@ -672,13 +734,23 @@ def _stats(db, now=None):
     except sqlite3.Error:
         rows = []
 
+    outcomes = dict(tasks=0, success=0, business=0, sent=0, notices=0, notified=0)
     prepared = []
     for r in rows:
         start = _parse_stamp(r['stamp'])
         disp = r['disposition'] or ''
         reply_ok = (disp in ('已建任务', '安全拦截') and r['delivery'] == 'SMTP已接收') or (
             disp == '限流' and r['reply'] == 'SMTP已接收')
-        errors = (_issue_categories(disp, r['state'], r['delivery'], r['attempt'], r['reply'])
+        execution, kind = _outcome(dict(r))
+        outcomes['tasks'] += disp == '已建任务'
+        outcomes['success'] += execution == '执行成功'
+        if kind == '业务回信':
+            outcomes['business'] += 1
+            outcomes['sent'] += reply_ok
+        elif kind == '处理提示':
+            outcomes['notices'] += 1
+            outcomes['notified'] += reply_ok
+        errors = (_issue_categories(disp, '未提交' if r['premodel'] else r['state'], r['delivery'], r['attempt'], r['reply'])
                   if r['job'] is not None else
                   (_issue_categories(disp, None, None, 0, r['reply']) if disp == '限流' else []))
         duration = None
@@ -780,6 +852,7 @@ def _stats(db, now=None):
             bucket['blocked'] += 1
         elif item['disp'] == '限流':
             bucket['limited'] += 1
+    result['outcomes'] = outcomes
     result['daily'] = list(days.values())
     return result
 
@@ -797,7 +870,7 @@ def _intake_dict(row, attachments_root):
     return item
 
 
-def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None):
+def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None, live=False):
     from panel import PAGE
     from datetime import datetime
 
@@ -805,26 +878,67 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
     first = console / ('records.html' if full else
                        'dashboard.html' if end is None else 'history.html')
     with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db, db:
-        init(db)
+        if live:
+            db.execute('PRAGMA query_only=ON')
+            deadline = time.monotonic() + 10
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        else:
+            init(db)
         db.execute('BEGIN' if full else 'BEGIN IMMEDIATE')
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         db.row_factory = sqlite3.Row
 
         def rows(sql, args=()):
             return [dict(row) for row in db.execute(sql, args)]
 
+        if live:
+            cost = total = 0
+            for table, fields, allowance in (
+                    ('intake', ('email_text', 'question'), 1000),
+                    ('archive', ('question', 'answer'), 1000),
+                    ('timeline', (), 120), ('intake_events', (), 500), ('attachments', (), 1000)):
+                if table not in tables:
+                    continue
+                sizes = ''.join(f' + 2*coalesce(length(cast({name} as blob)),0)' for name in fields)
+                count, size = db.execute(f'SELECT count(*),sum({allowance}{sizes}) FROM {table}').fetchone()
+                if table in ('intake', 'archive'):
+                    total = max(total, count)
+                cost += size or 0
+                if cost > LIVE_BODY_LIMIT:
+                    return {'error': '流水过大，请从桌面重新打开分页快照。'}
         stats = _stats(db, now)
         files_root = attachments or (folder / 'attachments')
         payload = dict(
             full=full,
             page_kind='records' if full else ('dashboard' if end is None else 'history'),
             ops={kind: rows(f'SELECT id,stamp,area,level,substr(detail,1,512) detail FROM {table} ORDER BY id DESC LIMIT 250')
-                 for kind, table in LOG_TABLES.items()},
-            changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100'),
+                 if not live and table in tables else [] for kind, table in LOG_TABLES.items()},
+            changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100') if not live and 'changes' in tables else [],
             stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
             stats=stats,
             issues=[],
         )
-        if full and viewer:
+        payload['health'], diagnostics = _observations(db, tables)
+        exceptions = {e['job']: e for e in rows('SELECT job,code,elapsed,minutes FROM exceptions')} if 'exceptions' in tables else {}
+
+        challenges = dict(db.execute('SELECT job,consumed FROM envelopes WHERE waiting=1')) if 'envelopes' in tables else {}
+        resolutions = {i: dict(status=s, note=n) for i, s, n in db.execute(
+            'SELECT intake,status,note FROM resolutions')} if 'resolutions' in tables else {}
+
+        def describe(item, job, iid=None):
+            if iid:
+                item['resolution'] = resolutions.get(iid, dict(status='open', note=''))
+            item['waiting'] = item.get('state') == '等待口令' and challenges.get(job) == 0
+            if item.get('state') == '等待口令' and challenges.get(job):
+                item['status'] = item['status'].replace('等待补充口令', '补口令请求已响应')
+                item['retryable'] = False
+            item['exception'] = exc = exceptions.get(job)
+            item['diagnostics'] = diagnostics.get(('job', job), []) + diagnostics.get(('intake', iid), [])
+            if exc and exc['code'].startswith('timeout'):
+                item['status'] = '执行超时 · ' + item['status']
+            item['execution'], item['reply_kind'] = _outcome(item)
+
+        if full and viewer and not live:
             payload['viewer'] = viewer.info
             PAGE = PAGE.replace("default-src 'none';", f"default-src 'none'; connect-src http://127.0.0.1:{viewer.port};")
         has_crypto = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_history'").fetchone()
@@ -850,27 +964,17 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         if full:
             issues = []
             if has_jobs:
-                for issue in rows("""SELECT j.rowid AS id,j.rowid AS job,i.id AS intake_id,
-                    j.account,j.owner,substr(j.subject,1,256) subject,j.state,j.delivery,j.attempt,
+                for issue in rows(f"""SELECT j.rowid AS id,j.rowid AS job,i.id AS intake_id,{_NOTICE_SQL} premodel,
+                    j.account,j.owner,substr(j.subject,1,256) subject,j.state,j.delivery,j.attempt,j.sid,
                     i.disposition,i.reply,COALESCE(a.received,i.stamp) received,
                     (j.result IS NOT NULL) result_ready
                     FROM jobs j LEFT JOIN archive a ON a.job=j.rowid
                     LEFT JOIN intake i ON i.id=(SELECT MAX(i2.id) FROM intake i2 WHERE i2.job=j.rowid)
-                    WHERE j.state IN ('处理失败','处理未知','未提交','已撤销')
+                    WHERE {_NOTICE_SQL} OR j.state IN ('处理失败','处理未知','未提交','已撤销')
                        OR j.delivery IN ('投递失败','投递未知')
                        OR (j.delivery='待投递' AND j.attempt>0)
                     ORDER BY j.rowid DESC"""):
-                    cats = _issue_categories(issue.get('disposition'), issue.get('state'),
-                                             issue.get('delivery'), issue.get('attempt'), issue.get('reply'))
-                    if not cats:
-                        continue
-                    issue['categories'] = cats
-                    issue['status'] = _derive_status(issue.get('disposition'), issue.get('state'),
-                                                     issue.get('delivery'), issue.get('attempt'),
-                                                     issue.get('reply'), bool(issue.get('result_ready')))
-                    issue['tone'] = _status_tone(issue.get('disposition'), issue.get('state'),
-                                                 issue.get('delivery'), issue.get('attempt'),
-                                                 issue.get('reply'), cats)
+                    _enrich_status(issue)
                     issue['retryable'] = issue.get('delivery') == '投递失败' and bool(issue.get('result_ready'))
                     issues.append(issue)
             if has_intake:
@@ -888,9 +992,11 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                                  retryable=False)
                     issues.append(issue)
             issues.sort(key=lambda x: (x.get('received') or '', x.get('intake_id') or 0), reverse=True)
+            for issue in issues:
+                describe(issue, issue['job'], issue['intake_id'])
             payload['issues'] = issues
         task_sql = f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
-            j.sid,j.state,j.delivery,j.attempt,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
+            j.sid,j.state,j.delivery,j.attempt,{_NOTICE_SQL} premodel,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
             substr(j.parent,1,255) parent,a.received,{task_body},
             (SELECT email_text FROM intake i WHERE i.job=j.rowid ORDER BY i.id DESC LIMIT 1) email_text,
             (j.result IS NOT NULL) result_ready,
@@ -912,10 +1018,11 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             for job in items:
                 job['attachments'] = [f for f in files if f['job'] == job['id']]
                 _enrich_status(job)
+                describe(job, job['id'])
             add_crypto(items, 'id')
             return items, timeline
 
-        intake_sql = """SELECT i.*,j.state,j.delivery,j.attempt,j.sid,
+        intake_sql = f"""SELECT i.*,j.state,j.delivery,j.attempt,j.sid,{_NOTICE_SQL} premodel,
             (j.result IS NOT NULL) result_ready,
             a.question AS full_question,a.answer AS full_answer
             FROM intake i LEFT JOIN jobs j ON j.rowid=i.job
@@ -935,8 +1042,26 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                     item['replied'] = sent[item['job']]
                 item['attachments'] = [f for f in files if f.get('job') == item.get('job')]
                 _enrich_status(item)
+                describe(item, item.get('job'), item['id'])
             add_crypto(items, 'job')
             return items, timeline, intake_events
+
+        if live:
+            # One read transaction for both ledgers; bound SQL variable counts even
+            # on older SQLite. The static publisher remains independently paged.
+            payload.update(jobs=[], intakes=[], events=[], intake_events=[], more=False, older=None, newer=None)
+            events = {}
+            for offset in range(0, total, 500):
+                if time.monotonic() > deadline:
+                    return {'error': '流水过大，请从桌面重新打开分页快照。'}
+                flows, flow_events, details = intake_page(500, offset)
+                jobs, job_events = task_page(500, offset)
+                payload['intakes'].extend(flows)
+                payload['jobs'].extend(jobs)
+                payload['intake_events'].extend(details)
+                events.update((e['seq'], e) for e in flow_events + job_events)
+            payload['events'] = sorted(events.values(), key=lambda e: e['seq'], reverse=True)
+            return payload
 
         if not full:
             limit = 100

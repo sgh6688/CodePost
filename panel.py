@@ -70,6 +70,15 @@ aside.list button.item.pick{background:#edf5ff;border-color:#a9cbef;box-shadow:i
 .key-text{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
 .meta-item .mv{font-size:13px;color:#1b3854;overflow-wrap:anywhere}
 pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;margin:8px 0 4px;background:#f4f7fb;border:1px solid #e6edf5;border-radius:10px;line-height:1.8}
+#privacy{line-height:20px;white-space:nowrap}
+.masked .shell>:not(#shield):not(#sync):not(#liveQueue){display:none!important}
+.masked #queueItems button,.masked #queueItems a{display:none!important}
+.masked .shell{margin-top:0!important}
+.chat-tools,.detail-head,.item-head{display:flex;gap:9px;flex-wrap:wrap;overflow-wrap:anywhere}
+.chat-tools{margin:12px 0}
+.detail .question{background:#edf5ff;margin-left:5%;border-radius:14px 14px 2px 14px}
+.answer{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line);padding:16px;margin:9px 5% 16px 0;border-radius:14px 14px 14px 2px;background:#f2faf6}
+.answer pre{font:13px/1.6 monospace;background:#142f47;color:#f4f7fb}
 pre.answer{background:#f2faf6;border-color:#dcefe5}
 section.detail{border-top:1px solid #e8eef5;margin:20px 0 0;padding-top:18px}
 .detail h4,.subhead{font-size:13px;color:#31506f;margin:16px 0 6px;font-weight:600}
@@ -138,13 +147,25 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 #manualInbox button:disabled{opacity:.55;cursor:default}
 .preview-row time{color:var(--muted);font-variant-numeric:tabular-nums}
 @media(max-width:1000px){#grid{grid-template-columns:1fr}aside.list{max-height:320px}.stats-cards{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.shell{padding:18px}.topbar{padding:14px 18px}.tabs{padding:10px 18px}}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:14px;margin-bottom:18px}
+.tiles .panel,.tiles .btn{min-width:0;text-align:left;white-space:normal;overflow-wrap:anywhere}
+.tiles .btn{padding:14px;font-size:16px}
+#sync{overflow-wrap:anywhere;color:var(--muted)}
+#workbench .item{display:block;width:100%;text-align:left;background:white;border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;margin:7px 0;color:var(--ink);overflow-wrap:anywhere}
+#detail,section[data-ref]{scroll-margin-top:150px;min-width:0}
+.incident{margin:16px 0;padding:14px;background:#fffbf1;border-radius:12px}
+.comment{display:block;width:100%;margin:12px 0;padding:10px;resize:vertical;border:1px solid var(--line);border-radius:8px;font:inherit}
+.incident pre{background:transparent;padding:4px}
 </style></head><body>
 <header class="topbar"><div class="brand"><img width="36" height="36" alt="信使燕" src="data:image/png;base64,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"><b>CodePost 飞笺</b><span class="slogan">很惭愧，只做了一点微小的工作</span></div><span class="stamp" id="stamp"></span></header>
-<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-failed">异常件</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button><button class="tab" id="t-security">安全中心</button></nav></div>
+<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-home">工作台</button><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button><button class="tab" id="t-security">安全中心</button><button class="btn" id="privacy">投屏遮挡</button></nav></div>
 <main class="shell">
 <div class="pagehead"><div><h1 id="pageTitle">收件流水</h1><div id="scope" class="sub"></div></div></div>
+<section id="shield" class="panel" hidden></section>
+<div id="sync" role="status"></div>
+<section id="workbench" hidden></section>
 <section id="homeStats" class="kpi-strip" hidden></section>
-<section id="liveQueue" class="filter-card" hidden><strong id="queueCount"></strong><div id="queueItems" style="max-height:220px;overflow:auto"></div><span id="queueHint" role="status"></span></section>
+<section id="liveQueue" class="filter-card" hidden><div class="filter-row"><strong id="queueCount"></strong><label>在办队列 <select id="queueFilter"><option value="">全部</option><option value="running">运行中</option><option value="queued">排队中</option><option value="waiting">等待补充</option></select></label><span id="waitingCount"></span></div><div id="queueItems" style="max-height:220px;overflow:auto"></div><span id="queueHint" role="status"></span></section>
 <section id="manualInbox" class="filter-card" hidden>
   <div class="filter-row">
     <button class="btn" id="scanInbox">扫描未处理邮件</button>
@@ -164,6 +185,7 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
   <div class="filter-row">
     <label class="filter-field" id="f-kind" hidden><span>日志类别</span><select id="logKind"><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
     <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option></select></label>
+    <label class="filter-field" id="f-resolution" hidden><span>处理标记</span><select id="resolution"><option value="">全部标记</option><option value="open">待处理</option><option value="resolved">已处理</option><option value="deferred">暂不处理</option></select></label>
     <label class="filter-field" id="f-issue" hidden><span>异常分类</span><select id="issueKind"><option value="">全部分类</option></select></label>
     <label class="filter-field" id="f-sender"><span>发件人</span><select id="sender"><option value="">全部发件人</option></select></label>
     <label class="filter-field"><span>开始日期</span><input type="date" id="start"></label>
@@ -184,19 +206,20 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
 'use strict';
 const $=id=>document.getElementById(id);
 const DATA=JSON.parse($('data').textContent);
-const {full,page_kind,stats,ops,changes,stamp,more,older,newer}=DATA;
-const intakes=DATA.intakes||[],jobs=DATA.jobs||[],events=DATA.events||[],ievents=DATA.intake_events||[],issues=DATA.issues||[];
+let {full,page_kind,stats,ops,changes,stamp,more,older,newer}=DATA;
+let intakes=DATA.intakes||[],jobs=DATA.jobs||[],events=DATA.events||[],ievents=DATA.intake_events||[],issues=DATA.issues||[];
 $('stamp').textContent='快照更新 '+stamp;
-const TABS=['flow','tasks','failed','stats','diag','config','security'];
-const TITLES={flow:'收件流水',tasks:'会话任务',failed:'异常件',stats:'统计分析',diag:'运行与诊断',config:'配置变更',security:'安全中心'};
+const TABS=['home','flow','tasks','stats','diag','config','security'];
+const TITLES={home:'工作台',flow:'收件流水',tasks:'会话任务',stats:'统计分析',diag:'运行与诊断',config:'配置变更',security:'安全中心'};
 const SCOPE={today:'今日','7d':'近 7 天','30d':'近 30 天',all:'全部'};
 const SCOPE_ORDER=['today','7d','30d','all'];
 let scope='all';
-let mode = page_kind==='tasks' ? 'tasks' : 'flow';
+let mode = page_kind==='tasks' ? 'tasks' : 'home';
 if(!full) mode='stats';
 const hashMode=(location.hash||'').replace('#','');
 if(full && TABS.includes(hashMode)) mode=hashMode;
-let bad=false,focusFlow='',focusTasks='';
+if(full&&hashMode==='failed')mode='flow';
+let bad=hashMode==='failed',focusFlow='',focusTasks='';
 const el=(parent,tag,text,cl='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cl;parent.appendChild(n);return n};
 const msText=ms=>ms==null?'—':ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':(ms/60000).toFixed(1)+' 分钟';
 const svgEl=(tag,attrs={})=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n};
@@ -244,10 +267,37 @@ if(full){
     if(summary)auditAction(summary.parentElement.open?'collapse':'expand',summary.closest('[data-ref]')?.dataset.ref);
   },true);
 }
+let masked=false;
+try{masked=localStorage.getItem('CodePost.shield')==='1'}catch{try{masked=sessionStorage.getItem('CodePost.shield')==='1'}catch{}}
+function shield(){
+  document.body.classList.toggle('masked',masked);
+  $('privacy').textContent=masked?'恢复显示':'投屏遮挡';
+  $('privacy').setAttribute('aria-pressed',String(masked));
+  const box=$('shield');box.hidden=!masked;
+  if(!masked)return;
+  clearPolicy();hideHistory();window.getSelection()?.removeAllRanges();
+  box.replaceChildren();el(box,'h2','投屏保护 · '+TITLES[mode]);
+  el(box,'div','已遮挡邮件、附件、日志与安全设置。恢复显示后可查阅、复制和操作。');
+  metaGrid(box,[['今日收件',stats.scopes?.today?.total],['待处理异常',exceptions().filter(i=>mark(i)==='open').length]]);
+}
+$('privacy').onclick=()=>{
+  masked=!masked;
+  try{localStorage.setItem('CodePost.shield',masked?'1':'0')}catch{try{sessionStorage.setItem('CodePost.shield',masked?'1':'0')}catch{}}
+  shield();render();
+};
+let statsKey='';
+function repaintStats(){
+  const y=scrollY,top=$('statsView').scrollTop;
+  if([scope,JSON.stringify(stats),masked].join('|')===statsKey&&$('statsView').children.length)return;
+  statsKey=[scope,JSON.stringify(stats),masked].join('|');
+  renderStats($('statsView'));$('statsView').scrollTop=top;scrollTo(0,y);
+}
+window.addEventListener('storage',e=>{if(e.key==='CodePost.shield'){masked=e.newValue==='1';shield();render()}});
 function copyText(btn,text,kind,ref){
+  if(masked)return;
   auditAction(kind,ref);
   const done=()=>{auditAction('copied',ref);const old=btn.textContent;btn.textContent='已复制';setTimeout(()=>{btn.textContent=old},1200)};
-  const fallback=()=>{const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();if(ok)done();else{auditAction('copyError',ref);btn.textContent='复制失败，请手动复制';setTimeout(()=>btn.textContent=kind==='number'?'复制任务编号':'复制路径',1800)}};
+  const fallback=()=>{if(masked)return;const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();if(ok)done();else{auditAction('copyError',ref);btn.textContent='复制失败，请手动复制';setTimeout(()=>btn.textContent=kind==='number'?'复制任务编号':'复制路径',1800)}};
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,fallback)}else fallback();
 }
 function bytesText(n){n=Number(n||0);return n<1024?n+' 字节':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB'}
@@ -285,8 +335,16 @@ function renderStats(container){
   for(const k of SCOPE_ORDER){const b=el(sw,'button',SCOPE[k]);b.className=scope===k?'active':'';b.onclick=()=>{auditAction(k);scope=k;renderStats(container)}}
   const s=(stats.scopes||{})[scope]||{};
   const cards=el(container,'div','','stats-cards');
-  for(const [label,val,sub] of [['收件',s.total??0,''],['已建任务',s.tasks??0,'不含安全拦截'],['已回复',s.replied??0,'成功率 '+(s.reply_rate??0)+'%'],['安全拦截',s.blocked??0,'占比 '+(s.blocked_rate??0)+'%'],['限流',s.limited??0,''],['异常 / 待核实',s.abnormal??0,'平均耗时 '+msText(s.avg_ms)]]){
+  for(const [label,val,sub] of [['收件',s.total??0,''],['已建任务',s.tasks??0,'不含安全拦截'],['SMTP 已接收',s.replied??0,'含提示，不代表已读'],['安全拦截',s.blocked??0,'占比 '+(s.blocked_rate??0)+'%'],['限流',s.limited??0,''],['异常 / 待核实',s.abnormal??0,'平均耗时 '+msText(s.avg_ms)]]){
     const d=el(cards,'div','','card-stat');el(d,'span',label,'k');el(d,'b',String(val));if(sub)el(d,'small',sub);
+  }
+  const o=stats.outcomes;
+  if(o){
+    const rates=el(container,'div','','panel');el(rates,'h3','全部历史 · 分项结果（不随上方日期切换）');
+    for(const [name,count,base,label] of [['任务成功',o.success,o.tasks,'已建任务'],['业务投递',o.sent,o.business,'业务回信'],['异常通知',o.notified,o.notices,'处理提示']]){
+      el(rates,'div',`${name}：${count} / ${base}（分母：${label}） · ${base?(count/base*100).toFixed(1)+'%':'暂无样本'}`);
+    }
+    el(rates,'small','投递与通知只计 SMTP 接收，不代表收件人收到或已读。');
   }
   renderTrend(container);
   const panels=el(container,'div','','charts');
@@ -308,26 +366,102 @@ window.addEventListener('scroll',()=>{
     document.body.style.minHeight=(scrollY+innerHeight)+'px';
 },{passive:true});
 function switchTab(next){
-  auditAction(next);
+  if(next!=='home')auditAction(next);
   if(next===mode)return;
   const y=window.scrollY, shell=document.querySelector('.shell');
   // Short views must not collapse the viewport below the sticky navigation.
   document.body.style.minHeight=`${innerHeight+y}px`;
   shell.style.marginTop=Math.max(0,y-document.querySelector('.topbar').offsetHeight)+'px';
-  if(next==='failed'||mode==='failed'){
-    for(const k of ['disp','sender','q','start','end'])$(k).value='';
-    bad=false;
-  }
   mode=next;
-  if(mode==='diag'||mode==='config')bad=false;
+
   try{history.replaceState(null,'','#'+mode)}catch(e){}
   render();
   window.scrollTo(0,y);
 }
+let health=DATA.health||{}, queue=null, live=false;
+const mark=i=>i.resolution?.status||'open';
+const markLabel={open:'待处理',resolved:'已处理',deferred:'暂不处理'};
+function exceptions(){
+  const index=new Map(intakes.map(i=>[i.id,i]));
+  return issues.map(f=>index.get(f.intake_id)||{...f,id:f.intake_id||'任务-'+f.job,stamp:f.received,partial:true});
+}
+function rememberFilter(){
+  if(mode==='flow')try{history.replaceState(null,'',bad?'#failed':'#flow')}catch{}
+}
+const filterFields=['disp','sender','resolution','issueKind','q','start','end'];
+const groupKey=j=>JSON.stringify([j.account,j.sid||j.id]);
+let back=null;
+function rememberView(){
+  back={mode,bad,focusFlow,focusTasks,y:scrollY,top:$('list').scrollTop,values:filterFields.map(k=>$(k).value)};
+}
+function restoreView(){
+  const saved=back;back=null;bad=saved.bad;focusFlow=saved.focusFlow;focusTasks=saved.focusTasks;
+  filterFields.forEach((k,n)=>$(k).value=saved.values[n]);
+  if(mode===saved.mode)render();else switchTab(saved.mode);
+  rememberFilter();$('list').scrollTop=saved.top;scrollTo(0,saved.y);
+}
+function openJob(id){
+  const j=jobs.find(x=>x.id===id);if(!j){alert('当前快照未包含这轮任务，请从飞笺重新打开控制台。');return}
+  rememberView();bad=false;for(const key of filterFields)$(key).value='';
+  focusTasks=groupKey(j);auditAction('job',id);
+  if(mode==='tasks')render();else switchTab('tasks');
+  document.querySelector(`#detail section[data-ref="${id}"]`)?.scrollIntoView({block:'start'});
+}
+function showFlow(type,id){
+  for(const key of filterFields)$(key).value='';
+  bad=type==='open'||type==='issues';
+  if(type==='open')$('resolution').value='open';
+  if(type==='today')$('start').value=$('end').value=new Date().toLocaleDateString('sv-SE');
+  focusFlow=String(id||'');
+  if(mode==='flow')render();else switchTab('flow');
+  rememberFilter();
+  if(id)$('detail').scrollIntoView({block:'start'});
+}
+function byActivity(){
+  const last=new Map();
+  for(const e of events)if(e.stamp>(last.get(e.job)||''))last.set(e.job,e.stamp);
+  const time=j=>last.get(j.id)||j.received||'';
+  return jobs.slice().sort((a,b)=>time(b).localeCompare(time(a))||b.id-a.id);
+}
+function groupJobs(){
+  const latest=new Map();
+  for(const j of jobs.slice().sort((a,b)=>(b.received||'').localeCompare(a.received||'')||b.id-a.id)){
+    const key=groupKey(j);if(!latest.has(key))latest.set(key,[]);latest.get(key).push(j);
+  }
+  return [...latest.values()];
+}
+function renderHome(){
+  const box=$('workbench');box.replaceChildren();
+  const cards=el(box,'div','','tiles');
+  const open=exceptions().filter(i=>mark(i)==='open');
+  const tile=(id,label,go)=>{const b=el(cards,'button',label,'btn');b.id=id;b.onclick=go};
+  tile('today','今日收件 · '+(stats.scopes?.today?.total??'未知'),()=>showFlow('today'));
+  for(const [id,label] of [['running','运行中'],['queued','排队中']]){
+    tile(id,label+' · '+(queue?queue[id]+(id==='running'?'/'+queue.limit:''):'未知'),()=>filterQueue(id));
+    $(id).disabled=!queue;
+  }
+  tile('pendingIssues','待处理异常 · '+open.length,()=>showFlow('open'));
+  const channels=el(box,'div','','tiles');
+  for(const [key,label] of [['imap','IMAP · 最近轮询'],['smtp','SMTP'],['opencode','OpenCode']]){
+    const h=health[key],age=Date.now()-Date.parse(h?.stamp?.replace(' ','T'));
+    const card=el(channels,'div','','panel');el(card,'b',label);
+    el(card,'div',h?.stamp||'未记录','sub');
+    el(card,'div',!live||!h?.text||!(age>=0)?'未知':age>300000?'已过期（超过 5 分钟）':h.text);
+  }
+  const columns=el(box,'div','','tiles');
+  for(const [name,items,action] of [['最近任务',byActivity(),j=>openJob(j.id)],['待处理异常',open,i=>showFlow('open',i.id)]]){
+    const col=el(columns,'div','','panel');el(col,'h3',name);
+    if(!items.length)el(col,'div','暂无记录','empty-small');
+    for(const i of items.slice(0,5)){
+      const b=el(col,'button',`#${i.id} · ${i.subject||'（无主题）'} `,'item');statusTag(b,i);b.onclick=()=>action(i);
+    }
+    if(items===open)el(col,'button','全部异常（含已标记）','link-btn').onclick=()=>showFlow('issues');
+  }
+}
 function renderHomeStats(){
   const box=$('homeStats');box.replaceChildren();
   const s=(stats.scopes||{}).all||{};
-  const items=[['收件总数',s.total??0,''],['已建任务',s.tasks??0,''],['已回复',s.replied??0,'成功率 '+(s.reply_rate??0)+'%'],['安全拦截',s.blocked??0,''],['限流',s.limited??0,'']];
+  const items=[['收件总数',s.total??0,''],['已建任务',s.tasks??0,''],['SMTP 已接收',s.replied??0,'含提示，不代表已读'],['安全拦截',s.blocked??0,''],['限流',s.limited??0,'']];
   for(const [label,val,sub] of items){const d=el(box,'div','','kpi');el(d,'span',label,'k');el(d,'b',String(val));if(sub)el(d,'span',sub,'s')}
   const go=el(box,'button','查看完整统计 →','link-btn');go.onclick=()=>switchTab('stats');
 }
@@ -339,7 +473,7 @@ const ISSUE_NOTES={
   '投递未知':'不确定邮件是否已发出，请先核对发件箱或服务器记录，不要盲目重投。',
   '等待重试':'投递曾失败，当前仍在等待自动重试；可查看处理轨迹确认下一次投递结果。',
   '处理失败':'模型处理失败，请查看处理轨迹或运行日志，修正后重新发送任务。',
-  '处理未知':'服务曾中断，无法确认任务是否已经执行；请人工核实，不要直接重复提交。',
+  '处理未知':'执行结果未知，可能已有部分操作生效；请人工核实，不要直接重复提交。',
   '未提交':'任务未调用模型，具体原因见回复详情；修正后重新发送即可。',
   '已撤销':'发件人授权、主题标记或会话权限已变化，任务已取消，无需处理。',
   '限流提醒未发送':'发件人限流提示未能发出，请查看运行日志确认 SMTP 原因。',
@@ -363,6 +497,20 @@ function why(i){
   if(i.delivery==='待投递'&&i.attempt>0)p.push('等待下次重试');
   if(i.disposition==='限流'&&i.reply&&i.reply!=='SMTP已接收')p.push('限流提醒'+i.reply);
   return p.join('；');
+}
+function timeline(parent,i,j){
+  const d=el(parent,'details');d.open=!j;el(d,'summary','处理轨迹与邮件标识 · 收件流水事件');
+  const job=j?.id||i?.job;
+  const history=[...ievents.filter(e=>i&&e.intake===i.id),...events.filter(e=>job&&e.job===job)];
+  for(const r of i?.diagnostics||j?.diagnostics||[]){
+    const stage=r.outcome==='运行中'?'后台心跳（非工具活动）':r.stage;
+    const detail=[r.outcome,r.error_type].filter(Boolean).join(' · ');
+    history.push({stamp:r.time,stage,detail});
+  }
+  if(i?.stamp)history.push({stamp:i.stamp,stage:'收件',detail:i.disposition,seq:-1});
+  history.sort((a,b)=>(a.stamp||'').localeCompare(b.stamp||'')||(a.seq||0)-(b.seq||0));
+  eventList(d,'',history);
+  el(d,'div',`来信 ${i?.mid||j?.mid||'—'} ｜ 回信 ${i?.rid||j?.rid||'—'} ｜ 上一封 ${j?.parent||'无'}`,'empty-small');
 }
 function eventList(parent,title,list){
   if(title)el(parent,'h4',title,'subhead');
@@ -407,20 +555,83 @@ function cryptoDetail(parent,c){
   if(!DATA.viewer){el(parent,'div','从飞笺主窗口打开控制台查看口令','empty-small');return}
   const row=el(parent,'div','','item-head'),btn=el(row,'button','查看口令','btn small ghost');
   const value=el(row,'code','','key-text');let timer;
-  function hide(){clearTimeout(timer);value.textContent='';btn.textContent='查看口令'}
+  function hide(){clearTimeout(timer);timer=null;value.textContent='';btn.textContent='查看口令'}
+  value.hideKey=hide;
   btn.onclick=async()=>{
     if(timer){auditAction('hide',c.job);timer=null;hide();return}
+    if(masked)return;const version=historyVersion;
     auditAction('show',c.job);
     btn.disabled=true;
     try{
       const r=await fetch(`http://127.0.0.1:${DATA.viewer.port}/`,{method:'POST',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',body:c.ticket+':'+c.job,signal:AbortSignal.timeout(5000)});
       if(!r.ok)throw Error();
-      value.textContent=await r.text();btn.textContent='隐藏口令';
+      const secret=await r.text();if(version!==historyVersion||masked||document.hidden||!value.isConnected)return;
+      value.textContent=secret;btn.textContent='隐藏口令';
       timer=setTimeout(()=>{if(btn.isConnected)auditAction('timeout',c.job);timer=null;hide()},30000);
     }catch{auditAction('keyError',c.job);value.textContent='请用原 Windows 用户从飞笺重新打开控制台。'}
     finally{btn.disabled=false}
   };
 }
+function guidance(i){
+  if(i.disposition==='安全拦截')return '请核对安全规则；不得绕过拦截。';
+  if(i.state==='等待口令')return i.waiting?'由原发件人回复补口令提示，不重新执行。':'已响应或已失效，请核对后续流水。';
+  const notes=(i.categories||[]).map(c=>ISSUE_NOTES[c]).filter(Boolean);
+  if(i.state==='处理未知'||i.exception?.code?.startsWith('timeout'))notes.unshift('先核对会话和产物，可能已有操作生效。');
+  if(i.state==='未提交')notes.push('附件读取异常请检查文件并重新附上发送；无法续接请确认新会话并补全背景。');
+  return notes.join(' ')||'查看时间线和运行日志。';
+}
+function diagnostic(i){
+  // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
+  const x=i.exception||{}, rows=i.diagnostics||[], result=[
+    `CodePost 2.1.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
+    `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 失败次数 ${i.attempt||0}`,
+    `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
+  for(const r of rows){
+    const context=Object.entries(r.context||{}).filter(([k,v])=>k!=='uid'&&Number.isFinite(v)).map(([k,v])=>k+'='+v);
+    result.push([r.time,r.stage,r.level,r.outcome,r.error_type,...context].filter(Boolean).join(' · '));
+  }
+  return [...result,'建议：'+guidance(i)].join('\n');
+}
+function outcome(parent,i){
+  metaGrid(parent,[['收件',i.disposition],['任务执行',i.execution],['回信类型',i.reply_kind],['投递（非已读）',i.delivery||i.reply]]);
+  if(!intakeBad(i)&&!['安全拦截','限流'].includes(i.disposition)&&i.state!=='等待口令')return;
+  const box=el(parent,'div','','incident');el(box,'b','异常详情 · '+markLabel[mark(i)]);
+  const text=diagnostic(i);el(box,'pre',text);
+  const copy=el(box,'button','复制异常原因','btn small');copy.onclick=()=>copyText(copy,text,'selectCopy',i.job);
+  if(i.resolution?.note)el(box,'pre','备注：'+i.resolution.note);
+  if(!local||!Number.isSafeInteger(i.id)||i.partial)return;
+  if(!live){el(box,'div','等待实时核对后可操作');return}
+  const note=el(box,'textarea','','comment');note.maxLength=1000;note.placeholder='处理备注（不要输入口令或凭据）';
+  note.value=drafts.get(i.id)??i.resolution?.note??'';note.oninput=()=>drafts.set(i.id,note.value);
+  const buttons=el(box,'div','','filter-row');
+  for(const [status,label] of [['resolved','标记已处理'],['deferred','暂不处理'],['open','恢复待处理']]){
+    const b=el(buttons,'button',status===mark(i)?'保存备注':label,'btn small');
+    b.onclick=()=>submit('resolution',{intake:i.id,status,note:note.value});
+  }
+  if(i.disposition==='已建任务'&&i.delivery==='投递失败'&&i.result_ready&&(i.state!=='等待口令'||i.waiting)&&['已有答复','未提交','处理失败','等待口令'].includes(i.state)){
+    const b=el(buttons,'button','重发已有结果','btn small');
+    b.onclick=()=>{
+      if(confirm(`确认重发任务 #${i.job} 已保留的${i.reply_kind||'答复'}？请核对原发件人、主题和投递记录。不会重新调用模型。`))
+        submit('recover',{intake:i.id,action:'resend',confirmed:true});
+    };
+  }
+  const hint=el(box,'div',messages.get(i.id)||'标记不改变实际执行或投递状态。','sub');hint.role='status';
+  const lock=value=>{for(const b of buttons.children)b.disabled=value;note.disabled=value};lock(submitting.has(i.id));
+  async function submit(action,data){
+    if(submitting.has(i.id)||!live)return;
+    submitting.add(i.id);lock(true);hint.textContent='正在核对…';
+    try{
+      const r=await consoleRequest(action,data);
+      if(r.ok){
+        if(action==='resolution')drafts.delete(i.id);
+        messages.set(i.id,action==='resolution'?'标记已保存':'已请求重投，请核对最终投递记录。');
+      }else messages.set(i.id,r.error||'未受理，请核对状态。');
+    }catch{messages.set(i.id,'未确认受理，请先核对最新记录，勿重复提交。')}
+    finally{submitting.delete(i.id);hint.textContent=messages.get(i.id);await refreshFacts();repaint()}
+  }
+}
+const drafts=new Map(),messages=new Map(),submitting=new Set();
 function renderIntakeDetail(parent,i){
   parent.replaceChildren();
   parent.dataset.ref=i.id;
@@ -432,6 +643,12 @@ function renderIntakeDetail(parent,i){
     ['当前状态',i.status],['处置结果',i.disposition],['规则编号',i.code],['命中片段',i.detail],['是否回复',replyText(i)],['投递状态',(i.disposition==='限流'?(i.reply||'—'):(i.delivery||'—'))],['投递次数',i.attempt==null?'0':i.attempt],
     ['关联任务',i.job?('#'+i.job):'—'],['会话',i.sid],['回复 Message-ID',i.rid],['回复时间',i.replied]
   ]);
+  if(i.job&&jobs.some(j=>j.id===i.job))el(head,'button','定位会话轮次','btn small').onclick=()=>openJob(i.job);
+  outcome(parent,i);
+  if(i.partial){el(parent,'div','此记录不在当前快照页，请从本机控制台加载完整历史，或翻页查看。','note-warn')}
+  if(intakeBad(i)){
+    if(i.job) {const b=el(parent,'button','复制任务编号','btn small');b.onclick=()=>copyText(b,String(i.job),'number',i.job)}
+  }
   if(i.job)cryptoDetail(parent,i.crypto);
   const bad=why(i);if(bad)el(parent,'div','问题原因：'+bad,'note-warn');
   if(i.disposition==='安全拦截'){
@@ -445,35 +662,60 @@ function renderIntakeDetail(parent,i){
   }
   el(parent,'span','回复详情','label');el(parent,'pre',i.answer||'（暂无回复内容）','answer');
   attachmentsSection(parent,'附件',i.attachments);
-  if(i.job){
-    const d=el(parent,'details');d.open=true;el(d,'summary','处理轨迹与邮件标识');
-    eventList(d,'',events.filter(e=>e.job===i.job).slice().reverse());
-    el(d,'div',`来信 ${i.mid} ｜ 回信 ${i.rid||'—'} ｜ 任务 #${i.job}`,'empty-small');
+  timeline(parent,i,null);
+}
+// Render a conservative Markdown subset with DOM text nodes only, never HTML or remote links.
+function scrub(text){
+  return String(text||'').split('\n').map(line=>/(口令|密码|授权码|令牌|password|passwd|token|secret|api[_ -]?key)/i.test(line)?'[敏感行已隐藏]':line).join('\n');
+}
+function copyChat(parent,label,text,id){
+  const b=el(parent,'button',label,'btn small ghost');b.onclick=()=>copyText(b,scrub(text),'selectCopy',id);
+}
+function markdown(parent,text,id){
+  const box=el(parent,'div','','answer');let code=null;
+  function finish(){const body=code.join('\n');el(box,'pre',body);copyChat(box,'复制代码',body,id);code=null}
+  for(const line of text.split('\n')){
+    if(/^\s*```/.test(line)){if(code)finish();else code=[];continue}
+    if(code){code.push(line);continue}
+    const heading=/^#{1,6} /.test(line),row=el(box,heading?'h4':'div','');
+    const plain=line.replace(/^#{1,6} /,'').replace(/^[-*] /,'• ');
+    for(const part of plain.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)){
+      if(part.startsWith('**')&&part.endsWith('**'))el(row,'strong',part.slice(2,-2));
+      else if(part.startsWith('`')&&part.endsWith('`'))el(row,'code',part.slice(1,-1));
+      else row.append(document.createTextNode(part));
+    }
+    if(!plain)el(row,'br','');
   }
-  const d2=el(parent,'details');d2.open=true;el(d2,'summary','收件流水事件');
-  eventList(d2,'',ievents.filter(e=>e.intake===i.id).slice().reverse());
+  if(code)finish();
 }
 function renderTaskDetail(parent,j,group){
   parent.replaceChildren();
   const head=el(parent,'div','','detail-head');el(head,'h2',j.subject||'（无主题）');
-  el(head,'small',`${[...new Set(group.map(m=>m.owner))].join("、")} → ${j.account} · ${j.sid||'未建立会话'} · 本页 ${group.length} 轮`,'sub');
-  for(const m of group.slice().sort((a,b)=>(a.received||'').localeCompare(b.received||'')||a.id-b.id)){
+  el(head,'small',`${[...new Set(group.map(m=>m.owner))].join("、")} → ${j.account} · ${j.sid||'未建立会话'} · ${complete?'跨页':'本页'} ${group.length} 轮`,'sub');
+  const rounds=group.slice().sort((a,b)=>(a.received||'').localeCompare(b.received||'')||a.id-b.id);
+  const tools=el(parent,'div','','chat-tools');
+  const transcript=m=>`#${m.id} 提问：${m.question||''}\n回复：${m.answer||''}`;
+  if(j.sid)copyChat(tools,'复制会话编号',j.sid,j.id);
+  copyChat(tools,'复制整段会话',rounds.map(transcript).join('\n\n'),j.id);
+  for(const m of rounds){
     const s=el(parent,'section','','detail');s.dataset.ref=m.id;
     const h=el(s,'div','','item-head');
     el(h,'b',`#${m.id} · 本轮发件人：${m.owner} · ${m.received||'时间未记录'}`);
     el(h,'span',m.status,'tag '+(m.tone||'task'));
     el(s,'div',`当前状态：${m.status} · 处理：${m.state} · 投递：${m.delivery} · 回信：${m.delivery==='SMTP已接收'?'已提交 SMTP':m.delivery==='投递未知'?'不确定':'未完成'} · 失败次数 ${m.attempt}`,'empty-small');
+    copyChat(h,'复制单轮',transcript(m),m.id);
+    const flow=intakes.find(i=>i.job===m.id);
+    if(flow)el(h,'button','返回原流水','btn small').onclick=()=>{rememberView();showFlow('',flow.id)};
+    outcome(s,flow||{...m,job:m.id,id:null});
     cryptoDetail(s,m.crypto);
-    el(s,'span','邮件原文','label');el(s,'pre',m.email_text||m.question||'未提取或未留存正文');
+    el(s,'span','邮件原文','label');el(s,'pre',m.email_text||m.question||'未提取或未留存正文','question');
     if(m.email_text&&m.email_text.trim()!==(m.question||'').trim()){
       el(s,'span','实际执行的任务正文','label');el(s,'pre',m.question||'未提取或未留存正文');
     }
-    el(s,'span','回复详情 · '+(m.subject||''),'label');el(s,'pre',m.answer||'暂无可显示的回复','answer');
+    el(s,'span','回复详情 · '+(m.subject||''),'label');markdown(s,m.answer||'暂无可显示的回复',m.id);
     attachmentsSection(s,'附件',m.attachments);
-    if(m.retryable)el(s,'div','此任务可在「异常件」页查看重投说明。','note-warn');
-    const d=el(s,'details');el(d,'summary','查看处理轨迹与邮件标识');
-    eventList(d,'',events.filter(e=>e.job===m.id).slice().reverse());
-    el(d,'div',`来信 ${m.mid} ｜ 回信 ${m.rid||'—'} ｜ 上一封 ${m.parent||'无'}`,'empty-small');
+
+    timeline(s,flow,m);
   }
 }
 function matches(s,q){return String(s??'').toLowerCase().includes(q)}
@@ -484,35 +726,37 @@ function renderScope(){
   let text;
   if(mode==='flow')text=`本页 ${n} 条收件流水`;
   else if(mode==='tasks')text=`本页 ${n} 条任务记录（按会话归并）`;
-  else if(mode==='failed')text=`全部收件中有 ${issues.length} 条异常记录；按分类查看，当前状态随数据快照更新，刷新页面即可看到最新状态。`;
+  else if(mode==='home')text='收件流水按信查看，异常是流水筛选；会话任务按轮次阅读。';
   else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
   else if(mode==='security')text='只读 · 读取本机已保存的设置，不含未保存的草稿。停止后台后可在飞笺面板修改。';
   else if(mode==='config')text='最近 100 条配置变更（只读）';
   else text='统计基于完整快照，可切换时间范围';
-  el(s,'span',text);
+  el(s,'span',complete?text.replace('本页','跨页'):text);
+  if(back&&['tasks','flow'].includes(mode))el(s,'button','返回原筛选','btn small').onclick=restoreView;
   const selected=$('logKind').value, logUrl=DATA.log_urls?.[selected]||DATA.log_urls?.system;
   if(mode==='diag'&&logUrl){
     if(!DATA.log_urls[selected])el(s,'span','暂无任务文件 · 系统日志：');
     const link=el(s,'a','打开日志文件','pager-link');link.onclick=e=>{auditAction('log');if(location.protocol==='http:'){e.preventDefault();consoleRequest('log',{kind:DATA.log_urls[selected]?selected:'system'}).catch(()=>alert('日志打开失败，请核对文件。'))}};link.href=logUrl;link.target='_blank';link.rel='noopener';
   }
-  if(mode!=='tasks'&&mode!=='flow')return;
-  for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+(mode==='flow'?'':'#'+mode)}
+  if(complete||mode!=='tasks'&&mode!=='flow')return;
+  for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+'#'+(mode==='flow'&&bad?'failed':mode)}
 }
 function activeTab(){
   for(const k of TABS)$('t-'+k).className='tab'+(k===mode?' active':'');
   $('grid').hidden=!['flow','tasks'].includes(mode);
-  $('logs').hidden=!['failed','diag','config'].includes(mode);
+  $('logs').hidden=!['diag','config'].includes(mode);
+  $('workbench').hidden=mode!=='home';
   $('statsView').hidden=mode!=='stats';
   $('homeStats').hidden=!(full&&mode==='flow');
   $('manualInbox').hidden=!(full&&mode==='flow'&&location.protocol==='http:'&&DATA.viewer);
   $('securityView').hidden=mode!=='security';
-  $('filters').hidden=!(full&&mode!=='stats'&&mode!=='security');
+  $('filters').hidden=!(full&&!['home','stats','security'].includes(mode));
   $('f-disp').hidden=mode!=='flow';
-  $('f-issue').hidden=mode!=='failed';
+  $('f-issue').hidden=$('f-resolution').hidden=mode!=='flow'||!bad;
   $('f-kind').hidden=$('logTools').hidden=mode!=='diag';
   $('f-sender').hidden=!['flow','tasks'].includes(mode);
-  $('bad').hidden=mode==='failed'||mode==='config';
-  $('q').placeholder=mode==='failed'?'搜索任务编号、主题、邮箱、异常分类':mode==='diag'||mode==='config'?'搜索记录':'搜索主题、发件人、正文、附件名、规则编号或 #编号';
+  $('bad').hidden=mode==='config';
+  $('q').placeholder=mode==='diag'||mode==='config'?'搜索记录':'搜索主题、发件人、正文、附件名、规则编号或 #编号';
   $('bad').textContent=bad?'仅看异常 ✓':'仅看异常';
   $('bad').className='btn ghost'+(bad?' active':'');
   $('pageTitle').textContent=TITLES[mode];
@@ -532,7 +776,14 @@ function renderLogs(list,prefixFn){
   }
   if(!count)el(logs,'div','无匹配记录','empty');
 }
-let securityVersion=0, keyTimer;
+let securityVersion=0, keyTimer,historyVersion=0;
+function hideHistory(){
+  historyVersion++;
+  for(const key of $('detail').querySelectorAll('.key-text'))key.hideKey?.();
+}
+window.addEventListener('pagehide',hideHistory);
+window.addEventListener('pageshow',()=>{if(full)shield()});
+window.addEventListener('visibilitychange',()=>{if(document.hidden)hideHistory()});
 function clearPolicy(){
   securityVersion++;clearTimeout(keyTimer);$('securityView').replaceChildren();
 }
@@ -543,7 +794,7 @@ async function readPolicy(path,body){
   if(!r.ok)throw Error();return r.text();
 }
 async function renderSecurity(){
-  clearPolicy();const version=securityVersion,box=$('securityView');
+  clearPolicy();if(masked)return;const version=securityVersion,box=$('securityView');
   const top=el(box,'div','','item-head'),status=el(top,'span','正在读取安全设置…');
   const reload=el(top,'button','重新读取','btn small ghost');
   reload.onclick=()=>{auditAction('reloadPolicy');renderSecurity()};
@@ -581,22 +832,78 @@ document.addEventListener('visibilitychange',()=>{if(mode==='security'){if(docum
 async function consoleRequest(action,data={}){
   if(location.protocol!=='http:'||location.host!==`127.0.0.1:${DATA.viewer?.port}`)throw Error();
   const response=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json'},
-    cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data)});
+    cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data),signal:AbortSignal.timeout(action==='facts'?30000:120000)});
   if(!response.ok)throw Error();
   return response.json();
 }
-async function refreshQueue(){
-  if(location.protocol!=='http:'||!DATA.viewer)return;
-  const box=$('liveQueue'),list=$('queueItems'),note=$('queueHint');box.hidden=false;
+const local=location.protocol==='http:'&&location.host===`127.0.0.1:${DATA.viewer?.port}`;
+let complete=false,lastStamp=stamp,revision='',receivedCount=0,requestId=0,factsTimer;
+function repaint(){
+  if(!['home','flow','tasks','stats'].includes(mode))return;
+  const y=scrollY,list=$('list'),top=list.scrollTop,active=document.activeElement;
+  const anchor=list.querySelector('.pick'),offset=anchor?.getBoundingClientRect().top;
+  const expanded=new Map();
+  const key=d=>(d.closest('[data-ref]')?.dataset.ref||'')+':'+d.querySelector('summary').textContent;
+  for(const d of $('detail').querySelectorAll('details'))expanded.set(key(d),d.open);
+  const focus=active.closest('#detail,#list,#workbench');
+  const buttons=()=>[...focus.querySelectorAll('button,summary,input,textarea,a')];
+  const pos=focus?buttons().indexOf(active):-1,start=active.selectionStart,end=active.selectionEnd;
+  render();
+  for(const d of $('detail').querySelectorAll('details'))if(expanded.has(key(d)))d.open=expanded.get(key(d));
+  if(pos>=0&&buttons()[pos]?.textContent===active.textContent){
+    const next=buttons()[pos];next.focus({preventScroll:true});if(start!=null)next.setSelectionRange(start,end);
+  }
+  list.scrollTop=top;
+  const pick=list.querySelector('.pick');if(pick&&offset!=null)list.scrollTop+=pick.getBoundingClientRect().top-offset;
+  scrollTo(0,y);
+}
+async function refreshFacts(){
+  if(!local){$('sync').textContent='只读分页快照 · '+stamp+' · 从飞笺打开可实时更新和跨页定位';return}
+  clearTimeout(factsTimer);const id=++requestId;
   try{
-    const s=await consoleRequest('status');
-    $('queueCount').textContent=`运行 ${s.running}/${s.limit} · 排队 ${s.queued}`;
-    const scroll=list.scrollTop;list.replaceChildren();
-    for(const j of s.items){
+    const data=await consoleRequest('facts');
+    if(id!==requestId)return;
+    if(!Array.isArray(data.intakes)||!Array.isArray(data.jobs)||!data.stats)throw Error();
+    const next=JSON.stringify([data.intakes,data.jobs,data.events,data.intake_events,data.issues,data.stats,data.health]);
+    const changed=next!==revision||!live;
+    if(complete&&changed){const ids=new Set(intakes.map(i=>i.id));receivedCount+=data.intakes.filter(i=>!ids.has(i.id)).length}
+    ({intakes,jobs,events=[],intake_events:ievents=[],issues=[],stats,health={}}=data);
+    lastStamp=data.stamp||new Date().toLocaleString();live=complete=true;revision=next;
+    if(changed){bindFilters();repaint();drawQueue()}
+    $('sync').textContent='实时 · 数据时间 '+lastStamp+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
+  }catch{
+    if(id!==requestId)return;
+    live=false;$('sync').textContent='连接中断 · 数据时间 '+lastStamp+' · 正在重连，当前为历史数据';
+    repaint();
+  }finally{if(id===requestId)factsTimer=setTimeout(refreshFacts,3000)}
+}
+function filterQueue(kind){
+  $('queueFilter').value=kind;drawQueue();$('liveQueue').scrollIntoView({block:'center'});
+}
+$('queueFilter').onchange=drawQueue;
+function drawQueue(){
+  if(!queue)return;
+  const list=$('queueItems'),note=$('queueHint'),filter=$('queueFilter').value;
+  const scroll=list.scrollTop,focus=document.activeElement?.dataset.queue;list.replaceChildren();
+  const waiting=jobs.filter(j=>j.waiting);
+  $('waitingCount').textContent='等待补充 '+waiting.length;
+  const link=(row,id)=>{
+    const b=el(row,'button','查看会话','btn small ghost');b.dataset.queue='job'+id;b.onclick=()=>openJob(id);
+  };
+  const latest=new Map();
+  for(const e of events)if(!latest.has(e.job))latest.set(e.job,e);
+  const taskIndex=new Map(jobs.map(j=>[j.id,j]));
+  for(const j of queue.items){
+      if(filter&&filter!==(j.running?'running':'queued'))continue;
       const row=el(list,'div','','filter-row');
-      el(row,'span',`#${j.id} · ${j.reason} · `+(j.running?`已执行 ${j.elapsed} 秒 / 上限 ${j.limit_minutes} 分钟`:`队列第 ${j.position} 位 · 已等待 ${j.elapsed} 秒`));
+      el(row,'span',`#${j.id} · ${j.reason} · `+(j.running?`已执行 ${j.elapsed} 秒`:`队列第 ${j.position} 位 · 已等待 ${j.elapsed} 秒`)+` / 执行上限 ${j.limit_minutes} 分钟`);
+      const e=latest.get(j.id),activity=taskIndex.get(j.id)?.diagnostics||[];
+      if(e)el(row,'small',`最近阶段 ${e.stamp} · ${e.stage}`);
+      const beat=activity.find(r=>r.outcome==='运行中'),model=activity.find(r=>r.stage==='OpenCode'&&r.outcome!=='运行中'&&r.outcome!=='记录');
+      if(beat)el(row,'small','后台心跳 '+beat.time);
+      if(j.running)el(row,'small',model?`模型记录 ${model.time} · ${model.outcome}`:'暂无可靠模型活动记录');
       if(j.running&&j.reason==='运行中'){
-        const btn=el(row,'button','终止任务','btn');
+        const btn=el(row,'button','终止任务','btn');btn.dataset.queue='stop'+j.id;
         btn.onclick=async()=>{
           if(!confirm(`终止任务 #${j.id}？部分操作可能已生效，服务端可能继续执行。请核对后再提交。`)){auditAction('keepJob',j.id);return}
           btn.disabled=true;auditAction('stopJob',j.id);
@@ -606,9 +913,29 @@ async function refreshQueue(){
           note.textContent=`#${j.id} `+(ok?'请求已受理，请核对最终执行状态。':'未确认受理，请刷新后核对。');
         };
       }
-    }
-    list.scrollTop=scroll;
-  }catch{$('queueCount').textContent='无法读取实时队列，请从飞笺重新打开控制台。';list.replaceChildren()}
+      if(taskIndex.has(j.id))link(row,j.id);
+  }
+  if(!filter||filter==='waiting')for(const j of waiting){
+    const row=el(list,'div','','filter-row');el(row,'span',`#${j.id} · 等待补口令 · 收件 ${j.received||'—'}`);link(row,j.id);
+  }
+  list.scrollTop=scroll;
+  if(focus)Array.from(list.querySelectorAll('button')).find(b=>b.dataset.queue===focus)?.focus({preventScroll:true});
+}
+async function refreshQueue(){
+  if(!local)return;
+  $('liveQueue').hidden=false;
+  try{
+    const s=await consoleRequest('status');
+    if(!Array.isArray(s.items))throw Error();
+    queue=s;$('queueCount').textContent=`运行 ${s.running}/${s.limit} · 排队 ${s.queued}`;
+    drawQueue();
+  }catch{
+    queue=null;$('queueCount').textContent='无法读取实时队列，请从飞笺重新打开控制台。';$('queueItems').replaceChildren();$('waitingCount').textContent='';
+  }
+  if(mode==='home')for(const [id,label] of [['running','运行中'],['queued','排队中']]){
+    if(!$(id))continue;$(id).disabled=!queue;
+    $(id).textContent=label+' · '+(queue?queue[id]+(id==='running'?'/'+queue.limit:''):'未知');
+  }
   setTimeout(refreshQueue,1500);
 }
 function bindInbox(){
@@ -643,29 +970,13 @@ function bindInbox(){
 function render(){
   const query=$('q').value.trim().toLowerCase(),who=$('sender').value,dispV=$('disp').value;
   activeTab();if(!full)return;
+  if(masked){shield();return}
   renderScope();
-  if(mode==='security'){renderSecurity();return}
+  if(mode==='security'){hideHistory();renderSecurity();return}
+  if(!['flow','tasks'].includes(mode))hideHistory();
   clearPolicy();
-  if(mode==='stats'){renderStats($('statsView'));return}
-  if(mode==='failed'){
-    const kind=$('issueKind').value,logs=$('logs');logs.replaceChildren();
-    const found=issues.filter(f=>dateOk(f.received)&&(!kind||(f.categories||[]).includes(kind))&&(!query||[f.owner,f.account,f.subject,f.job?'#'+f.job:'流水 #'+f.intake_id,f.status,...(f.categories||[])].some(v=>matches(v,query))));
-    if(!found.length){el(logs,'div',issues.length?'当前筛选无匹配的异常件':'暂无异常记录','empty');return}
-    el(logs,'div',`共 ${issues.length} 条异常；列表按收件时间倒序。只有「投递失败」且保留答复的记录可重投：复制任务编号，回到飞笺主窗口按 Ctrl+Shift+R，输入编号并核对收件人和主题。`,'note-warn');
-    for(const f of found){
-      const box=el(logs,'section','','failure detail issue');
-      const title=el(box,'div','','item-head');
-      el(title,'b',`${f.job?'#'+f.job:'流水 #'+f.intake_id} · ${f.subject||'（无主题）'}`);
-      for(const c of f.categories||[])el(title,'span',c,'tag '+(f.tone||'error'));
-      metaGrid(box,[['收件时间',f.received],['原发件人',f.owner],['通道邮箱',f.account],['当前状态',f.status],['处理状态',f.state||f.disposition],['投递状态',f.delivery||f.reply||'—'],['失败次数',f.attempt]]);
-      for(const c of f.categories||[])el(box,'div',c+'：'+ISSUE_NOTES[c],'empty-small');
-      if(f.retryable){
-        const copy=el(box,'button','复制任务编号','btn small');copy.onclick=()=>copyText(copy,String(f.job),'number',f.job);
-        el(box,'div','可重投原答复，不会重新调用模型。','empty-small');
-      }
-    }
-    return;
-  }
+  if(mode==='stats'){repaintStats();return}
+  if(mode==='home'){renderHome();return}
   if(mode==='diag'){
     const job=$('logJob').value.trim().replace(/^#/,''),level=$('logLevel').value;
     const list=ops[$('logKind').value].filter(e=>(!level||e.level===level)&&(!job||/^(?:任务 )?#([0-9]+)(?: |$)/.exec(e.detail)?.[1]===job));
@@ -675,13 +986,13 @@ function render(){
   const list=$('list'),view=$('detail');list.replaceChildren();
   if(mode==='flow'){
     renderHomeStats();
-    const items=intakes.filter(i=>dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.subject,i.owner,i.question,i.task_question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
+    const items=(bad?exceptions():intakes).filter(i=>(!bad||(!$('issueKind').value||i.categories.includes($('issueKind').value))&&(!$('resolution').value||mark(i)===$('resolution').value))&&dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.job?`#${i.job}`:null,i.subject,i.owner,i.question,i.task_question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
     if(!items.length){view.replaceChildren();el(view,'div','本页暂无匹配的收件流水。请更换筛选或重置。','empty');return}
     if(!items.some(i=>String(i.id)===focusFlow))focusFlow=String(items[0].id);
     for(const i of items){
       const b=el(list,'button','',String(i.id)===focusFlow?'item pick':'item');
       const h=el(b,'div','','item-head');el(h,'b',i.subject||'（无主题）');
-      statusTag(h,i);
+      statusTag(h,i);if(intakeBad(i))el(h,'span',markLabel[mark(i)],'tag');
       const m=el(b,'div','','item-meta');el(m,'span',i.stamp||'—');el(m,'span',i.owner||'—');el(m,'span',i.disposition==='限流'?('提醒：'+(i.reply||'—')):('投递：'+(i.delivery||'—')));
       if(i.disposition==='安全拦截')el(m,'span','命中 '+(i.code||'—'));
       b.onclick=()=>{auditAction('intake',i.id);focusFlow=String(i.id);render()};
@@ -691,14 +1002,17 @@ function render(){
   }
   if(mode==='tasks'){
     const allowed=jobs.filter(j=>dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
-    const groups=new Map();for(const j of allowed){const key=JSON.stringify([j.account,j.sid||j.id]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(j)}
+    const keys=new Set(allowed.map(groupKey)),groups=new Map();
+    for(const g of groupJobs()){
+      const key=groupKey(g[0]);if(keys.has(key))groups.set(key,g);
+    }
     if(!groups.size){view.replaceChildren();el(view,'div','本页暂无匹配的会话任务。请更换筛选或重置。','empty');return}
     if(!groups.has(focusTasks))focusTasks=groups.keys().next().value||'';
     for(const [id,g] of groups){
       const j=g[0];const b=el(list,'button','',id===focusTasks?'item pick':'item');
       const h=el(b,'div','','item-head');el(h,'b',j.subject||'（无主题）');statusTag(h,j);
       if(g.some(x=>x.retryable)&&!j.retryable)el(h,'span','历史可重投','tag warn');
-      const m=el(b,'div','','item-meta');el(m,'span',[...new Set(g.map(x=>x.owner))].join('、')||'—');el(m,'span',`${j.received||'历史记录'} · ${g.length} 轮`+(g.filter(x=>(x.categories||[]).length).length?` · 异常 ${g.filter(x=>(x.categories||[]).length).length} 轮`:''));
+      const m=el(b,'div','','item-meta');el(m,'span',[...new Set(g.map(x=>x.owner))].join('、')||'—');el(m,'span',`${g.slice().map(x=>x.received).filter(Boolean).sort().at(-1)||'历史记录'} · ${g.length} 轮`+(g.filter(x=>(x.categories||[]).length).length?` · 异常 ${g.filter(x=>(x.categories||[]).length).length} 轮`:''));
       b.onclick=()=>{auditAction('job',j.id);focusTasks=id;render()};
     }
     renderTaskDetail(view,groups.get(focusTasks)[0],groups.get(focusTasks));
@@ -706,21 +1020,23 @@ function render(){
   }
 }
 function bindFilters(){
-  const sender=$('sender');
+  const sender=$('sender'),kind=$('issueKind'),who=sender.value,cat=kind.value;
+  sender.options.length=kind.options.length=1;
   const people=[...new Set(intakes.concat(jobs).map(j=>j.owner).filter(Boolean))].sort();
   for(const p of people)sender.add(new Option(p,p));
   const counts=new Map();for(const x of issues)for(const c of x.categories||[])counts.set(c,(counts.get(c)||0)+1);
   for(const [c,n] of [...counts].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],'zh'))) $('issueKind').add(new Option(`${c}（${n}）`,c));
+  sender.value=who;kind.value=cat;
 }
 for(const tab of TABS)$('t-'+tab).onclick=()=>switchTab(tab);
-let timer;for(const k of ['disp','sender','issueKind','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(render,150)});
+let timer;for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>['flow','tasks'].includes(mode)?repaint():render(),150)});
 for(const k of ['disp','sender','issueKind','start','end'])$(k).addEventListener('change',()=>auditAction(k));
 let searchPending;
 function recordSearch(){if(searchPending){clearTimeout(searchPending);searchPending=null;auditAction('q')}}
 $('q').addEventListener('input',()=>{clearTimeout(searchPending);searchPending=setTimeout(recordSearch,150)});
 $('q').addEventListener('change',recordSearch);
 window.addEventListener('pagehide',recordSearch);
-$('bad').onclick=()=>{auditAction('bad');bad=!bad;render()};
+$('bad').onclick=()=>{auditAction('bad');bad=!bad;rememberFilter();render()};
 for(const id of ['logKind','logLevel','logJob'])$(id).onchange=()=>{auditAction(id);render()};
 $('logJob').oninput=render;
 $('exportLogs').onclick=async()=>{
@@ -738,7 +1054,7 @@ $('exportLogs').onclick=async()=>{
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
 };
-$('reset').onclick=()=>{auditAction('reset');$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','issueKind','q','start','end'])$(k).value='';bad=false;render()};
+$('reset').onclick=()=>{auditAction('reset');$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
 if(!full){
   $('nav').parentElement.hidden=true;$('filters').hidden=true;$('grid').hidden=true;$('homeStats').hidden=true;$('statsView').hidden=false;
   $('pageTitle').textContent='统计分析';
@@ -749,6 +1065,6 @@ if(!full){
   for(const i of intakes.slice(0,30)){const row=el(box,'div','','preview-row');el(row,'time',i.stamp||'—');el(row,'span',`#流水 ${i.id} · ${i.owner||''} · ${i.subject||'（无主题）'} · ${i.disposition||''}`)}
   if(!intakes.length)el(logs,'div','暂无收件流水','empty-small');
 }else{
-  refreshQueue();bindInbox();bindFilters();render();auditAction(mode);
+  shield();refreshFacts();refreshQueue();bindInbox();bindFilters();render();if(mode!=='home')auditAction(mode);
 }
 </script></body></html>"""

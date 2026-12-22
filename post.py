@@ -4,6 +4,9 @@ import http.client
 import imaplib
 import json
 import mimetypes
+import os
+import stat
+import uuid
 import re
 import smtplib
 import sqlite3
@@ -445,39 +448,41 @@ def save_attachments(db, job, direction, items, emit=lambda *args: None):
         stored = f"{int(job):06d}/{direction}/{position:02d}-{filename}"
         path = root / stored
         try:
+            if path.parent.resolve() != path.parent:
+                raise OSError
             path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_name(path.name + ".part")
-            temp.write_bytes(data)
+            temp = path.with_name(uuid.uuid4().hex + '.part')
+            with temp.open('xb') as stream:
+                stream.write(data)
             temp.replace(path)
-        except OSError as e:
-            emit("附件", f"#{job} 附件保存失败 · {filename} · 原因：{type(e).__name__}", "WARN")
+        except (OSError, RuntimeError) as e:
+            emit("附件", f"#{job} 附件保存失败 · 原因：{type(e).__name__}", "WARN")
             continue
         digest = hashlib.sha256(data).hexdigest()
         content_type = item.get("content_type") or "application/octet-stream"
         with db:
             db.execute(
-                "INSERT OR IGNORE INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,created) VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now','localtime'))",
-                (job, direction, position, filename, content_type, len(data), digest, stored),
+                "INSERT OR IGNORE INTO attachments(job,direction,position,filename,content_type,size,sha256,stored,origin,created) VALUES(?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now','localtime'))",
+                (job, direction, position, filename, content_type, len(data), digest, stored, item.get('origin')),
             )
         saved.append(dict(job=job, direction=direction, filename=filename,
                           content_type=content_type, size=len(data), sha256=digest,
                           stored=stored, path=str(path), exists=True))
     if saved:
-        emit("附件", f"#{job} " + ("收到" if direction == "received" else "备份发送") + f" {len(saved)} 个附件 · " +
-             "、".join(f"{brief(a['filename'], 60)}（{a['size']} 字节）" for a in saved), "INFO")
+        emit("附件", f"#{job} " + ("收到" if direction == "received" else "备份发送") + f" {len(saved)} 个附件", "INFO")
     return saved
 
 
 def saved_attachments(db, job, direction):
     root = attachment_root(db)
     rows = db.execute(
-        "SELECT filename,content_type,size,sha256,stored FROM attachments WHERE job=? AND direction=? ORDER BY position",
+        "SELECT filename,content_type,size,sha256,stored,origin FROM attachments WHERE job=? AND direction=? ORDER BY position",
         (job, direction),
     ).fetchall()
     result = []
     for r in rows:
         path = (root / r["stored"]) if root else None
-        result.append(dict(filename=r["filename"], content_type=r["content_type"],
+        result.append(dict(filename=r["filename"], content_type=r["content_type"], origin=r["origin"],
                            size=r["size"], sha256=r["sha256"], stored=r["stored"],
                            path=str(path) if path else "", exists=bool(path and path.is_file())))
     return result
@@ -497,30 +502,141 @@ def split_reply_attachments(text):
     return "\n".join(kept).strip("\n"), specs
 
 
-def prepare_outgoing(specs, emit=lambda *args: None, job=0, limit=None):
-    items, problems = [], []
-    for raw, display in specs:
-        name = brief(display or raw, 80)
-        path = Path(raw).expanduser()
-        if not path.is_absolute() or not path.is_file():
-            problems.append(f"发送附件「{name}」不存在或不是绝对路径")
-            emit("附件", f"#{job} 发送附件不存在或不是绝对路径 · {name}", "WARN")
-            continue
+def _sensitive(path):
+    names = [part.casefold().rstrip(' .') for part in path.parts]
+    name = names[-1]
+    return (any(part in {'.ssh', '.gnupg', '.aws', '.azure', '.kube', '.git', '.config',
+                         'credentials', 'keychains', 'login data', 'cookies', 'logins.json'} for part in names)
+            or name.startswith(('.env', 'queue.db', 'codepost.log', 'codepost.task.log', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'))
+            or name in {'settings.json', '.netrc', '.npmrc', '.pypirc', 'known_hosts', 'authorized_keys', 'kubeconfig'}
+            or re.search(r'password|credential|private[_-]?key|secret|token|口令|私钥|凭据|密码', name)
+            or re.search(r'\.(?:key|pem|pfx|p12|ppk|jks|kdbx?|sqlite3?|db|lnk|url|rdp)(?:\.|$)', name))
+
+
+def _regular(path):
+    # Reject redirects rather than treating the destination as authorized.
+    if (not path.is_absolute() or path.drive.startswith('\\') or '..' in path.parts
+            or any(':' in part or part.endswith((' ', '.')) for part in path.parts[1:])
+            or path.resolve(strict=True) != path):
+        raise ValueError
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError
+    return info
+
+
+def _read_verified(path, limit, digest=None):
+    before = _regular(path)
+    if before.st_size > limit:
+        raise OverflowError(before.st_size)
+    with path.open('rb') as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise ValueError
+        data = stream.read(limit + 1)
+    after = _regular(path)
+    if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+            or len(data) != before.st_size or (digest and hashlib.sha256(data).hexdigest() != digest)
+            or data.startswith(b'SQLite format 3\x00')
+            or re.search(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----', data)):
+        raise ValueError
+    return data
+
+
+def _output_dir(root, job):
+    if root:
+        folder = root / f'{job:06d}' / ('output-' + uuid.uuid4().hex)
         try:
-            size = path.stat().st_size
-            if limit is not None and size > limit:
-                problems.append(f"发送附件「{name}」大小 {fmt_mb(size)} MB，超过上限 {fmt_mb(limit)} MB")
-                emit("附件", f"#{job} 发送附件超限 · {name} · {fmt_mb(size)} MB > {fmt_mb(limit)} MB", "WARN")
-                continue
-            data = path.read_bytes()
-        except OSError as e:
-            problems.append(f"发送附件「{name}」无法读取（{type(e).__name__}）")
-            emit("附件", f"#{job} 发送附件无法读取 · {name} · 原因：{type(e).__name__}", "WARN")
+            if folder.resolve() == folder:
+                folder.mkdir(parents=True, mode=0o700)
+                return folder
+        except (OSError, RuntimeError):
+            pass  # No trustworthy output directory; still allow the text answer.
+
+
+def _requested(question, path, workspace, incoming=False):
+    # Only the current user text grants permission, never the model's alias or prompt.
+    candidates = [str(path)]
+    if workspace and path.is_relative_to(workspace):
+        candidates.append(str(path.relative_to(workspace)))
+    send = r'发送|发给|发我|发来|寄给|回传|回寄|送回|附上|附带|随信|返回|回发|传回|send|attach|return'
+    for clause in re.split(r'[。；;！？\n，,]', question):
+        if (not re.search(send, clause, re.I)
+                or re.search(r'不要|不必|无需|禁止|不得|不可|别发|不发|不回传|do not|don.t|never', clause, re.I)):
             continue
-        items.append(dict(filename=safe_filename(display or path.name),
-                          content_type=mimetypes.guess_type(str(path))[0] or "application/octet-stream",
-                          data=data))
+        if incoming and re.search(r'原附件|原文件|来件|来信附件|收到的附件|附件原件|回传附件|原样回传|original attachment', clause, re.I):
+            return True
+        for candidate in candidates:
+            name = candidate.replace('\\', '/')
+            match = re.search(re.escape(name) + r'(?=$|[\s，、,。！？”」\'"）)】]|给我|发给|回传|发送|作为附件)',
+                              clause.replace('\\', '/'), re.I if os.name == 'nt' else 0)
+            if not match:
+                continue
+            before, after = clause[:match.start()], clause[match.end():]
+            if before and not re.search(r'[\s、：:「“\'"（(【]$|(?:' + send + r'|把|将|和|及|与|文件|附件)$', before, re.I):
+                continue
+            if re.search(send, before, re.I) or re.match(r'^[\s”」\'"）)】]*(?:作为附件|原样)?(?:' + send + r')', after, re.I):
+                return True
+    return False
+
+
+def prepare_outgoing(specs, emit, job, limit, *, root, output, received, question, workspace):
+    items, problems = [], []
+    incoming = {Path(a['path']): a for a in received}
+    for index, (raw, display) in enumerate(specs, 1):
+        path = Path(raw)
+        label = f'第 {index} 项'
+        try:
+            source = incoming.get(path)
+            if not path.is_absolute() or not root or _sensitive(path) or (source and _sensitive(Path(source['filename']))):
+                raise ValueError
+            origin = 'output'
+            if source:
+                origin = 'received'
+                if not _requested(question, Path(source['filename']), None, incoming=True):
+                    raise ValueError
+            elif not (output and path.is_relative_to(output)):
+                if (path.is_relative_to(root.parent) or not _requested(question, path, workspace)):
+                    raise ValueError
+                origin = 'explicit'
+                label += f'「{safe_filename(path.name)}」'
+            data = _read_verified(path, limit, source['sha256'] if source else None)
+        except OverflowError as exc:
+            issue = f'大小 {fmt_mb(exc.args[0])} MB，超过上限 {fmt_mb(limit)} MB'
+        except FileNotFoundError:
+            issue = '不存在或不是绝对路径'
+        except (ValueError, OSError, RuntimeError):
+            issue = '敏感文件、文件变化或无法确认本轮归属，请核对并明确指定普通文件的完整路径'
+        else:
+            name = display or (source['filename'] if source else path.name)
+            items.append(dict(filename=safe_filename(name), origin=origin,
+                              content_type=mimetypes.guess_type(str(path))[0] or 'application/octet-stream',
+                              data=data))
+            continue
+        problems.append(label + '：' + issue)
+        emit('附件', f'#{job} 第 {index} 项附件未发送 · {issue}', 'WARN')
     return items, problems
+
+
+def _delivery_files(db, job, limit, emit):
+    root = attachment_root(db)
+    copies = saved_attachments(db, job, 'sent')
+    checked = []
+    for item in copies:
+        path = Path(item['path'])
+        try:
+            if (not root or path.parent != root / f'{job:06d}' / 'sent' or not item['sha256']
+                    or item['origin'] not in ('output', 'received', 'explicit')
+                    or _sensitive(Path(item['filename']))):
+                raise ValueError
+            data = _read_verified(path, limit, item['sha256'])
+        except (ValueError, OverflowError, OSError, RuntimeError):
+            continue
+        checked.append(dict(item, data=data))
+    omitted = len(copies) - len(checked)
+    if omitted:
+        emit('附件', f'#{job} 发送副本核验失败 · 附件 {omitted} 个未发送', 'WARN')
+        return checked, f'附件未发送：{omitted} 个发送副本缺失、发生变化或未通过安全核验。'
+    return checked, ''
 
 
 def open_db(path, emit=lambda *args: None):
@@ -601,6 +717,9 @@ def _initialize_db(db, emit):
         AND j.rowid NOT IN (SELECT job FROM intake WHERE job IS NOT NULL);
     INSERT OR IGNORE INTO migrations VALUES('intake_v1');
     """)
+    if 'origin' not in {row[1] for row in db.execute('PRAGMA table_info(attachments)')}:
+        with db:
+            db.execute('ALTER TABLE attachments ADD COLUMN origin TEXT')
     if 'email_text' not in {row[1] for row in db.execute('PRAGMA table_info(intake)')}:
         with db:
             db.execute('ALTER TABLE intake ADD COLUMN email_text TEXT')
@@ -634,7 +753,6 @@ def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
         emit('限流', f'流水 #{iid} 提醒已排队', 'INFO')
         return
     status = "未发送"
-    from checks import reason
     if send_notice is not None:
         emit('限流', f'流水 #{iid} 开始发送提醒', 'INFO')
         try:
@@ -665,7 +783,7 @@ def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
     intake_note(db, iid, "限流提醒", status)
     emit(
         "限流",
-        f"流水 #{iid} 收件人 {owner} · 提醒{status} · 是否回复：{'是' if status == 'SMTP已接收' else '否' if status == '未发送' else '不确定'}",
+        f"流水 #{iid} · 提醒{status} · 是否回复：{'是' if status == 'SMTP已接收' else '否' if status == '未发送' else '不确定'}",
         "INFO" if status == "SMTP已接收" else "WARN",
     )
 
@@ -875,7 +993,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 (f"窗口 {count}/{limit}", rid, iid),
             )
         intake_note(db, iid, "限流", f"窗口 {count}/{limit}")
-        emit("收件", f"限流 · 发件人 {a} · 窗口 {count}/{limit}", "WARN")
+        emit("收件", f"限流 · 窗口 {count}/{limit}", "WARN")
         # Reserve the window before either a slow SMTP call or async dispatch.
         with db:
             reserved = db.execute("""UPDATE intake SET reply='提醒发送中',replied=? WHERE id=?
@@ -925,14 +1043,14 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     if not cur.rowcount:
         emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
         return
-    emit("收件", f"#{jid} 已接收 · 流水 #{iid} · UID {meta.get('uid', '—')} · 发件人 {a} · 主题 {brief(subject, 100)}", "INFO")
+    emit("收件", f"#{jid} 已接收 · 流水 #{iid} · UID {meta.get('uid', '—')}", "INFO")
     if problem:
         if refusal:
             with db:
                 db.execute("UPDATE jobs SET state='未提交',delivery='待投递',question=NULL WHERE rowid=?", (jid,))
         finish_intake(db, iid, "已建任务", job=jid)
         intake_note(db, iid, "入队", f"任务 #{jid} · 失败说明")
-        emit("解析", f"#{jid} 未处理 · 原因：{brief(problem, 300)}", "WARN")
+        emit("解析", f"#{jid} 未处理 · 将发送处理提示", "WARN")
         return
     if pending:
         # Competing manual and automatic replies can both have read consumed=0.
@@ -976,10 +1094,10 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         )
         with db:
             db.execute("UPDATE jobs SET result=? WHERE rowid=?", (reason, jid))
-        emit("附件", f"#{jid} 未处理 · " + "；".join(issues), "WARN")
+        emit("附件", f"#{jid} 未处理 · 附件异常 {len(issues)} 个", "WARN")
         return
     def stop_processing(reason):
-        emit('附件', f'#{jid} 未执行 · {reason}', 'WARN')
+        emit('附件', f'#{jid} 未执行 · 压缩包或附件处理异常', 'WARN')
         with db:
             db.execute('UPDATE jobs SET result=? WHERE rowid=?', (reason, jid))
 
@@ -1142,16 +1260,22 @@ def reply(j, attachments=(), note="", encrypted=False):
         return m
     m.set_content(sign(text), cte="base64")
     for a in attachments:
-        path = Path(a["path"])
-        if not path.is_file():
-            continue
-        data = path.read_bytes()
+        data = a['data']
         content_type = a.get("content_type") or "application/octet-stream"
         maintype, _, subtype = content_type.partition("/")
         if not maintype or not subtype:
             maintype, subtype = "application", "octet-stream"
         m.add_attachment(data, maintype=maintype, subtype=subtype, filename=a["filename"])
     return m
+
+
+def reason(exc):
+    # Protocol and wrapper exceptions can contain arbitrary response bodies.
+    if isinstance(exc, NotSent):
+        exc = exc.__cause__ or exc.__context__ or exc
+    codes = [f'{key}={value}' for key in ('errno', 'winerror', 'smtp_code', 'sqlite_errorcode', 'code')
+             if type(value := getattr(exc, key, None)) is int]
+    return ' · '.join([type(exc).__name__, *codes])
 
 
 def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None):
@@ -1168,7 +1292,6 @@ def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, throug
 
 def _process(db, c, create, ask, send, emit, j, lane):
     import scheduler
-    from checks import reason
 
     emit('队列', f"#{j['rowid']} 取出任务 · {j['state']} / {j['delivery']} · 已失败 {j['attempt']} 次", 'INFO')
     envelope = db.execute('SELECT encrypted FROM envelopes WHERE job=? AND waiting=0', (j['rowid'],)).fetchone()
@@ -1195,7 +1318,7 @@ def _process(db, c, create, ask, send, emit, j, lane):
         state = "未提交"
         result = ""
         if j["result"]:
-            emit("解析", f"#{j['rowid']} 未处理模型 · 原因：{brief(j['result'], 300)}", "WARN")
+            emit("解析", f"#{j['rowid']} 未处理模型 · 将发送处理提示", "WARN")
             sid = None  # Handling notices must never become session anchors.
             result = j["result"]
             state = "已有答复"
@@ -1235,13 +1358,22 @@ def _process(db, c, create, ask, send, emit, j, lane):
                 result = "处理状态未知，请联系管理员核实，不要重复提交。"
                 started = time.monotonic()
                 emit("OpenCode", f"#{j['rowid']} 已定位会话，提交本轮问题", "INFO")
-                question = prompt(j['question'], saved_attachments(db, j['rowid'], 'received'), guard_template(c))
+                received = saved_attachments(db, j['rowid'], 'received')
+                root = attachment_root(db)
+                output = _output_dir(root, j['rowid'])
+                question = prompt(j['question'], received, guard_template(c))
+                if output:
+                    question += (f'\n\n【本轮成果目录】\n{output}\n新生成的回信附件必须直接保存在此目录。'
+                                 '不要复制已有文件到此目录；回传来件或用户明确要求发送的文件请直接引用原路径。')
                 result = execution.invoke(db, ask, sid, question, final=True)
                 result, specs = split_reply_attachments(result)
                 attach_issues = []
                 attached = False
                 if specs:
-                    prepared, issues = prepare_outgoing(specs, emit, j["rowid"], mail_bytes(c))
+                    prepared, issues = prepare_outgoing(
+                        specs, emit, j['rowid'], mail_bytes(c), root=root, output=output,
+                        received=received, question=j['question'],
+                        workspace=Path(c.get('workspace') or Path.home() / 'CodePostWorkspace').resolve())
                     attach_issues.extend(issues)
                     if prepared:
                         saved_out = save_attachments(db, j["rowid"], "sent", prepared, emit)
@@ -1256,7 +1388,7 @@ def _process(db, c, create, ask, send, emit, j, lane):
                     result = "（无正文）"
                 emit(
                     "OpenCode",
-                    f"#{j['rowid']} 收到回答 · {time.monotonic() - started:.2f}s · 回复 {len(result)} 字 · 回复详情：{brief(result, 300)}",
+                    f"#{j['rowid']} 收到回答 · {time.monotonic() - started:.2f}s · 回复 {len(result)} 字",
                     "INFO",
                 )
                 state = "已有答复"
@@ -1282,29 +1414,22 @@ def _process(db, c, create, ask, send, emit, j, lane):
                        (state, result, sid, j['rowid']))
             db.execute("UPDATE claims SET phase='send' WHERE job=?", (j['rowid'],))
         if failure:
-            emit('OpenCode', result, 'WARN')
+            emit('OpenCode', scheduler.summary(*fields), 'WARN')
         if lane == 'model':
             return True
         j = db.execute(
             "SELECT rowid,* FROM jobs WHERE rowid=?", (j["rowid"],)
         ).fetchone()
     change(db, j, delivery="发送中")
-    subj = "Re: " + re.sub("^(Re: )+", "", j["subject"], flags=re.I)
     failure = db.execute('SELECT * FROM exceptions WHERE job=?', (j['rowid'],)).fetchone()
     cleanup_key = encrypted
     if failure:
         # Never take plaintext from jobs.result, even on manual redelivery.
         j = dict(j, subject='飞笺任务处理提示', result=scheduler.notice(*failure))
         encrypted = 0
-    all_outgoing = [] if failure else saved_attachments(db, j["rowid"], "sent")
-    outgoing = [a for a in all_outgoing if a["exists"]]
-    note = ""
-    if len(outgoing) != len(all_outgoing):
-        note = "附件未发送：发送副本已迁移或清除。"
-        emit("附件", f"#{j['rowid']} 部分已发送附件已迁移或清除，未随信发送", "WARN")
-    preview = brief((str(j["result"] or "").rstrip() + (" " + note if note else "")).strip(), 300)
+    outgoing, note = ([], '') if failure else _delivery_files(db, j['rowid'], mail_bytes(c), emit)
     try:
-        emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次 · 收件人 {j['owner']}", "INFO")
+        emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次", "INFO")
         try:
             message = reply(j, outgoing, note, encrypted=encrypted) if encrypted else reply(j, outgoing, note)
         except Exception as exc:
@@ -1327,7 +1452,7 @@ def _process(db, c, create, ask, send, emit, j, lane):
         wait = f"{60 * 2**n}秒后重试" if n < 6 else "停止重试"
         emit(
             "投递",
-            f"#{j['rowid']} 回复失败 · 是否回复：否 · 原因：{reason(e)} · 第 {n} 次 · {wait} · 收件人 {j['owner']} · 回复详情：{preview}",
+            f"#{j['rowid']} 回复失败 · 是否回复：否 · 原因：{reason(e)} · 第 {n} 次 · {wait}",
             "ERROR",
         )
         change(
@@ -1340,14 +1465,14 @@ def _process(db, c, create, ask, send, emit, j, lane):
     except Exception as e:
         emit(
             "投递",
-            f"#{j['rowid']} 回复状态未知 · 是否回复：不确定 · 原因：{reason(e)} · 收件人 {j['owner']} · 请核对 SMTP 记录，不自动重发",
+            f"#{j['rowid']} 回复状态未知 · 是否回复：不确定 · 原因：{reason(e)} · 请核对 SMTP 记录，不自动重发",
             "ERROR",
         )
         change(db, j, delivery="投递未知")
     else:
         emit(
             "投递",
-            f"#{j['rowid']} 回复成功 · 是否回复：是 · 收件人 {j['owner']} · 主题 {brief(subj, 100)} · 回复详情：{preview} · 全文见控制台",
+            f"#{j['rowid']} 回复成功 · 是否回复：是 · 全文见控制台",
             "INFO",
         )
         change(db, j, delivery="SMTP已接收", result=None)
@@ -1585,7 +1710,6 @@ def search_start(box, mark):
 
 
 def poll(db, c, pw, emit=lambda *args: None):
-    from checks import reason
     started = time.monotonic()
     stage = '开始轮询'
     def mark(label):
@@ -1603,7 +1727,6 @@ def poll(db, c, pw, emit=lambda *args: None):
 
 
 def receive_uid(db, c, pw, box, key, uid, emit, mark, expected=None):
-    from checks import reason
     mark(f'读取 UID {int(uid)}')
     meta = {"uid": int(uid), "box": key}
     notice = lambda msg: smtp(c, pw, msg, lambda text: emit('SMTP', f'限流提醒 UID {int(uid)} · {text}', 'INFO'))

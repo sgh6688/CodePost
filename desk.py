@@ -1,6 +1,7 @@
 import ctypes as ct
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -14,6 +15,9 @@ import audit
 import checks
 import guard
 import post as p
+
+KEY_VISIBLE_MS = 30_000
+DETAIL_MS = 600_000
 
 def profile_folder():
     override = os.environ.get("CODEPOST_PROFILE_DIR")
@@ -51,13 +55,44 @@ def history_settings(folder):
     raise FileNotFoundError("未找到历史版本配置 data/settings.json")
 
 
+def diagnostic_summary(area, text, level):
+    # Keep only known classifications and numeric codes, even for nested errors.
+    row = audit.diagnostic_row('system', '', area, text, level)
+    parts = [row['outcome']]
+    if isinstance(text, str):
+        match = re.search(r'(?:^| · )退出码 (-?[0-9]{1,10})(?: · |$)', text)
+        if match:
+            parts.append('退出码 ' + match[1])
+        if text == '收信失败':
+            parts[0] = text
+    if 'error_type' in row:
+        parts.append(row['error_type'])
+    parts.extend(f'{k}={v}' for k, v in row['context'].items())
+    if 'job' in row:
+        parts.insert(0, f"#{row['job']}")
+    elif 'intake' in row:
+        parts.insert(0, f"流水 #{row['intake']}")
+    return ' · '.join(parts)
+
+
 def record(area, text, level="INFO"):
+    if not isinstance(area, str) or area not in audit.LOG_STAGES:
+        area = '系统'
+    if not isinstance(level, str) or level not in audit.LOG_LEVELS:
+        level = 'WARN'
+    # Legacy producers can still supply pre-2.1 previews and exception text.
+    # Rebuild a metadata-only event, rather than removing a matched value.
+    if (not isinstance(text, str) or re.search(
+            r'[\r\n@]|回复详情|回答摘要|(?:主题|正文|发件人|收件人|口令|密码|附件路径)(?:[:：]| (?!·))|'
+            r'cwd=|(?:token|password|secret)\s*[:=]|(?:Error|Exception)[:(]|[A-Z]:[\\/]', text, re.I)):
+        text = diagnostic_summary(area, text, level)
     try:
         audit.log(home, area, text, level)
     except (sqlite3.Error, OSError) as exc:
         try:
+            safe = diagnostic_summary(area, text, level)
             audit.append_log(home, time.strftime('%Y-%m-%d %H:%M:%S') +
-                f' {level} {area} | {text[:1024]} · 日志库异常 {type(exc).__name__}\n')
+                f' {level} {area} | {safe} · 日志库异常 {type(exc).__name__}\n', audit.log_kind(area, text))
         except OSError:
             pass
 
@@ -312,9 +347,11 @@ def worker(preflight=False):
                 errors = []
                 passed = set()
                 def observe(area, text, level):
-                    record(area, text, level)
+                    area = area if area in ('IMAP', 'SMTP', 'OpenCode') else '自检'
+                    safe = diagnostic_summary(area, text, level)
+                    record(area, safe, level)
                     if level == 'ERROR':
-                        errors.append(area + ' · ' + text)
+                        errors.append(area + ' · ' + safe)
                     if level == 'INFO' and text.startswith('通过'):
                         passed.add(area)
                 checks.run(c, pw, api, observe)
@@ -344,8 +381,8 @@ def worker(preflight=False):
                         else:
                             report('收信：' + status_in + f' · 约每 {delay} 秒检查一次')
                     except Exception as e:
-                        record("收件", "本轮失败 · " + checks.reason(e), "ERROR")
-                        status_in = "收信失败 · " + checks.reason(e)
+                        record("收件", "本轮失败 · " + p.reason(e), "ERROR")
+                        status_in = "收信失败 · " + p.reason(e)
                         delay = min(900, delay * 2)
                         report(status_in + f' · {delay} 秒后重试')
                     due = time.monotonic() + delay
@@ -362,7 +399,7 @@ def worker(preflight=False):
             api.close()
             report("已停止")
         except Exception as e:
-            report('后台失败 · ' + (str(e) if type(e) is ValueError else checks.reason(e)))
+            report('后台失败 · ' + p.reason(e))
         finally:
             if pool:
                 pool.close()
@@ -456,7 +493,7 @@ def gui():
         import traceback
         frames = traceback.extract_tb(trace)
         location = f'{frames[-1].name}:{frames[-1].lineno}' if frames else '未知'
-        record('面板', '操作异常 · ' + location + ' · ' + checks.reason(error), 'ERROR')
+        record('面板', '操作异常 · ' + location + ' · ' + p.reason(error), 'ERROR')
     root.report_callback_exception = callback_failure
 
     def observe_edit(widget, label):
@@ -537,7 +574,7 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.0.0")
+    root.title("CodePost 飞笺    2.1.0")
     closing_app = False
     child = None
     root.resizable(True, True)
@@ -652,6 +689,45 @@ def gui():
 
         return e
 
+    # Unmap the entire live view so refreshes and history selections cannot
+    # expose data. Do not touch the configuration, drafts, or background worker.
+    shield = ttk.Frame(root, padding=24)
+    private = False
+    hidden_windows = []
+    previous_grab = None
+
+    def toggle_privacy(event=None):
+        nonlocal private, previous_grab
+        private = not private
+        if private:
+            previous_grab = root.grab_current()
+            if previous_grab:
+                previous_grab.grab_release()
+            for child in root.winfo_children():
+                if isinstance(child, tk.Toplevel) and child.state() != 'withdrawn':
+                    hidden_windows.append(child)
+                    child.withdraw()
+            base.pack_forget()
+            shield.pack(fill='both', expand=True)
+            resume.focus_set()
+        else:
+            shield.pack_forget()
+            base.pack(fill='both', expand=True)
+            root.focus_set()
+            for child in hidden_windows:
+                if child.winfo_exists():
+                    child.deiconify()
+            hidden_windows.clear()
+            if previous_grab and previous_grab.winfo_exists():
+                previous_grab.grab_set()
+                previous_grab.focus_set()
+        record('面板', '开启隐私模式' if private else '恢复显示')
+        return 'break'
+
+    ttk.Label(shield, text='桌面隐私模式 · 收发状态不变。浏览器控制台请单独遮挡。').pack(pady=32)
+    resume = ttk.Button(shield, text='恢复显示', command=toggle_privacy)
+    resume.pack()
+    root.bind_all('<Control-Shift-P>', toggle_privacy, add='+')
     header = ttk.Frame(base)
     header.pack(fill='x')
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
@@ -675,8 +751,9 @@ def gui():
         view.configure(state='disabled')
         record('面板','查看更新日志')
         win.bind('<Destroy>',lambda e: record('面板','关闭更新日志') if e.widget is win else None)
+    ttk.Button(header,text='隐私模式',command=toggle_privacy).pack(side='right')
     ttk.Button(header,text='更新日志',command=changelog).pack(side='right',padx=6)
-    ttk.Label(header,text='  2.0.0',foreground='#597489').pack(side='left')
+    ttk.Label(header,text='  2.1.0',foreground='#597489').pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
     band.pack(fill='x',pady=(10,10))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
@@ -825,7 +902,7 @@ def gui():
             location.set(str(home))
             defaults['data_dir'] = str(home)
         except Exception as exc:
-            record('设置', '迁移数据失败 · ' + checks.reason(exc), 'ERROR')
+            record('设置', '迁移数据失败 · ' + p.reason(exc), 'ERROR')
             msg.set('迁移失败，仍使用原目录。')
             messagebox.showerror('迁移失败', f'仍使用原目录。请核对目标、权限和空间。\n{exc}', parent=root)
         else:
@@ -921,7 +998,7 @@ def gui():
                             results.put('控制台已打开 · 数据变化后，按 F5 查看最新快照。')
                 except Exception as exc:
                     if opening or not warned:
-                        reason = ('控制台打开失败' if opening else '控制台快照更新失败，将自动重试') + ' · ' + checks.reason(exc)
+                        reason = ('控制台打开失败' if opening else '控制台快照更新失败，将自动重试') + ' · ' + p.reason(exc)
                         record('控制台',reason,'ERROR')
                         results.put(reason)
                         warned = True
@@ -965,18 +1042,25 @@ def gui():
                 diag_lock = None
             busy = False
 
+    detail_until = 0.0
+
     def check(job_id, c, pw, mode, targets, cancelled):
+        started = previous = time.monotonic()
+        step_number = 0
         errors = []
         pending = []
 
         def emit(area, text, level):
-            safe_text = text
-            if area == '通信':
-                for i, address in enumerate(targets, 1):
-                    if text.startswith(address + ' · '):
-                        safe_text = f'收件人 {i}' + text[len(address):]
-                        break
-            record(area, f'诊断 #{job_id} · {mode} · {safe_text}', level)
+            nonlocal previous, step_number
+            now = time.monotonic()
+            step_number += 1
+            if level != 'INFO' or now < detail_until:
+                safe_text = diagnostic_summary(area, text, level)
+                if now < detail_until:
+                    safe_text += (f' · 步骤 {step_number} · 间隔 {round((now-previous)*1000)} ms'
+                                  f' · 累计 {round((now-started)*1000)} ms · 目标数 {len(targets)}')
+                record(area, f'诊断 #{job_id} · {mode} · {safe_text}', level)
+            previous = now
             if level == 'ERROR':
                 errors.append(area + '：' + text)
             elif level == 'WARN':
@@ -998,7 +1082,7 @@ def gui():
                 with service(c, emit) as api:
                     checks.run(c, pw, api, emit)
         except Exception as e:
-            emit('诊断', checks.reason(e), 'ERROR')
+            emit('诊断', p.reason(e), 'ERROR')
         finally:
             if errors:
                 result = '失败 · ' + errors[0]
@@ -1095,6 +1179,28 @@ def gui():
         outbar = ttk.Frame(pane)
         outbar.pack(fill='x', pady=(8, 2))
         ttk.Label(outbar, text='诊断输出（只清显示，不影响日志文件）').pack(side='left')
+        detail_timer = None
+        def stop_detail():
+            nonlocal detail_until, detail_timer
+            detail_until = 0.0
+            if detail_timer is not None:
+                win.after_cancel(detail_timer)
+                detail_timer = None
+                detail_button.configure(text='详细诊断（10 分钟）')
+                record('诊断', '已停止详细诊断')
+
+        def toggle_detail():
+            nonlocal detail_until, detail_timer
+            if detail_timer is not None:
+                stop_detail()
+                return
+            detail_until = time.monotonic() + DETAIL_MS / 1000
+            detail_timer = win.after(DETAIL_MS, stop_detail)
+            detail_button.configure(text='停止详细诊断')
+            record('诊断', '开启详细诊断 · 仅记录步骤、耗时和数量')
+
+        detail_button = ttk.Button(outbar, text='详细诊断（10 分钟）', command=toggle_detail)
+        detail_button.pack(side='right', padx=6)
         clear_button = ttk.Button(outbar, text='清屏')
         clear_button.pack(side='right')
         output = ScrolledText(pane, width=72, height=8, font=normal, wrap='word',
@@ -1127,6 +1233,7 @@ def gui():
             if jobs:
                 display('诊断进行中，请等待结束或取消等待。')
                 return
+            stop_detail()
             win.grab_release()
             win.destroy()
             diag_window = None
@@ -1146,7 +1253,7 @@ def gui():
             try:
                 pending.update(diagnostics.pending_targets(c, home / 'diagnostics.db'))
             except Exception as exc:
-                record('诊断','待校验记录读取失败 · '+checks.reason(exc),'ERROR')
+                record('诊断','待校验记录读取失败 · '+p.reason(exc),'ERROR')
                 display('无法读取待校验记录，请检查 data 目录权限和数据库。')
             selected = recipients.curselection()
             recipients.configure(state='normal')
@@ -1208,8 +1315,8 @@ def gui():
             except Exception as exc:
                 lane_status[lane].set('未开始')
                 enable()
-                record('诊断',mode+' 无法开始 · '+checks.reason(exc),'ERROR')
-                display('无法开始 · ' + checks.reason(exc))
+                record('诊断',mode+' 无法开始 · '+p.reason(exc),'ERROR')
+                display('无法开始 · ' + p.reason(exc))
 
         conn_btn = ttk.Button(tools, text='连接检查', command=lambda: launch('连接检查'))
         conn_btn.pack(side='left', padx=(0, 6))
@@ -1259,7 +1366,7 @@ def gui():
         try:
             c = load(history_settings(folder))
         except Exception as exc:
-            record("设置", "从历史版本加载失败 · "+checks.reason(exc), "WARN")
+            record("设置", "从历史版本加载失败 · "+p.reason(exc), "WARN")
             messagebox.showwarning(
                 "从历史版本加载", "所选文件夹中没有可用的历史版本配置。", parent=root
             )
@@ -1376,12 +1483,14 @@ def gui():
         sections.add(crypto, text='邮件加密')
         import sealed
         account = v['account'].get().strip()
+        key_error = False
         if readonly:
             try:
                 saved_key = credential('zip/default/' + account) if account else ''
             except (OSError, AttributeError, UnicodeError) as exc:
+                key_error = True
                 saved_key = '读取失败，请检查 Windows 凭据'
-                record('安全中心','默认 ZIP 口令读取失败 · '+checks.reason(exc),'WARN')
+                record('安全中心','默认 ZIP 口令读取失败 · '+p.reason(exc),'WARN')
             except ValueError:
                 saved_key = ''
             else:
@@ -1394,11 +1503,43 @@ def gui():
         key_row = ttk.Frame(crypto)
         key_row.pack(anchor='w', pady=5)
         ttk.Label(key_row, text='默认 ZIP 口令').pack(side='left')
-        key_entry = ttk.Entry(key_row, textvariable=draft_key, width=30, exportselection=False)
+        can_show = not readonly or (bool(saved_key) and not key_error)
+        key_entry = ttk.Entry(key_row, textvariable=draft_key, width=30, exportselection=False,
+                              show='*' if can_show else '')
         key_entry.pack(side='left', padx=8)
+        timer = None
+        def conceal(event=None):
+            nonlocal timer
+            if timer is not None:
+                win.after_cancel(timer)
+                timer = None
+            if can_show and key_entry.winfo_exists():
+                key_entry.configure(show='*')
+                reveal.configure(text='显示口令')
+                key_entry.selection_clear()
+
+        def toggle_key():
+            nonlocal timer
+            if not key_entry.cget('show'):
+                conceal()
+                record('安全中心', '隐藏默认 ZIP 口令')
+            elif can_show and not private:
+                key_entry.configure(show='')
+                reveal.configure(text='隐藏口令')
+                timer = win.after(KEY_VISIBLE_MS, conceal)
+                record('安全中心', '临时显示默认 ZIP 口令')
+
+        reveal = ttk.Button(key_row, text='显示口令', command=toggle_key)
+        reveal.pack(side='left', padx=(0, 6))
+        if not can_show:
+            reveal.state(['disabled'])
+        sections.bind('<<NotebookTabChanged>>', conceal, add='+')
+        key_entry.bind('<Unmap>', conceal, add='+')
+        win.bind('<Destroy>', lambda e: conceal() if e.widget is win else None, add='+')
+        clear_key.trace_add('write', lambda *_: conceal())
         ttk.Checkbutton(key_row, text='清除已存口令', variable=clear_key,
                         command=lambda: key_entry.configure(state='disabled' if clear_key.get() else 'normal')).pack(side='left')
-        ttk.Label(crypto, text='口令在此明文显示，请勿共享屏幕。' if readonly else '口令在此明文显示，请勿共享屏幕。留空沿用原值；清除默认口令不会删除历史记录。',
+        ttk.Label(crypto, text='口令显示 30 秒，切页自动隐藏。' + ('' if readonly else '留空沿用原值；清除默认口令不会删除历史记录。'),
                   wraplength=610, foreground='#944500').pack(anchor='w')
         current_mode = v['encrypt_reply'].get()
         enabled = tk.BooleanVar(win, value=current_mode != '否')
@@ -1483,13 +1624,13 @@ def gui():
                 key_entry.configure(state='normal')
             except ValueError as e:
                 for k,value in prior.items(): v[k].set(value)
-                record('安全中心','校验未通过 · '+str(e)[:120], 'WARN')
+                record('安全中心','校验未通过 · '+p.reason(e), 'WARN')
                 status.config(text='未保存 · ' + str(e))
                 messagebox.showwarning('安全中心', str(e), parent=win)
             except Exception as e:
                 for k,value in prior.items(): v[k].set(value)
-                record('安全中心','保存失败 · '+checks.reason(e),'ERROR')
-                status.config(text='保存失败 · ' + checks.reason(e))
+                record('安全中心','保存失败 · '+p.reason(e),'ERROR')
+                status.config(text='保存失败 · ' + p.reason(e))
             else:
                 record('安全中心','已保存')
                 status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
@@ -1501,7 +1642,7 @@ def gui():
                 for w in parent.winfo_children():
                     if isinstance(w, ttk.Entry):
                         w.configure(state='readonly')
-                    elif isinstance(w, (tk.Text, ttk.Button, ttk.Checkbutton, ttk.Radiobutton)):
+                    elif w is not reveal and isinstance(w, (tk.Text, ttk.Button, ttk.Checkbutton, ttk.Radiobutton)):
                         w.configure(state='disabled')
                     freeze(w)
             freeze(sections)
@@ -1522,7 +1663,7 @@ def gui():
     def action(cmd):
         nonlocal busy, child, launched, failure
         record('面板','执行 · '+cmd)
-        if closing_app:
+        if private or closing_app:
             return
         try:
             if cmd == '历史':
@@ -1590,16 +1731,16 @@ def gui():
                 "设置",
                 cmd
                 + " · "
-                + (str(e)[:90] if type(e) is ValueError else type(e).__name__),
+                + ('主题标记校验失败' if '主题标记' in str(e) else p.reason(e)),
                 "WARN",
             )
             snapshot()
             msg.set("未完成 · " + str(e)[:180])
             focus_error(str(e))
         except Exception as e:
-            record("设置", cmd + " · " + checks.reason(e), "ERROR")
+            record("设置", cmd + " · " + p.reason(e), "ERROR")
             snapshot()
-            msg.set("操作失败 · " + checks.reason(e))
+            msg.set("操作失败 · " + p.reason(e))
 
     launched = None
     failure = ''
@@ -1635,7 +1776,7 @@ def gui():
     def confirm_retry(event=None):
         from contextlib import closing
         from tkinter import simpledialog
-        if closing_app or busy or root.grab_current() is not None:
+        if private or closing_app or busy or root.grab_current() is not None:
             return
         record('重投','打开重投确认')
         n = simpledialog.askinteger('确认重投', '请输入控制台「异常件」中可重投任务的任务编号（不含 #）',
@@ -1666,7 +1807,7 @@ def gui():
             record('重投',f'#{n} 已排队')
             msg.set('已排队，后台运行时重新投递原答复。')
         except (OSError,sqlite3.Error,ValueError,OverflowError) as exc:
-            record('重投',f'#{n} 未重投 · 核对编号、授权、状态与数据库 · '+checks.reason(exc),'ERROR')
+            record('重投',f'#{n} 未重投 · 核对编号、授权、状态与数据库 · '+p.reason(exc),'ERROR')
             messagebox.showerror('未重投','请核对任务编号、授权、投递状态与数据库。',parent=root)
     root.bind('<Control-Shift-R>',confirm_retry)
     from tkinter.scrolledtext import ScrolledText
