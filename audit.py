@@ -60,7 +60,7 @@ def capacity(folder):
     if free < 256*1024*1024:
         reasons.append(f'数据盘可用空间低于 256 MiB（当前 {free/1048576:.0f} MiB）；请释放磁盘空间，恢复后下一轮自动继续')
     if dbfile.exists() and dbfile.stat().st_size >= DB_LIMIT:
-        reasons.append(f'主库 queue.db 达到 {DB_LIMIT//1048576} MiB 容量阈值（当前 {dbfile.stat().st_size/1048576:.1f} MiB）；停止后台后点「数据存储 → 清理主库」，原目录保留，不要删除 queue.db')
+        reasons.append(f'主库 queue.db 达到 {DB_LIMIT//1048576} MiB 容量阈值（当前 {dbfile.stat().st_size/1048576:.1f} MiB）；直接点「数据存储 → 清理主库」，数据位置不变，不要删除 queue.db')
     if reasons:
         return '暂停收信 · ' + '；'.join(reasons)
     return ''

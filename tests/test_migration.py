@@ -26,12 +26,28 @@ class Migration(unittest.TestCase):
             db.execute('CREATE TABLE legacy(id)')
             db.execute('INSERT INTO legacy VALUES(42)')
 
+    def test_cleanup_rechecks_worker_lock_and_selected_directory(self):
+        current = desk.startup_home()
+        db = current / 'queue.db'
+        original = db.read_bytes()
+        handle = desk.lock_open(current)
+        try:
+            with self.assertRaisesRegex(ValueError, '占用'):
+                desk.cleanup_data(current)
+        finally:
+            desk.lock_close(handle)
+        target = self.base / 'other'
+        target.mkdir()
+        desk.move_data(current, target)
+        with self.assertRaisesRegex(ValueError, '已变更'):
+            desk.cleanup_data(current)
+        self.assertFalse((current/'.codepost').exists())
+        self.assertEqual(db.read_bytes(), original)
+
     def test_trim_copy(self):
         import post
         from test_post import mail
         current = desk.startup_home()
-        dest = self.base / 'trimmed'
-        dest.mkdir()
         with closing(post.open_db(current/'queue.db')) as db, db:
             post.enqueue(db, mail(), C)
             post.step(db, C, lambda: 'sid', lambda *_: 'ok', lambda _: None)
@@ -41,12 +57,13 @@ class Migration(unittest.TestCase):
             db.execute("INSERT INTO cursor VALUES('box',77)")
         with patch.object(audit,'DB_LIMIT', 550000):
             self.assertTrue(audit.capacity(current))
-            desk.move_data(current, dest, trim=True)
-            self.assertFalse(audit.capacity(dest))
-        self.assertEqual(desk.startup_home(), dest)
-        with closing(sqlite3.connect(current/'queue.db')) as db:
+            desk.cleanup_data(current)
+            self.assertFalse(audit.capacity(current))
+        self.assertEqual(desk.startup_home(), current)
+        before, = (current/'.codepost/generations').glob('*/before.db')
+        with closing(sqlite3.connect(before)) as db:
             self.assertEqual(db.execute('select length(answer) from archive where job=1').fetchone()[0],700000)
-        with closing(post.open_db(dest/'queue.db')) as db:
+        with closing(post.open_db(current/'queue.db')) as db:
             self.assertEqual(db.execute('select uid from cursor').fetchone()[0],77)
             self.assertEqual(db.execute('select email_text from intake where job=1').fetchone()[0],'[正文已清理]')
             self.assertEqual(db.execute('select question from jobs where rowid=2').fetchone()[0],'继续')
@@ -58,27 +75,24 @@ class Migration(unittest.TestCase):
 
     def test_no_switch_when_trim_insufficient(self):
         current = desk.startup_home()
-        dest = self.base / 'empty'
-        dest.mkdir()
+        original = (current/'queue.db').read_bytes()
         with patch.object(audit, 'DB_LIMIT', 1), self.assertRaises(ValueError):
-            desk.move_data(current, dest, trim=True)
+            desk.cleanup_data(current)
         self.assertEqual(desk.startup_home(), current)
-        self.assertFalse(any(dest.iterdir()))
+        self.assertEqual((current/'queue.db').read_bytes(), original)
 
     def test_missing_reply_attachment_keeps_evidence(self):
         import post
         from test_post import mail
         current=desk.startup_home()
-        dest=self.base/'new'
-        dest.mkdir()
         with closing(post.open_db(current/'queue.db')) as db, db:
             for i in (1,2):
                 post.enqueue(db,mail(str(i)),C)
                 post.step(db,C,lambda:'session',lambda *_:'answer',lambda _:None)
             db.execute('UPDATE archive SET answer=zeroblob(300000) WHERE job=1')
             db.execute("INSERT INTO attachment_issues VALUES(2,1,'origin','missing')")
-        desk.move_data(current,dest,trim=True)
-        with closing(sqlite3.connect(dest/'queue.db')) as db:
+        desk.cleanup_data(current)
+        with closing(sqlite3.connect(current/'queue.db')) as db:
             self.assertEqual(db.execute('SELECT answer FROM archive WHERE job=2').fetchone()[0],'answer')
 
     def test_schema_upgrade_before_switch_and_real_history(self):
@@ -233,8 +247,7 @@ class Migration(unittest.TestCase):
         from test_post import mail
         import post
         current = desk.startup_home()
-        dest = self.base / 'trim-ui'
-        dest.mkdir()
+        original = desk.profile_path().read_bytes()
         with closing(post.open_db(current/'queue.db')) as db, db:
             post.enqueue(db, mail(), C)
             post.step(db,C,lambda:'sid',lambda *_:'ok',lambda _:None)
@@ -249,15 +262,21 @@ class Migration(unittest.TestCase):
             root.update_idletasks()
             button=next(w for w in walk(root) if isinstance(w,ttk.Button) and w.cget('text')=='清理主库')
             self.assertTrue(button.winfo_ismapped())
+            page = root.nametowidget(tabs.select())
+            entry = next(w for w in walk(page) if isinstance(w, ttk.Entry))
+            self.assertTrue(entry.instate(['readonly']))
             button.invoke()
-            self.assertEqual(desk.startup_home(),current)
-            self.assertFalse(any(dest.iterdir()))
+            self.assertFalse((current/'.codepost').exists())
             button.invoke()
-            self.assertEqual(desk.startup_home(),dest)
-            self.assertLess((dest/'queue.db').stat().st_size,(current/'queue.db').stat().st_size)
+            picker.assert_not_called()
+            self.assertEqual(entry.get(), str(current))
+            self.assertEqual(desk.profile_path().read_bytes(), original)
+            self.assertEqual(desk.startup_home(), current)
+            before, = (current/'.codepost/generations').glob('*/before.db')
+            self.assertLess((current/'queue.db').stat().st_size, before.stat().st_size)
         with (patch.object(desk,'home',current),patch('tray.Tray',return_value=Mock(secondary=False,events=[])),
               patch.object(tk.Tk,'mainloop',inspect),patch.object(desk,'credential',return_value=''),
-              patch('tkinter.filedialog.askdirectory',return_value=str(dest)),
+              patch('tkinter.filedialog.askdirectory',return_value='') as picker,
               patch('tkinter.messagebox.askyesno',side_effect=[False,True]),
               patch('tkinter.messagebox.showerror') as error):
             desk.gui()

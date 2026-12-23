@@ -25,6 +25,8 @@ class Storage(unittest.TestCase):
                 msg=audit.capacity(folder)
                 self.assertIn('数据盘',msg)
                 self.assertIn('清理主库',msg)
+                self.assertIn('位置不变',msg)
+                self.assertNotIn('停止后台后',msg)
                 usage.return_value.free+=1
                 self.assertNotIn('可用空间',audit.capacity(folder))
 

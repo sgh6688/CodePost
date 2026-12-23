@@ -19,7 +19,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.5.1'
+VERSION = '2.6.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -245,6 +245,19 @@ def startup_home():
         config = json.loads(shared.read_text(encoding='utf8'))
         if 'data_dir' in config:
             active = storage.checked(config['data_dir'])
+            # A swap interrupted before startup may have left no usable root DB.
+            # Never open/create one until recovery has inspected this generation.
+            if os.path.lexists(active / '.codepost'):
+                handle = lock_open(active)
+                if handle is None:
+                    state = storage.cleanup_state(active)
+                    if state and state['phase'] in ('staging', 'swapping'):
+                        raise ValueError('主库清理尚未结束，请稍后重新启动')
+                else:
+                    try:
+                        storage.recover_cleanup(active)
+                    finally:
+                        lock_close(handle)
             if not (active / 'queue.db').is_file():
                 raise ValueError('当前目录缺少 queue.db，请恢复数据后重试；不会自动启用旧副本')
             return active
@@ -253,7 +266,22 @@ def startup_home():
     return move_data(old, target, upgrade=True)
 
 
-def move_data(source, target, *, upgrade=False, trim=False):
+def cleanup_data(root):
+    handle = lock_open(root)
+    if handle is None:
+        raise ValueError('数据目录正被占用，请稍后重试')
+    try:
+        if json.loads(profile_path().read_text(encoding='utf8')).get('data_dir') != str(root):
+            raise ValueError('数据目录已变更，请重新启动')
+        db = root / 'queue.db'
+        previous_size = db.stat().st_size
+        storage.cleanup_in_place(root)
+        return previous_size, db.stat().st_size
+    finally:
+        lock_close(handle)
+
+
+def move_data(source, target, *, upgrade=False):
     target = storage.checked(target, source=source)
     if not upgrade:
         shared = profile_path()
@@ -263,9 +291,9 @@ def move_data(source, target, *, upgrade=False, trim=False):
             raise ValueError('原数据库不可用，请恢复后重试')
     handle = lock_open(source) if source.is_dir() else lock_open(profile_folder(), 'setup.lock')
     if handle is None:
-        raise ValueError('请先停止后台再迁移')
+        raise ValueError('数据目录正被占用，请稍后重试')
     try:
-        with storage.staged_copy(source, target, trim=trim):
+        with storage.staged_copy(source, target):
             cfg = target / 'settings.json'
             if cfg.exists():
                 c = dict(load(cfg), data_dir=str(target))
@@ -1290,38 +1318,106 @@ def gui():
     ttk.Label(data_page, textvariable=storage_state, foreground=ACCENT).pack(anchor='w')
     ttk.Entry(data_page, textvariable=location, state='readonly').pack(fill='x', pady=6)
     ttk.Label(data_page, justify='left', text=(
-        r'当前目录由 %APPDATA%\CodePost\settings.json 的 data_dir 指定，保存队列、附件及运行记录。' '\n'
-        '首次启动自动兼容程序旁的旧 data；「从历史版本加载」只填表，不迁移数据。\n\n'
-        '更换目录：① 停止后台  ② 在程序目录外准备本机空目录  ③ 点「迁移数据」选择该目录。\n'
-        '④ 复制校验成功后自动保存路径并切换，保留原目录，无需重启。⑤ 如需查看，请重新打开控制台。'
+        '如果要更换数据存放位置，直接点「迁移数据」，再选择文件夹即可。\n'
+        '程序会自动停止后台、复制并校验，完成后自动切换。\n'
+        '选择文件夹的要求：\n'
+        '· 空文件夹\n'
+        '· 本机磁盘上的文件夹，不能用网络共享\n'
+        '· 不能在程序目录内，也不能是当前数据目录或与其互相包含\n'
+        '· 原目录会完整保留，确认新位置正常后可自行删除\n'
+        '完成后重新打开控制台查看。'
     )).pack(anchor='w')
 
+    storage_action = ''
+
     def choose_storage(trim=False):
-        global home
-        nonlocal cfg, stop, status, publisher, console_requests
-        if busy or closing_app or (child and child.poll() is None):
+        nonlocal storage_action
+        sync()
+        if private or migrate.instate(['disabled']):
             return
         action = '清理主库' if trim else '迁移数据'
-        folder = filedialog.askdirectory(title=action+' · 选择本机空目录', mustexist=True, parent=root)
-        effect = ('新库将清除全部已成功投递的普通问答正文及对应来信正文，不分日期。\n'
-                  '保留编号、会话关联、收信进度、附件和未完成任务。\n' if trim else '')
-        if not folder or not messagebox.askyesno(action,
-                f'从 {home}\n复制到 {folder}\n{effect}校验通过后切换，原目录保留，仍占磁盘。\n操作期间请勿关闭程序。确认{action}？', parent=root):
+        folder = None
+        if trim:
+            prompt = ('清除所有已成功投递的普通问答正文及对应来信正文，不分日期。\n'
+                      '保留编号、会话关联、收信进度、附件、异常和未完成任务。数据位置不变。')
+        else:
+            folder = filedialog.askdirectory(title='迁移数据 · 选择本机空目录', mustexist=True, parent=root)
+            if not folder:
+                record('设置', '取消迁移数据')
+                return
+            prompt = f'从 {home}\n复制到 {folder}\n校验通过后切换，原目录保留，仍占磁盘。'
+        if child is not None:
+            prompt += '\n程序会自动停止后台，操作结束后恢复运行。'
+        if not messagebox.askyesno(action, prompt + f'\n操作期间请勿关闭程序。确认{action}？',
+                                   parent=root, default='no'):
             record('设置', '取消'+action)
             return
-        record('设置', '开始'+action)
-        msg.set('正在复制并校验，请勿关闭程序…')
+        # Native dialogs run a nested event loop: check ownership and tasks again.
+        sync()
+        if private or migrate.instate(['disabled']):
+            msg.set(storage_state.get())
+            return
+        storage_action = action
+        resume_worker = child is not None
+        if resume_worker:
+            try:
+                stop.touch()
+            except OSError:
+                storage_action = ''
+                record('设置', action+'失败 · 无法请求停止后台', 'ERROR')
+                messagebox.showerror(action+'失败', '无法请求停止后台，请检查目录权限。', parent=root)
+                return
+            record('后台', action+' · 请求停止')
+            msg.set('正在等待后台退出，请勿关闭程序…')
+        sync()
+
+        def wait_for_exit():
+            nonlocal storage_action
+            if closing_app:
+                storage_action = ''
+                return
+            if child is not None and child.poll() is None:
+                root.after(150, wait_for_exit)
+                return
+            try:
+                sync()
+                problem = apply_storage(action, folder)
+            finally:
+                storage_action = ''
+                if resume_worker and not closing_app:
+                    try:
+                        start_worker()
+                    except Exception as exc:
+                        record('后台', '恢复启动失败 · '+type(exc).__name__, 'ERROR')
+                        msg.set(msg.get()+' · 后台未恢复，请核对后重新启动。')
+                sync()
+            if problem:
+                messagebox.showerror(action+'失败', problem, parent=root)
+
+        if resume_worker:
+            root.after(150, wait_for_exit)
+        else:
+            wait_for_exit()
+
+    def apply_storage(action, folder):
+        global home
+        nonlocal cfg, stop, status, publisher, console_requests
+        trim = folder is None
+        msg.set('正在清理主库，请勿关闭程序…' if trim else '正在复制并校验，请勿关闭程序…')
         root.update_idletasks()
         console_requests.put('stop')
         publisher.join()
         try:
-            old = load(cfg) if cfg.exists() else {}
-            previous_size = (home/'queue.db').stat().st_size
-            home = move_data(home, Path(folder), trim=trim)
-            cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
-            location.set(str(home))
-            defaults['data_dir'] = str(home)
-            update_storage_state('后台已停止，可迁移')
+            if trim:
+                previous_size, size = cleanup_data(home)
+            else:
+                old = load(cfg) if cfg.exists() else {}
+                record('设置', '开始迁移数据')
+                home = move_data(home, Path(folder))
+                cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
+                location.set(str(home))
+                defaults['data_dir'] = str(home)
+                update_storage_state('后台已停止，可迁移')
         except Exception as exc:
             raw = str(exc)
             label = next((name for key, name in (
@@ -1334,25 +1430,37 @@ def gui():
                 ('数据目录不可用', '数据目录不可用'),
                 ('数据目录已变更', '数据目录已变更'),
                 ('原数据库不可用', '原数据库不可用'),
-                ('请先停止后台', '请先停止后台'),
+                ('数据目录正被占用', '数据目录正被占用'),
+                ('空间不足', '磁盘空间不足'),
+                ('没有可释放', '没有可释放的主库空间'),
                 ('文件复制校验失败', '复制校验失败'),
                 ('数据库完整性校验失败', '数据库完整性校验失败'),
                 ('附件缺失或校验失败', '附件校验失败'),
                 ('链接或重解析点', '数据含链接或重解析点'),
             ) if key in raw), type(exc).__name__)
-            record('设置', action+'失败 · ' + label, 'ERROR')
+            if label != '数据目录正被占用':
+                record('设置', action+'失败 · ' + label, 'ERROR')
             msg.set(action+'失败，仍使用原目录。')
-            messagebox.showerror(action+'失败', f'仍使用原目录。\n{raw}', parent=root)
-        else:
-            record('设置', '数据已校验并切换，原目录保留')
-            if trim:
-                size = (home/'queue.db').stat().st_size
-                record('设置', '清理主库完成')
-                msg.set(f'主库 {previous_size/1048576:.2f} → {size/1048576:.2f} MiB，原目录保留。请点「启动」并重新打开控制台。')
+            if isinstance(exc, PermissionError):
+                reason = '无法访问文件，请检查目录权限并关闭占用文件的程序。'
+            elif getattr(exc, 'errno', None) == 28 or getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                reason = '磁盘空间不足，请先腾出空间。'
+            elif isinstance(exc, ValueError) and not any(x in raw for x in ('settings.json', 'data_dir', '%APPDATA%')):
+                reason = raw
+            elif isinstance(exc, sqlite3.Error):
+                reason = '无法读写主库，请检查文件是否被占用或损坏。'
             else:
-                msg.set('已迁移，原目录保留。请重新打开控制台。')
-            if old:
-                audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
+                reason = '请检查数据目录、磁盘空间和文件访问权限。'
+            return '仍使用原目录。\n' + reason
+        else:
+            if trim:
+                record('设置', '清理主库完成')
+                msg.set(f'主库 {previous_size/1048576:.2f} → {size/1048576:.2f} MiB')
+            else:
+                record('设置', '数据已校验并切换，原目录保留')
+                msg.set('已切换到新位置，原目录保留。请重新打开控制台查看。')
+                if old:
+                    audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
             snapshot()
         finally:
             console_requests = Queue()
@@ -1369,8 +1477,10 @@ def gui():
     trim_button = ttk.Button(tools, text='清理主库', command=lambda: choose_storage(True))
     for button in (migrate, trim_button):
         button.pack(side='left', padx=(0, 8))
-        inputs.append((button, 'normal'))
-    ttk.Label(tools, text='主库满：停止后选空目录，精简已投递问答，原目录保留。').pack(side='left')
+    ttk.Label(data_page, justify='left', text=(
+        '主库达到上限时点「清理主库」即可，程序会在当前数据目录内自动完成清理，位置不变。\n'
+        '已投递普通问答清除正文，保留编号和会话关联；附件和未完成任务保留。'
+    )).pack(anchor='w')
 
     about = ttk.Frame(tabs, padding=(20, 8))
     tabs.add(about, text='关于')
@@ -1608,7 +1718,7 @@ def gui():
 
     def begin_check(c, pw, mode, targets=()):
         nonlocal busy, job_seq, diag_lock
-        if closing_app or lane_jobs(lane_of[mode]):
+        if storage_action or closing_app or lane_jobs(lane_of[mode]):
             return None
         if not jobs:
             handle = lock_open()
@@ -2192,8 +2302,31 @@ def gui():
         win.deiconify()
         win.grab_set()
 
+    def start_worker():
+        nonlocal child, launched, failure
+        with lock() as free:
+            if not free:
+                raise ValueError("后台已运行")
+            stop.unlink(missing_ok=True)
+        record("后台", "请求启动 · 正在检查连接，不发测试信")
+        snapshot()
+        windowless = Path(sys.executable).with_name('pythonw.exe')
+        child = subprocess.Popen(
+            [
+                str(windowless if windowless.is_file() else sys.executable),
+                "-B",
+                str(Path(__file__).resolve()),
+                "worker",
+            ],
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        launched = time.monotonic()
+        failure = ""
+        sync()
+
     def action(cmd):
-        nonlocal busy, child, launched, failure
+        if storage_action:
+            return
         record('面板','执行 · '+cmd)
         if private or closing_app:
             return
@@ -2236,27 +2369,9 @@ def gui():
                 open_diagnostics(c)
                 return
             pw = credential(c['account'])
-            with lock() as free:
-                if not free:
-                    raise ValueError("后台已运行")
-                stop.unlink(missing_ok=True)
             if cmd != "启动":
                 raise ValueError("未知操作")
-            record("后台", "请求启动 · 正在检查连接，不发测试信")
-            snapshot()
-            windowless = Path(sys.executable).with_name('pythonw.exe')
-            child = subprocess.Popen(
-                [
-                    str(windowless if windowless.is_file() else sys.executable),
-                    "-B",
-                    str(Path(__file__).resolve()),
-                    "worker",
-                ],
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            launched = time.monotonic()
-            failure = ""
-            sync()
+            start_worker()
             msg.set("正在检查连接，首次收信成功后显示运行中。")
         except ValueError as e:
             record(
@@ -2308,7 +2423,7 @@ def gui():
     def confirm_retry(event=None):
         from contextlib import closing
         from tkinter import simpledialog
-        if private or closing_app or busy or root.grab_current() is not None:
+        if private or closing_app or busy or storage_action or root.grab_current() is not None:
             return
         record('重投','打开重投确认')
         n = simpledialog.askinteger('确认重投', '请输入控制台「异常件」中可重投任务的任务编号（不含 #）',
@@ -2372,7 +2487,9 @@ def gui():
 
     def request_exit():
         record('面板','请求退出并停止后台')
-        if not closing_app:
+        if storage_action:
+            msg.set('正在'+storage_action+'，请完成后再退出。')
+        elif not closing_app:
             finish()
 
     def hide():
@@ -2528,13 +2645,32 @@ def gui():
             raw = failure
         stopping = stop.exists() and (starting or active)
         label = start_label(active,starting,stopping,raw)
-        locked = active or starting or busy or closing_app
-        if active or starting:
-            update_storage_state('后台未停止，不可迁移')
-        elif locked:
-            update_storage_state('正在关闭，不可迁移' if closing_app else '诊断中，不可迁移')
+        locked = active or starting or busy or closing_app or bool(storage_action)
+        live = None
+        if defaults.get('account') and (active or root.state() not in ('withdrawn','iconic') or last_log is None):
+            import scheduler
+            try:
+                live = scheduler.status(home, defaults)
+            except (sqlite3.Error, ValueError, KeyError, OSError):
+                pass
+        if storage_action:
+            reason = '正在'+storage_action
+        elif closing_app or busy:
+            reason = '正在关闭' if closing_app else '正在诊断'
+        elif stopping or label == '启动中':
+            reason = '后台正在停止' if stopping else '后台正在启动'
+        elif active and child is None:
+            reason = '数据目录正被其他进程占用'
+        elif active and live is None:
+            reason = '暂时无法读取任务状态'
+        elif active and live and live['running']:
+            reason = '后台正在执行任务，完成后再试'
         else:
-            update_storage_state('后台已停止，可迁移')
+            reason = ''
+        for button in (migrate, trim_button):
+            button.state(['disabled'] if reason else ['!disabled'])
+        update_storage_state(reason+'，不可迁移或清理' if reason else
+                             '可迁移或清理，程序会自动停止并恢复后台' if active else '后台已停止，可迁移或清理')
         for widget,normal_state in inputs:
             target = 'disabled' if locked else normal_state
             if str(widget.cget('state')) != target:
@@ -2545,7 +2681,7 @@ def gui():
             enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
             if key=='安全中心':
                 enabled = not closing_app and not busy
-            button.state(['!disabled'] if enabled else ['disabled'])
+            button.state(['!disabled'] if enabled and not storage_action else ['disabled'])
         buttons['启动'].configure(text=label)
         bad = '失败' in raw or '暂停' in raw or '异常' in raw
         title = '正在检查' if busy else ('未运行' if label=='启动' else '启动失败' if label=='重新启动' else label)
@@ -2565,7 +2701,7 @@ def gui():
         if paused and active and not stopping and not busy:
             guidance = []
             if '容量阈值' in raw:
-                guidance.append('主库满：停止后点「数据存储 → 清理主库」，不要删除 queue.db')
+                guidance.append('主库满：点「数据存储 → 清理主库」，不要删除 queue.db')
             if '可用空间' in raw:
                 guidance.append('数据盘可用空间低于 256 MiB，请先腾出空间')
             if guidance:
@@ -2576,17 +2712,14 @@ def gui():
             msg.set('收信异常，后台会自动重试。可停止后修改设置。')
         note.configure(foreground='#b91c1c' if any(k in msg.get() for k in ('失败','未完成','异常','暂停')) else MUTED)
 
+        return live
+
     def refresh():
         try:
-            sync()
+            live = sync()
             if root.state() not in ('withdrawn','iconic') or last_log is None:
                 update_log()
                 size = (home/'queue.db').stat().st_size if (home/'queue.db').exists() else 0
-                import scheduler
-                try:
-                    live = scheduler.status(home, defaults) if defaults.get('account') else None
-                except (sqlite3.Error, ValueError, KeyError):
-                    live = None
                 counts = f"运行 {live['running']}/{live['limit']} · 排队 {live['queued']} · " if live else ''
                 usage.set(counts + f'队列与历史库 {size/1048576:.2f} / {audit.DB_LIMIT//1048576} MiB（满后暂停收信）')
         except OSError as exc:
