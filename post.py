@@ -145,6 +145,8 @@ def validate(c):
         raise ValueError('进度提醒：请选择关闭、5分钟或5和30分钟')
     if c.get('cross_mail', '否') not in ('是', '否'):
         raise ValueError('跨邮箱续接：请选择是或否')
+    if c.get('autostart', '否') not in ('是', '否'):
+        raise ValueError('开机自启动：请选择是或否')
     if c.get("encrypt_reply", "否") not in ("是", "否", "仅附件"):
         raise ValueError("回信加密：请选择否、仅附件或是")
     rate = c.get("rate_limit_pm", RATE_PM)

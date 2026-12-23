@@ -19,6 +19,94 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
+VERSION = '2.5.0'
+RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
+AUTOSTART_VALUE = 'CodePost'
+
+
+def markdown_plain(text):
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+    text = re.sub(r'`([^`]*)`', r'\1', text)
+    return text.replace('**', '')
+
+
+def parse_changelog(content):
+    releases = []
+    current = group = None
+    for raw in content.splitlines():
+        line = raw.strip()
+        if line.startswith('## '):
+            match = re.match(r'##\s+\[([^]]+)\](?:\s+-\s+(.+))?$', line)
+            if not match:
+                current = group = None
+                continue
+            current = {'version': match.group(1), 'date': (match.group(2) or '').strip(), 'groups': []}
+            releases.append(current)
+            group = None
+        elif line.startswith('### ') and current is not None:
+            group = {'title': line[4:].strip(), 'items': []}
+            current['groups'].append(group)
+        elif line.startswith(('- ', '* ')) and group is not None:
+            group['items'].append(line[2:].strip())
+        elif line and group is not None and group['items']:
+            group['items'][-1] += ' ' + line
+    return releases
+
+
+def changelog_releases():
+    content = Path(__file__).with_name('CHANGELOG.md').read_text(encoding='utf8')
+    return parse_changelog(content)
+
+
+def startup_command():
+    exe = Path(sys.executable)
+    windowless = exe.with_name('pythonw.exe')
+    if os.name == 'nt' and windowless.is_file():
+        exe = windowless
+    launcher = Path(__file__).resolve().with_name('CodePost.pyw')
+    return subprocess.list2cmdline([str(exe), str(launcher), '--autostart'])
+
+
+def autostart_info(*, platform=None, registry=None, command=None):
+    platform = os.name if platform is None else platform
+    if platform != 'nt':
+        return 'unsupported', ''
+    reg = registry or __import__('winreg')
+    expected = startup_command() if command is None else command
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = reg.QueryValueEx(key, AUTOSTART_VALUE)
+    except FileNotFoundError:
+        return 'missing', ''
+    except OSError:
+        return 'error', ''
+    if not value:
+        return 'missing', ''
+    if value == expected:
+        return 'active', ''
+    return 'stale', ''
+
+
+def set_autostart(enabled, *, platform=None, registry=None):
+    platform = os.name if platform is None else platform
+    if platform != 'nt':
+        if enabled:
+            raise ValueError('开机自启动仅支持 Windows')
+        return False
+    reg = registry or __import__('winreg')
+    if enabled:
+        with reg.CreateKey(reg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            reg.SetValueEx(key, AUTOSTART_VALUE, 0, reg.REG_SZ, startup_command())
+        return True
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            reg.DeleteValue(key, AUTOSTART_VALUE)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) != 2:
+            raise
+    return False
 
 def profile_folder():
     override = os.environ.get("CODEPOST_PROFILE_DIR")
@@ -117,7 +205,7 @@ def snapshot():
         return False
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice data_dir".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice autostart data_dir".split()
 
 
 NOTICE_MODES = ('关闭', '5分钟', '5和30分钟')
@@ -141,6 +229,7 @@ def load(path):
     c.setdefault('concurrency','3')
     c.setdefault('timeout_minutes','60')
     c.setdefault('progress_notice','关闭')
+    c.setdefault('autostart','否')
     c.setdefault("poll_seconds",30)
     c.setdefault("mail_limit_mb",20)
     c.setdefault("guard_words","")
@@ -548,11 +637,6 @@ def gui():
         widget.bind('<KeyPress>', lambda e: changed(e) if e.char and e.char.isprintable() else None, add='+')
         widget.bind('<FocusOut>', lambda e: setattr(widget,'editing',False), add='+')
         widget.bind('<<ComboboxSelected>>',lambda e:record('面板','选择 · '+label), add='+')
-    def tab_change(event):
-        tab = event.widget
-        if tab.select():
-            record('面板','切换页签 · '+tab.tab(tab.select(),'text'))
-    root.bind_all('<<NotebookTabChanged>>',tab_change,add='+')
     root.bind_all('<<Copy>>',lambda e:record('面板','复制所选内容'),add='+')
     tray = Tray(icon)
     if tray.secondary:
@@ -609,7 +693,7 @@ def gui():
     style.configure('TEntry',fieldbackground='#ffffff',bordercolor='#c8d6e4',padding=4)
     for kind in ('TLabel','TEntry','TButton','TCombobox','TLabelframe.Label'):
         style.configure(kind,font=normal)
-    style.configure('Header.TButton', padding=(6,2), font=(face,9), foreground='#3f5c73', background='#ffffff', bordercolor='#c8d6e4')
+    style.configure('Header.TButton', padding=(10,4), font=(face,10 if os.name=='nt' else 12), foreground='#3f5c73', background='#ffffff', bordercolor='#c8d6e4')
     style.map('Header.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     logo = tk.PhotoImage(file=str(icon.with_suffix('.png')))
     if os.name=='nt':
@@ -617,11 +701,11 @@ def gui():
         root.iconbitmap(str(icon))
     else:
         root.iconphoto(True,logo)
-    root.title("CodePost 飞笺    2.4.2")
+    root.title("CodePost 飞笺")
     closing_app = False
     child = None
     root.resizable(True, True)
-    base = ttk.Frame(root, padding=16)
+    base = ttk.Frame(root, padding=12)
     base.pack(fill="both", expand=True)
     cfg = home / "settings.json"
     stop = home / "stop"
@@ -774,106 +858,147 @@ def gui():
     resume = ttk.Button(shield, text='恢复显示', command=toggle_privacy)
     resume.pack()
     root.bind_all('<Control-Shift-P>', toggle_privacy, add='+')
+    buttons = {}
     header = ttk.Frame(base)
     header.pack(fill='x')
     ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
     ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
+    footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#345f76',
+                         font=(face,11 if os.name=='nt' else 14,'bold'))
+    footnote.pack(side='left',padx=(14,0))
     def changelog():
         from tkinter.scrolledtext import ScrolledText
         try:
-            content = (Path(__file__).with_name('CHANGELOG.md')).read_text(encoding='utf8')
+            releases = changelog_releases()
         except OSError:
             record('面板','更新日志读取失败','WARN')
             messagebox.showwarning('更新日志','无法读取 CHANGELOG.md，请检查安装目录。',parent=root)
             return
+        past = releases[1:]
+        if not past:
+            messagebox.showinfo('往期版本更新日志','当前没有更早的版本记录。',parent=root)
+            return
         win = tk.Toplevel(root)
         win.withdraw()
         win.transient(root)
-        win.title('飞笺 · 更新日志')
+        win.title('飞笺 · 往期版本更新日志')
         win.configure(background='#ffffff')
-        view = ScrolledText(win, wrap='word', width=78, height=26, padx=22, pady=16,
-                            spacing3=0, font=normal, background='#ffffff',
-                            relief='flat', highlightthickness=0, bd=0)
-        view.pack(fill='both', expand=True)
-        view.tag_configure('title', font=(face,15,'bold'), foreground='#086e82', spacing3=8)
-        view.tag_configure('heading', font=(face,13,'bold'), foreground='#086e82', spacing1=16, spacing3=6)
-        view.tag_configure('subheading', font=(face,11,'bold'), foreground='#14324b', spacing1=8, spacing3=4)
-        view.tag_configure('intro', foreground='#4a6278', spacing3=4, lmargin1=4, lmargin2=4)
-        view.tag_configure('body', spacing3=4, lmargin1=4, lmargin2=4)
-        view.tag_configure('item', spacing3=5, lmargin1=20, lmargin2=34)
-
-        def markdown_plain(text):
-            text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
-            text = re.sub(r'`([^`]*)`', r'\1', text)
-            return text.replace('**', '')
-
-        first = True
-        for raw in content.splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith('### '):
-                tag, text = 'subheading', markdown_plain(line[4:])
-            elif line.startswith('## '):
-                tag, text = 'heading', markdown_plain(line[3:])
-            elif line.startswith('# '):
-                tag, text = 'title', markdown_plain(line[2:])
-            elif line.startswith(('- ', '* ')):
-                tag, text = 'item', '•  ' + markdown_plain(line[2:])
-            elif re.match(r'^\d+[.)]\s+', line):
-                tag, text = 'item', markdown_plain(line)
-            elif line.startswith('> '):
-                tag, text = 'intro', markdown_plain(line[2:])
-            else:
-                tag, text = ('intro' if first and not content.startswith('# ') else 'body'), markdown_plain(line)
-            if not first:
-                view.insert('end', '\n', tag)
-            view.insert('end', text, tag)
-            first = False
-        view.configure(state='disabled')
+        outer = ttk.Frame(win,padding=14)
+        outer.pack(fill='both',expand=True)
+        ttk.Label(outer,text='往期版本更新日志',font=(face,14,'bold'),foreground='#086e82').pack(anchor='w',pady=(0,10))
+        body = ttk.Frame(outer)
+        body.pack(fill='both',expand=True)
+        left = ttk.Frame(body,padding=(5,5,0,5))
+        left.pack(side='left',fill='y',padx=(0,10))
+        versions = tk.Listbox(left,width=18,height=17,font=normal,exportselection=False,
+                              relief='flat',highlightthickness=1,highlightbackground='#c8d6e4',
+                              background='#f4f8fb',foreground='#315674',activestyle='none')
+        versions.pack(fill='both',expand=True)
+        for release in past:
+            versions.insert('end', release['version'] + ('  ' + release['date'] if release['date'] else ''))
+        view = ScrolledText(body,wrap='word',width=68,height=21,padx=16,pady=12,
+                            spacing3=0,font=normal,background='#ffffff',foreground='#14324b',
+                            relief='flat',highlightthickness=1,highlightbackground='#d7e3ed',bd=0)
+        view.pack(side='left',fill='both',expand=True)
+        view.tag_configure('title',font=(face,13,'bold'),foreground='#086e82',spacing3=8)
+        view.tag_configure('heading',font=(face,14,'bold'),foreground='#086e82',spacing3=8)
+        view.tag_configure('subheading',font=(face,11,'bold'),foreground='#14324b',spacing1=10,spacing3=4)
+        view.tag_configure('body',spacing3=4,lmargin1=4,lmargin2=4)
+        view.tag_configure('item',spacing3=5,lmargin1=20,lmargin2=34)
+        def render_release(release):
+            view.configure(state='normal')
+            view.delete('1.0','end')
+            view.insert('end', release['version'] + (' · ' + release['date'] if release['date'] else ''), 'heading')
+            for group in release['groups']:
+                view.insert('end','\n' + markdown_plain(group['title']),'subheading')
+                for item in group['items']:
+                    view.insert('end','\n•  ' + markdown_plain(item),'item')
+            view.configure(state='disabled')
+            view.see('1.0')
+        def select_version(event=None):
+            chosen = versions.curselection()
+            index = chosen[0] if chosen else 0
+            render_release(past[index])
+        versions.bind('<<ListboxSelect>>',select_version)
+        versions.selection_set(0)
+        select_version()
+        footer = ttk.Frame(outer)
+        footer.pack(fill='x',pady=(10,0))
+        ttk.Label(footer,text='左侧选择版本，右侧查看对应更新记录',foreground='#6a8299').pack(side='left')
+        ttk.Button(footer,text='关闭',command=win.destroy).pack(side='right')
         win.bind('<Escape>', lambda e: win.destroy())
         win.update_idletasks()
-        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
-        max_height = max(360, root.winfo_screenheight() - 160)
-        height = min(height, max_height)
+        width = min(max(win.winfo_reqwidth(), 700), max(420, root.winfo_screenwidth()-80))
+        height = min(max(win.winfo_reqheight(), 360), max(320, root.winfo_screenheight()-120))
         x = root.winfo_rootx() + (root.winfo_width() - width) // 2
         y = root.winfo_rooty() + (root.winfo_height() - height) // 2
         win.geometry(f'{width}x{height}+{max(0,x)}+{max(0,y)}')
         win.deiconify()
-        view.see('1.0')
-        win.focus_set()
-        record('面板','查看更新日志')
-        win.bind('<Destroy>',lambda e: record('面板','关闭更新日志') if e.widget is win else None)
-    tools = ttk.Frame(header)
-    tools.pack(side='right')
-    ttk.Button(tools,text='更新日志',command=changelog,style='Header.TButton').pack(side='left',padx=(0,4))
-    ttk.Button(tools,text='隐私模式',command=toggle_privacy,style='Header.TButton').pack(side='left')
-    ttk.Label(header,text='  2.4.2',foreground='#597489').pack(side='left')
-    footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#32637c',
-                         font=(face,11))
-    footnote.pack(side='left',padx=(14,0))
+        versions.focus_set()
+        record('面板','查看往期版本更新日志')
+        win.bind('<Destroy>',lambda e: record('面板','关闭往期版本更新日志') if e.widget is win else None)
+    header_tools = ttk.Frame(header)
+    header_tools.pack(side='right')
+    for key,label,cmd in [('控制台','控制台','管理平台'),('安全中心','安全中心','安全中心'),('诊断中心','诊断中心','诊断中心')]:
+        button = buttons[key] = ttk.Button(header_tools,text=label,command=lambda k=cmd:action(k),style='Header.TButton')
+        button.pack(side='left',padx=(0,5))
+    ttk.Separator(header_tools,orient='vertical').pack(side='left',fill='y',padx=(3,7),pady=4)
+    buttons['隐私模式'] = ttk.Button(header_tools,text='隐私模式',command=toggle_privacy,style='Header.TButton')
+    buttons['隐私模式'].pack(side='left')
     band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
-    band.pack(fill='x',pady=(10,10))
+    band.pack(fill='x',pady=(6,6))
     light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
     light.pack(side='left')
     detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background='#e1edf6',fg='#153954',wraplength=620)
     detail.pack(side='left',fill='x',expand=True,padx=10)
     controls = tk.Frame(band,bg='#e1edf6')
     controls.pack(side='right',before=detail)
-    tabs = ttk.Notebook(base)
-    # Clam supplies a selected-state padding map which overrides configure().
-    style.configure('TNotebook',tabmargins=(0,'2p',0,0))
-    style.configure('TNotebook.Tab',padding=(16,'5p',16,'5p'),foreground='#486176',background='#e2eaf1')
-    style.map('TNotebook.Tab',foreground=[('selected','#075d70')],
-              background=[('selected','#ffffff'),('active','#d4e7ef')],
-              font=[('selected',(face,normal[1],'bold'))],
-              expand=[('selected',(0,'2p',0,0))],
-              padding=[('selected',(16,'4p',16,'6p'))])
-    tabs.pack(fill='x')
+    style.configure('Side.TFrame',background='#f2f7fa')
+    style.configure('Nav.TButton',anchor='w',padding=(12,9),background='#f2f7fa',foreground='#48687f',bordercolor='#f2f7fa',lightcolor='#f2f7fa',darkcolor='#f2f7fa')
+    style.map('Nav.TButton',background=[('active','#edf5f9')],foreground=[('active','#075d70')])
+    style.configure('NavActive.TButton',anchor='w',padding=(12,9),background='#d7ebf0',foreground='#075d70',bordercolor='#d7ebf0',lightcolor='#d7ebf0',darkcolor='#d7ebf0',font=(face,normal[1],'bold'))
+    style.map('NavActive.TButton',background=[('active','#d7ebf0')],foreground=[('active','#075d70')])
+    style.layout('SideNav.TNotebook',[('Notebook.client',{'sticky':'nswe'})])
+    style.layout('SideNav.TNotebook.Tab',[])
+    settings_box = ttk.Frame(base)
+    settings_box.pack(fill='both', expand=True)
+    sidebar = ttk.Frame(settings_box,style='Side.TFrame',padding=(0,6,10,6))
+    sidebar.pack(side='left',fill='y')
+    tabs = ttk.Notebook(settings_box,style='SideNav.TNotebook')
+    tabs.pack(side='left',fill='both',expand=True)
+    nav_buttons = {}
+    page_frames = {}
+    def show_page(key):
+        frame = page_frames.get(key)
+        if frame is not None:
+            tabs.select(frame)
+            sync_nav()
+    nav_top = ttk.Frame(sidebar,style='Side.TFrame')
+    nav_top.pack(side='top',fill='x')
+    for key,label in [('mail','邮箱与授权'),('srv','服务器与 OpenCode'),('general','常规与启动'),('data','数据存储')]:
+        button = nav_buttons[key] = ttk.Button(nav_top,text=label,style='Nav.TButton',command=lambda k=key:show_page(k))
+        button.pack(fill='x',pady=(0,2))
+    nav_bottom = ttk.Frame(sidebar,style='Side.TFrame')
+    nav_bottom.pack(side='bottom',fill='x',pady=(10,0))
+    ttk.Separator(nav_bottom,orient='horizontal').pack(fill='x',pady=(0,6))
+    nav_buttons['about'] = ttk.Button(nav_bottom,text='关于',style='Nav.TButton',command=lambda:show_page('about'))
+    nav_buttons['about'].pack(fill='x')
+    def sync_nav():
+        current = str(tabs.select())
+        for key,button in nav_buttons.items():
+            button.configure(style='NavActive.TButton' if str(page_frames[key]) == current else 'Nav.TButton')
+    def tab_change_nav(event=None):
+        if event is not None:
+            tab = event.widget
+            if tab.select():
+                record('面板','切换页签 · '+tab.tab(tab.select(),'text'))
+        sync_nav()
+    root.bind_all('<<NotebookTabChanged>>',tab_change_nav,add='+')
     bar = ttk.Frame(base)
-    bar.pack(fill='x', pady=(10, 6))
+    bar.pack(fill='x', pady=(6, 4))
     main = ttk.Frame(tabs,padding=9)
     tabs.add(main,text='邮箱与授权')
+    page_frames['mail'] = main
     main.columnconfigure(1,weight=1);main.columnconfigure(3,weight=1)
     field(main, 0, 0, "account", "邮箱账号")
     password = field(main, 0, 2, "password", "邮箱密码")
@@ -913,12 +1038,9 @@ def gui():
     users.insert("1.0", "\n".join(defaults.get("allow", [])))
     observe_edit(users,'允许通信的邮箱')
     inputs.append((users,'normal'))
-    field(main, 3, 0, 'progress_notice', '进度提醒')
-    ttk.Label(main, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。').grid(row=3,column=2,columnspan=2)
-
     ttk.Label(main, foreground='#315674',
               text=r'从历史版本加载：选旧版安装目录（含 CodePost.pyw 和 data\settings.json），或含 settings.json 的用户配置目录。'
-              ).grid(row=4, column=0, columnspan=4, sticky='w', padx=5)
+              ).grid(row=3, column=0, columnspan=4, sticky='w', padx=5)
 
     def fill(c):
         nonlocal saved_for
@@ -940,9 +1062,11 @@ def gui():
             except (AttributeError, ValueError, OSError):
                 pass
         display_mask()
+        refresh_autostart_state()
 
     srv = ttk.Frame(tabs,padding=(9, 4))
     tabs.add(srv,text='服务器与 OpenCode')
+    page_frames['srv'] = srv
     srv.columnconfigure(1, weight=1)
 
     def server_hint(row, text):
@@ -984,8 +1108,50 @@ def gui():
         if isinstance(btn,ttk.Button):
             inputs.append((btn,'normal'))
 
+    general = ttk.Frame(tabs, padding=(16, 8))
+    tabs.add(general, text='常规与启动')
+    page_frames['general'] = general
+    ttk.Label(general, text='常规与启动', font=(face,14,'bold'), foreground='#14324b').pack(anchor='w')
+    ttk.Label(general, text='应用启动与通知偏好', foreground='#6a8299').pack(anchor='w', pady=(2,12))
+    auto_box = ttk.LabelFrame(general, text='启动', padding=8)
+    auto_box.pack(fill='x', pady=(0,8))
+    v['autostart'] = tk.StringVar(value=defaults.get('autostart','否'))
+    autostart_state = tk.StringVar()
+    def refresh_autostart_state():
+        if os.name != 'nt':
+            autostart_state.set('仅 Windows 支持开机自启动；当前平台不写入启动项。')
+            return
+        state_value, _ = autostart_info()
+        enabled = v['autostart'].get() == '是'
+        if state_value == 'error':
+            autostart_state.set('仅当前 Windows 用户 · 无法读取启动项，请核对用户权限。')
+        elif enabled and state_value == 'active':
+            autostart_state.set('仅当前 Windows 用户，无需管理员权限 · 已启用，登录后自动启动并最小化到托盘')
+        elif enabled:
+            autostart_state.set('仅当前 Windows 用户，无需管理员权限 · 启动项路径已失效或缺失，保存设置即可修复')
+        elif state_value in ('active','stale'):
+            autostart_state.set('仅当前 Windows 用户，无需管理员权限 · 当前用户仍有启动项，取消勾选并保存可移除')
+        else:
+            autostart_state.set('仅当前 Windows 用户，无需管理员权限 · 默认关闭，勾选并保存后生效')
+    auto_check = ttk.Checkbutton(auto_box, text='登录 Windows 后自动启动飞笺', variable=v['autostart'],
+                                 onvalue='是', offvalue='否',
+                                 command=lambda: (record('面板','选择 · 开机自启动'), refresh_autostart_state()))
+    auto_check.pack(anchor='w')
+    ttk.Label(auto_box, text='默认不勾选。勾选并保存后生效；登录后最小化到托盘，并开始后台收发。', foreground='#4c687e').pack(anchor='w', padx=24, pady=(4,0))
+    ttk.Label(auto_box, textvariable=autostart_state, foreground='#426079', wraplength=620, justify='left').pack(anchor='w', padx=24, pady=(4,0))
+    if os.name != 'nt':
+        auto_check.state(['disabled'])
+    else:
+        inputs.append((auto_check, 'normal'))
+    refresh_autostart_state()
+    notice_box = ttk.LabelFrame(general, text='提醒', padding=8)
+    notice_box.pack(fill='x')
+    field(notice_box, 0, 0, 'progress_notice', '进度提醒')
+    ttk.Label(notice_box, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。', foreground='#4c687e').grid(row=0,column=2,sticky='w',padx=(10,0))
+
     data_page = ttk.Frame(tabs, padding=12)
     tabs.add(data_page, text='数据存储')
+    page_frames['data'] = data_page
     location = tk.StringVar(value=str(home))
     storage_state = tk.StringVar()
     ttk.Label(data_page, textvariable=storage_state, foreground='#075963').pack(anchor='w')
@@ -1072,6 +1238,61 @@ def gui():
         button.pack(side='left', padx=(0, 8))
         inputs.append((button, 'normal'))
     ttk.Label(tools, text='主库满：停止后选空目录，精简已投递问答，原目录保留。').pack(side='left')
+
+    about = ttk.Frame(tabs, padding=(18, 6))
+    tabs.add(about, text='关于')
+    page_frames['about'] = about
+    about_head = ttk.Frame(about)
+    about_head.pack(fill='x', pady=(0,6))
+    ttk.Label(about_head, text='关于', font=(face,14,'bold'), foreground='#14324b').pack(side='left')
+    ttk.Label(about_head, text='版本与更新记录', foreground='#6a8299').pack(side='left', padx=(12,0))
+    log_panel = tk.Frame(about, bg='#ffffff', highlightbackground='#d7e3ed', highlightthickness=1, padx=14, pady=10)
+    log_panel.pack(fill='x')
+    try:
+        releases = changelog_releases()
+    except OSError:
+        releases = []
+        record('面板','关于页更新日志读取失败','WARN')
+    if releases:
+        current_release = releases[0]
+        row = tk.Frame(log_panel, bg='#ffffff')
+        row.pack(fill='x', pady=(0,5))
+        tk.Label(row, text=current_release['version'], bg='#ffffff', fg='#14324b',
+                 font=(face,13,'bold')).pack(side='left')
+        if current_release.get('date'):
+            tk.Label(row, text=current_release['date'], bg='#ffffff', fg='#7b90a2',
+                     font=(face,10)).pack(side='left', padx=(10,0))
+        tk.Label(row, text='当前版本', bg='#e6f3f5', fg='#075d70',
+                 font=(face,9,'bold'), padx=7, pady=2).pack(side='right')
+        from tkinter.scrolledtext import ScrolledText
+        about_row = tk.Frame(log_panel, bg='#ffffff')
+        about_row.pack(fill='x')
+        about_log = tk.Text(about_row, wrap='word', width=80, height=10, padx=1, pady=1,
+                           spacing3=0, font=(face,10), background='#ffffff', foreground='#3e596f',
+                           relief='flat', highlightthickness=0, bd=0)
+        about_scroll = ttk.Scrollbar(about_row, orient='vertical', command=about_log.yview)
+        about_log.configure(yscrollcommand=about_scroll.set)
+        about_log.pack(side='left', fill='both', expand=True)
+        about_scroll.pack(side='right', fill='y')
+        about_log.tag_configure('subheading', font=(face,10,'bold'), foreground='#18465e', spacing1=4, spacing3=1)
+        about_log.tag_configure('item', spacing3=2, lmargin1=8, lmargin2=20)
+        for group in current_release['groups']:
+            if about_log.index('end-1c') != '1.0':
+                about_log.insert('end', '\n', 'item')
+            about_log.insert('end', '● ' + markdown_plain(group['title']), 'subheading')
+            for item in group['items']:
+                about_log.insert('end', '\n•  ' + markdown_plain(item), 'item')
+        about_log.configure(state='disabled')
+        about_log.log_view = 'about_changelog'
+    else:
+        tk.Label(log_panel, text='无法读取 CHANGELOG.md，请检查安装目录。', bg='#ffffff', fg='#6a8299', font=normal).pack(anchor='w')
+    log_footer = ttk.Frame(about)
+    log_footer.pack(fill='x', pady=(6,0))
+    ttk.Label(log_footer, text='显示当前版本更新内容', foreground='#7a90a2').pack(side='left')
+    more_logs = ttk.Button(log_footer, text='更多往期版本', style='Link.TButton', command=changelog)
+    more_logs.pack(side='right')
+    if len(releases) <= 1:
+        more_logs.state(['disabled'])
 
     def form():
         c = {k: x.get().strip() for k, x in v.items() if k in fields}
@@ -1547,20 +1768,41 @@ def gui():
                 old = load(cfg) if cfg.exists() else {}
             except (ValueError, TypeError, KeyError):
                 old = {}
-            save(cfg, c)
-            defaults.update(c)
-            audit.settings(
-                home,
-                old,
-                c,
-                bool(v["password"].get()),
-                False,
-            )
+            registry_old = old.get('autostart', '否')
+            new_autostart = c.get('autostart', '否')
+            registry_changed = False
+            needs_registry = (new_autostart == '是' or registry_old != new_autostart
+                              or (os.name == 'nt' and autostart_info()[0] in ('active', 'stale')))
+            if os.name == 'nt' and needs_registry:
+                try:
+                    set_autostart(new_autostart == '是')
+                    registry_changed = True
+                except (OSError, ImportError, ValueError) as exc:
+                    record('设置', '更新开机启动项失败 · ' + p.reason(exc), 'WARN')
+                    raise ValueError('无法更新 Windows 开机启动项，请核对当前用户权限') from exc
             try:
-                save_profile(c)
-            except OSError:
-                record("设置", "上次配置保存失败，请检查用户配置目录权限", "WARN")
+                save(cfg, c)
+                defaults.update(c)
+                audit.settings(
+                    home,
+                    old,
+                    c,
+                    bool(v["password"].get()),
+                    False,
+                )
+                try:
+                    save_profile(c)
+                except OSError:
+                    record("设置", "上次配置保存失败，请检查用户配置目录权限", "WARN")
+            except Exception:
+                if registry_changed:
+                    try:
+                        set_autostart(registry_old == '是')
+                    except (OSError, ImportError, ValueError):
+                        pass
+                raise
         saved()
+        refresh_autostart_state()
         if snapshot():
             msg.set("已保存 · " + summary)
         else:
@@ -1902,7 +2144,10 @@ def gui():
     failure = ''
     def focus_error(text):
         server = any(k in text.lower() for k in ('imap','smtp','opencode','目录','路径','端口','服务器','收信间隔','附件上限'))
-        tabs.select(srv if server else main)
+        if '自启动' in text or '进度提醒' in text:
+            show_page('general')
+        else:
+            show_page('srv' if server else 'mail')
         for key, label in [('poll_seconds','收信间隔'),('mail_limit_mb','附件上限'),('account','邮箱账号'),('password','密码'),('key','主题标记'),('workspace','目录'),('opencode_path','程序路径'),('imap_port','imap 端口'),('smtp_port','smtp 端口'),('imap','imap'),('smtp','smtp')]:
             if label in text.lower():
                 for widget,_ in inputs:
@@ -1915,19 +2160,17 @@ def gui():
     style.configure('Link.TButton', padding=(3,0), borderwidth=0, background='#f1f5f9', foreground='#0b5ec2')
     style.map('Link.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
     style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
-    buttons = {}
-    console_button = ttk.Button(bar, text='控制台', width=0, command=lambda: action('管理平台'))
-    for key,label in [('诊断中心','诊断中心'), ('安全中心','安全中心'), ('保存','保存设置'), ('历史','从历史版本加载')]:
+    console_button = buttons['控制台']
+    for key,label in [('保存','保存设置'), ('历史','从历史版本加载')]:
         button = buttons[key] = ttk.Button(bar, text=label, width=0, command=lambda k=key: action(k),
                                           style='Link.TButton' if key=='历史' else 'TButton')
-        button.pack(side='right' if key in ('保存','历史') else 'left', padx=5)
-    console_button.pack(side='left', padx=5)
+        button.pack(side='right' if key=='保存' else 'left', padx=5)
     buttons['停止'] = ttk.Button(controls, text='停止', width=8, command=lambda: action('停止'))
     buttons['停止'].pack(side='right')
     buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
     buttons['启动'].pack(side='right', padx=(0, 8))
     note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground='#315674')
-    note.pack(fill='x',pady=(1,6))
+    note.pack(fill='x',pady=(1,2))
 
     def confirm_retry(event=None):
         from contextlib import closing
@@ -2034,6 +2277,7 @@ def gui():
     ttk.Button(row,text='清屏',style='Link.TButton',command=lambda:clear_log()).pack(side='left',padx=(2,0))
     ttk.Label(row,textvariable=usage,foreground='#6a8299').pack(side='right')
     history = ScrolledText(base,height=10,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
+    history.log_view = 'history'
     history.pack(fill='both',expand=True,pady=4)
 
     last_log = None
@@ -2159,6 +2403,8 @@ def gui():
             if str(widget.cget('state')) != target:
                 widget.configure(state=target)
         for key,button in buttons.items():
+            if key in ('控制台','隐私模式'):
+                continue
             enabled = ((active or starting) and not stopping and not closing_app) if key=='停止' else not locked
             if key=='安全中心':
                 enabled = not closing_app and not busy
@@ -2216,9 +2462,30 @@ def gui():
     w,h=min(sw-24,root.winfo_reqwidth()),min(sh-70,root.winfo_reqheight()+18)
     root.minsize(min(w,750),min(h,530))
     root.geometry(f'{w}x{h}+{max(0,(sw-w)//2)}+{max(0,(sh-h)//2-12)}')
+    sync_nav()
     refresh()
-    root.deiconify()
     bind_window_icon(root,icon)
+    auto_launch = sys.argv[1:] == ['--autostart']
+    def autostart_session():
+        record('面板','登录后自动启动')
+        try:
+            if not cfg.exists() or not defaults.get('account') or not defaults.get('allow'):
+                raise ValueError('尚未保存可用设置')
+            action('启动')
+        except Exception as exc:
+            record('面板','登录后自动启动失败 · ' + p.reason(exc), 'WARN')
+            msg.set('自动启动未完成 · 请核对设置后手动启动')
+            root.deiconify()
+            return
+        if child is not None and tray.available:
+            root.withdraw()
+            record('面板','登录后自动启动 · 后台运行并最小化到托盘')
+        else:
+            root.deiconify()
+    if auto_launch:
+        root.after(150, autostart_session)
+    else:
+        root.deiconify()
     publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
     publisher.start()
     try:

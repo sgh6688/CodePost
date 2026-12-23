@@ -6,6 +6,61 @@ import guard
 from test_post import C
 
 
+class SettingsModel(unittest.TestCase):
+    def test_changelog_parser_and_current_release(self):
+        sample = '# 变更记录\n\n## [1.2.0] - 2026-01-02\n\n### 新增\n\n- 第一条\n- 第二条\n  续行\n\n### 修复\n\n- 修复项\n'
+        releases = desk.parse_changelog(sample)
+        self.assertEqual(releases, [{'version': '1.2.0', 'date': '2026-01-02', 'groups': [
+            {'title': '新增', 'items': ['第一条', '第二条 续行']},
+            {'title': '修复', 'items': ['修复项']},
+        ]}])
+        actual = desk.changelog_releases()
+        self.assertEqual(actual[0]['version'], desk.VERSION)
+        self.assertTrue({'新增', '改进'} <= {g['title'] for g in actual[0]['groups']})
+        self.assertTrue(all(g['items'] for g in actual[0]['groups']))
+        self.assertGreater(len(actual), 1)
+
+    def test_autostart_registry_states_and_disable(self):
+        class Key:
+            def __init__(self, registry): self.registry = registry
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        class Registry:
+            HKEY_CURRENT_USER = 'HKCU'
+            REG_SZ = 1
+            def __init__(self): self.values = {}
+            def OpenKey(self, root, path):
+                if path != desk.RUN_KEY: raise FileNotFoundError(path)
+                return Key(self)
+            def CreateKey(self, root, path):
+                if path != desk.RUN_KEY: raise FileNotFoundError(path)
+                return Key(self)
+            def QueryValueEx(self, key, name):
+                if name not in self.values: raise FileNotFoundError(name)
+                return self.values[name], self.REG_SZ
+            def SetValueEx(self, key, name, reserved, kind, value):
+                self.values[name] = value
+            def DeleteValue(self, key, name):
+                if name not in self.values: raise FileNotFoundError(name)
+                del self.values[name]
+        registry = Registry()
+        self.assertEqual(desk.autostart_info(platform='nt', registry=registry), ('missing', ''))
+        self.assertFalse(desk.set_autostart(False, platform='nt', registry=registry))
+        self.assertTrue(desk.set_autostart(True, platform='nt', registry=registry))
+        self.assertIn('CodePost.pyw', registry.values[desk.AUTOSTART_VALUE])
+        self.assertIn('--autostart', registry.values[desk.AUTOSTART_VALUE])
+        self.assertEqual(registry.values[desk.AUTOSTART_VALUE], desk.startup_command())
+        self.assertEqual(desk.autostart_info(platform='nt', registry=registry), ('active', ''))
+        self.assertEqual(desk.autostart_info(platform='nt', registry=registry, command='old command'), ('stale', ''))
+        registry.values[desk.AUTOSTART_VALUE] = 'old command'
+        self.assertEqual(desk.autostart_info(platform='nt', registry=registry), ('stale', ''))
+        self.assertFalse(desk.set_autostart(False, platform='nt', registry=registry))
+        self.assertEqual(desk.autostart_info(platform='nt', registry=registry), ('missing', ''))
+        self.assertEqual(desk.autostart_info(platform='posix'), ('unsupported', ''))
+        with self.assertRaises(ValueError):
+            desk.set_autostart(True, platform='posix')
+
+
 class Desktop(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST') and os.environ.get('CODEPOST_BROWSER_TEST'), 'requires Tk and Chromium')
     def test_refresh_open_tab_in_tray(self):
@@ -103,7 +158,7 @@ class Desktop(unittest.TestCase):
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(profile)}):
                 path = desk.save_profile(cfg)
                 self.assertEqual(path, profile / 'settings.json')
-                self.assertEqual(desk.load(path), dict(cfg, concurrency='3', timeout_minutes='60', progress_notice='关闭'))
+                self.assertEqual(desk.load(path), dict(cfg, concurrency='3', timeout_minutes='60', progress_notice='关闭', autostart='否'))
                 for mode in ('关闭', '5分钟', '5和30分钟'):
                     desk.save_profile(dict(cfg, progress_notice=mode))
                     self.assertEqual(desk.load(path)['progress_notice'], mode)
@@ -135,7 +190,10 @@ class Desktop(unittest.TestCase):
                 labels={str(x.cget('text')):x for x in items if 'text' in x.keys()}
                 self.assertIn('很惭愧，只做了一点微小的工作',labels)
                 self.assertNotIn('italic', str(labels['很惭愧，只做了一点微小的工作'].cget('font')))
-                self.assertIn('2.4.2', root.title())
+                self.assertIn('bold', str(labels['很惭愧，只做了一点微小的工作'].cget('font')))
+                self.assertEqual(root.title(),'CodePost 飞笺')
+                title_label=next(w for w in items if isinstance(w,ttk.Label) and w.cget('text')=='CodePost 飞笺')
+                self.assertIs(title_label.master,labels['很惭愧，只做了一点微小的工作'].master)
                 account = next(w for w in items if isinstance(w,ttk.Entry) and w.get()==C['account'])
                 labels['隐私模式'].invoke()
                 root.after(750,root.quit); root.tk.mainloop()
@@ -144,11 +202,18 @@ class Desktop(unittest.TestCase):
                 labels['恢复显示'].invoke();root.update()
                 self.assertTrue(account.winfo_viewable())
                 self.assertEqual(account.get(),C['account'])
-                labels['更新日志'].invoke();root.update()
+                next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')=='关于').invoke()
+                root.update_idletasks()
+                next(w for w in walk(root) if isinstance(w,ttk.Button) and w.cget('text')=='更多往期版本').invoke()
+                root.update()
                 win=next(x for x in root.winfo_children() if isinstance(x,tk.Toplevel))
                 notes=next(x for x in walk(win) if isinstance(x,tk.Text))
-                for version in ('2.0.0','1.10.0'):
-                    self.assertIn(version, notes.get('1.0','end'))
+                versions=next(x for x in walk(win) if isinstance(x,tk.Listbox))
+                listed='\n'.join(versions.get(0,'end'))
+                for version in ('2.4.2','2.0.0','1.10.0'):
+                    self.assertIn(version, listed)
+                self.assertNotIn('2.5.0', listed)
+                self.assertIn('2.4.2', notes.get('1.0','end'))
                 win.destroy()
                 self.assertIn('******',labels)
                 self.assertIn('选择程序',labels)
@@ -162,27 +227,30 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(desk.load(folder/'settings.json')['key'],C['key'])
                 self.assertNotIn('退出',labels)
                 self.assertIs(labels['控制台'].master,labels['安全中心'].master)
-                self.assertGreater(labels['控制台'].winfo_rootx(),labels['安全中心'].winfo_rootx())
+                self.assertIs(labels['控制台'].master,labels['诊断中心'].master)
+                self.assertIs(labels['控制台'].master,labels['隐私模式'].master)
+                self.assertLess(labels['控制台'].winfo_rootx(),labels['安全中心'].winfo_rootx())
+                self.assertLess(labels['安全中心'].winfo_rootx(),labels['诊断中心'].winfo_rootx())
                 self.assertFalse({'校验','历史记录','查看原文','重投失败件'} & labels.keys())
                 self.assertNotIn('检查连接',labels)
                 self.assertIn('收信间隔（秒）',labels)
                 self.assertIn('控制台',labels)
                 tabs=next(x for x in items if isinstance(x,ttk.Notebook))
-                style=ttk.Style(root)
                 positions=[]
-                for index in (1,0):
-                    tabs.select(index);root.update_idletasks()
+                for title,index in [('服务器与 OpenCode',1),('常规与启动',2),('数据存储',3),('关于',4),('邮箱与授权',0)]:
+                    nav=next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')==title)
+                    nav.invoke();root.update_idletasks()
                     self.assertEqual(tabs.index('current'),index)
-                    pad=root.tk.splitlist(style.lookup('TNotebook.Tab','padding',('selected',)))
-                    self.assertGreater(root.winfo_pixels(pad[3]),root.winfo_pixels(pad[1]))
-                    self.assertGreater(root.winfo_pixels(root.tk.splitlist(style.lookup('TNotebook.Tab','expand',('selected',)))[1]),0)
-                    positions.append((tabs.winfo_height(),labels['保存设置'].winfo_y()))
-                    def top(i,part):
-                        mid=next(x for x in range(tabs.winfo_width()) if tabs.identify(x,20)=='label' and tabs.index(f'@{x},20')==i)
-                        return next(y for y in range(tabs.winfo_height()) if tabs.identify(mid,y)==part)
-                    for part in ('tab','label'):
-                        self.assertLess(top(index,part),top(1-index,part))
-                self.assertEqual(positions[0],positions[1])
+                    self.assertEqual(str(nav.cget('style')),'NavActive.TButton')
+                    positions.append(labels['保存设置'].winfo_y())
+                self.assertEqual(len(set(positions)),1)
+                next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')=='常规与启动').invoke()
+                root.update_idletasks()
+                auto_check=next(w for w in items if isinstance(w,ttk.Checkbutton) and '自动启动' in str(w.cget('text')))
+                self.assertNotIn('selected',auto_check.state())
+                self.assertIn('disabled' if os.name!='nt' else '!disabled', auto_check.state())
+                self.assertIn('进度提醒',labels)
+                self.assertIn('仅当前 Windows 用户',labels) if os.name=='nt' else None
                 self.assertIn('诊断中心',labels)
                 labels['保存设置'].invoke()
                 with patch('post.smtp') as smtp, patch('tkinter.messagebox.askyesno',return_value=False) as prompt:
@@ -286,12 +354,14 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertIn('  2.4.2', labels)
+                self.assertNotIn('  2.5.0', labels)
+                self.assertIn('2.5.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
                 selector.current(1);selector.event_generate('<<ComboboxSelected>>');root.update()
-                log=next(x for x in items if isinstance(x,tk.Text) and str(x.cget('state'))=='disabled')
+                start_button=next(x for x in items if isinstance(x,ttk.Button) and x.cget('text')=='启动')
+                log=next(x for x in items if isinstance(x,tk.Text) and getattr(x,'log_view',None)=='history')
                 before=log.get('1.0','end');self.assertIn('已保存',before)
                 log.insert('end','bad');self.assertEqual(log.get('1.0','end'),before)
                 labels['保存设置'].invoke();cred.assert_any_call(C['account'],'')
@@ -345,6 +415,7 @@ class Desktop(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
     def test_changelog_window_style(self):
         import tkinter as tk
+        from tkinter import ttk
         def walk(w):
             yield w
             for child in w.winfo_children():
@@ -364,10 +435,29 @@ class Desktop(unittest.TestCase):
                 self.assertTrue(all(w.winfo_reqwidth() <= w.winfo_width() for w in hints))
                 self.assertEqual(labels['选择程序'].winfo_x(), labels['选择目录'].winfo_x())
                 self.assertEqual(labels['选择程序'].winfo_width(), labels['选择目录'].winfo_width())
-                labels['更新日志'].invoke(); root.update_idletasks()
+                self.assertIn('2.5.0', labels)
+                about_text = next(w for w in walk(root) if getattr(w, 'log_view', None) == 'about_changelog')
+                current = about_text.get('1.0', 'end')
+                self.assertIn('● 新增', current)
+                self.assertIn('● 改进', current)
+                self.assertIn('•  ', current)
+                self.assertEqual(root.title(), 'CodePost 飞笺')
+                next(w for w in walk(root) if isinstance(w, ttk.Button) and w.cget('text') == '关于').invoke()
+                root.update_idletasks()
+                next(w for w in walk(root) if isinstance(w, ttk.Button) and w.cget('text') == '更多往期版本').invoke()
+                root.update_idletasks()
                 win = next(x for x in root.winfo_children() if isinstance(x, tk.Toplevel))
                 notes = next(x for x in walk(win) if isinstance(x, tk.Text))
+                versions = next(x for x in walk(win) if isinstance(x, tk.Listbox))
+                listed = list(versions.get(0, 'end'))
+                self.assertTrue(any(x.startswith('2.4.2') for x in listed))
+                self.assertTrue(any(x.startswith('1.10.0') for x in listed))
+                self.assertFalse(any(x.startswith('2.5.0') for x in listed))
+                index = next(i for i, x in enumerate(listed) if x.startswith('1.10.0'))
+                versions.selection_clear(0, 'end'); versions.selection_set(index)
+                versions.event_generate('<<ListboxSelect>>'); root.update_idletasks()
                 text = notes.get('1.0', 'end')
+                self.assertIn('1.10.0', text)
                 self.assertIn('•  ', text)
                 self.assertNotIn('**', text)
                 self.assertNotIn('`', text)
@@ -405,6 +495,7 @@ class Desktop(unittest.TestCase):
                 labels = {str(x.cget('text')): x for x in items if 'text' in x.keys()}
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
                 selector.current(1);selector.event_generate('<<ComboboxSelected>>');root.update()
+                start_button = next(x for x in items if isinstance(x, ttk.Button) and x.cget('text') == '启动')
                 key_entry = next(x for x in items if isinstance(x, ttk.Entry) and x.get() == C['key'])
                 key_entry.delete(0, 'end')
                 labels['保存设置'].invoke()
@@ -412,18 +503,18 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(desk.load(folder / 'settings.json')['key'], C['key'])
                 self.assertIn('主题标记', desk.log_text(folder,'system'))
                 with patch.object(desk.subprocess, 'Popen') as popen:
-                    labels['启动'].invoke()
+                    start_button.invoke()
                     root.update_idletasks()
                     popen.assert_not_called()
                 key_entry.insert(0, C['key'])
                 labels['保存设置'].invoke()
                 root.update_idletasks()
-                log = next(x for x in items if isinstance(x, tk.Text) and str(x.cget('state')) == 'disabled')
-                controls = [labels[k] for k in ('保存设置','从历史版本加载','控制台','诊断中心','安全中心','启动','停止')]
+                log = next(x for x in items if isinstance(x, tk.Text) and getattr(x, 'log_view', None) == 'history')
+                controls = [labels[k] for k in ('保存设置','从历史版本加载','控制台','诊断中心','安全中心','停止')] + [start_button]
                 self.assertFalse({'更多 ▾','失败件列表','失败件重投…','打开日志文件'} & labels.keys())
                 self.assertIn('清屏', labels)
-                self.assertIs(labels['启动'].master,labels['停止'].master)
-                self.assertIsNot(labels['启动'].master,labels['保存设置'].master)
+                self.assertIs(start_button.master,labels['停止'].master)
+                self.assertIsNot(start_button.master,labels['保存设置'].master)
                 self.assertTrue(all(b.winfo_ismapped() for b in controls))
                 self.assertGreater(log.winfo_rooty(), max(b.winfo_rooty() for b in controls))
                 def heights():
@@ -537,7 +628,7 @@ class Desktop(unittest.TestCase):
                         for x in items if 'textvariable' in x.keys() and str(x.cget('textvariable'))))
                     pw = next(x for x in items if isinstance(x, ttk.Entry) and str(x.cget('show')) == '*')
                     self.assertEqual(pw.get(), '')
-                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), dict(old_cfg, concurrency='3', timeout_minutes='60', guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6))
+                    self.assertEqual(desk.load(old / 'data' / 'settings.json'), dict(old_cfg, concurrency='3', timeout_minutes='60', guard_words='', guard_prompt=guard.DEFAULT_PROMPT, rate_limit_pm=6, autostart='否'))
                     labels['保存设置'].invoke()
                     root.update_idletasks()
                     saved = desk.load(folder / 'settings.json')

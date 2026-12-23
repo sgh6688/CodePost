@@ -101,7 +101,7 @@ class Logs(unittest.TestCase):
         def inspect(root):
             root.update_idletasks()
             widgets = list(walk(root))
-            history = next(x for x in widgets if isinstance(x, tk.Text) and str(x.cget('state'))=='disabled')
+            history = next(x for x in widgets if isinstance(x, tk.Text) and getattr(x,'log_view',None)=='history')
             self.assertIn('入队',history.get('1.0','end'))
             self.assertNotIn('轮询完成',history.get('1.0','end'))
             selector = next(x for x in widgets if isinstance(x, ttk.Combobox) and x.get()=='任务日志')

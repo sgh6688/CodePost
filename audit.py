@@ -1406,7 +1406,7 @@ def settings(folder, old, new, mail_pw, api_pw):
             "rate_limit_pm",
             "encrypt_reply",
             "cross_mail",
-            "concurrency", "timeout_minutes", "data_dir", "progress_notice",
+            "concurrency", "timeout_minutes", "data_dir", "progress_notice", "autostart",
             "guard_words",
             "guard_prompt",
         )
@@ -1419,6 +1419,8 @@ def settings(folder, old, new, mail_pw, api_pw):
         brief.append("变更字段：" + ", ".join(changed))
     if old.get('cross_mail', '否') != new.get('cross_mail', '否'):
         brief.append('跨邮箱续接：' + ('开启' if new.get('cross_mail') == '是' else '关闭'))
+    if old.get('autostart', '否') != new.get('autostart', '否'):
+        brief.append('开机自启动：' + ('开启' if new.get('autostart') == '是' else '关闭'))
     if old.get('encrypt_reply','否') != new.get('encrypt_reply','否'):
         brief.append('普通来信回信：' + {'是':'附件和正文均加密','否':'不加密','仅附件':'仅附件加密'}[new.get('encrypt_reply','否')])
     if mail_pw:
