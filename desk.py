@@ -19,7 +19,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.5.0'
+VERSION = '2.5.1'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -659,7 +659,11 @@ def gui():
         return
     record('面板', '打开飞笺')
     face = 'Microsoft YaHei' if os.name=='nt' else 'PingFang SC'
-    normal = (face,10 if os.name=='nt' else 13)
+    normal = (face,10 if os.name=='nt' else 11)
+    small = (face,9 if os.name=='nt' else 10)
+    BG='#f7f9fc'; CARD='#ffffff'; BORDER='#e2e8f0'; FIELD='#d8e2ec'
+    INK='#0f172a'; BODY='#334155'; MUTED='#64748b'; ACCENT='#0e7490'; ACCENT_DARK='#0b5f75'
+    ACCENT_SOFT='#e6f4f7'
     for name in font.names(root):
         if name.startswith('Tk'):
             font.Font(root=root,name=name,exists=True).configure(family=face)
@@ -671,7 +675,7 @@ def gui():
     def checkbox_image(checked):
         n = max(16, round(root.winfo_fpixels('12p')))
         image = tk.PhotoImage(master=root, width=n+6, height=n)
-        image.put('#086e82' if checked else '#8499ab', to=(0,0,n,n))
+        image.put(ACCENT if checked else '#b6c2cf', to=(0,0,n,n))
         if not checked:
             image.put('#ffffff', to=(1,1,n-1,n-1))
         else:
@@ -685,16 +689,111 @@ def gui():
     layout = style.layout('TCheckbutton')
     layout[0][1]['children'][0] = ('Tick.indicator', {'side':'left', 'sticky':'w'})
     style.layout('TCheckbutton', layout)
-    style.configure('.',background='#f1f5f9',foreground='#14324b',font=normal)
-    style.configure('TLabelframe',background='#f1f5f9',bordercolor='#cedbe5',relief='solid')
-    style.configure('TButton',background='#ffffff',bordercolor='#c8d6e4',padding=(9,5))
-    style.configure('Start.TButton',background='#086e82',foreground='white',bordercolor='#086e82')
-    style.map('Start.TButton',background=[('active','#125775')])
-    style.configure('TEntry',fieldbackground='#ffffff',bordercolor='#c8d6e4',padding=4)
-    for kind in ('TLabel','TEntry','TButton','TCombobox','TLabelframe.Label'):
+    style.configure('.',background=BG,foreground=BODY,font=normal)
+    style.configure('TFrame',background=BG)
+    style.configure('TLabelframe',background=BG,bordercolor=BORDER,lightcolor=BG,darkcolor=BG,relief='solid',borderwidth=1)
+    style.configure('TLabelframe.Label',background=BG,foreground=BODY,font=(face,normal[1],'bold'))
+    style.configure('TButton',background=CARD,bordercolor=FIELD,lightcolor=CARD,darkcolor=FIELD,foreground=BODY,padding=(9,4),relief='solid',borderwidth=1)
+    style.map('TButton',background=[('active','#f1f5f9'),('pressed','#e8eef4')],foreground=[('active',ACCENT)])
+    style.configure('Start.TButton',background=ACCENT,foreground='white',bordercolor=ACCENT,lightcolor=ACCENT,darkcolor=ACCENT,padding=(14,5),font=(face,normal[1],'bold'))
+    style.map('Start.TButton',background=[('active',ACCENT_DARK),('pressed',ACCENT_DARK),('disabled','#dbe5ea')],foreground=[('disabled','#f8fafc')],bordercolor=[('disabled','#dbe5ea')])
+    style.configure('TEntry',fieldbackground=CARD,bordercolor=FIELD,lightcolor=CARD,darkcolor=CARD,padding=(6,4),foreground=INK)
+    style.map('TEntry',bordercolor=[('focus',ACCENT)],lightcolor=[('focus',ACCENT)])
+    style.configure('TCombobox',fieldbackground=CARD,background=CARD,bordercolor=FIELD,lightcolor=CARD,darkcolor=CARD,arrowcolor=MUTED,padding=(6,4),foreground=INK)
+    style.map('TCombobox',fieldbackground=[('readonly',CARD)],selectbackground=[('readonly',CARD)],selectforeground=[('readonly',INK)],background=[('active','#f1f5f9')],bordercolor=[('focus',ACCENT)],arrowcolor=[('active',INK)])
+    for kind in ('TLabel','TEntry','TButton','TCombobox'):
         style.configure(kind,font=normal)
-    style.configure('Header.TButton', padding=(10,4), font=(face,10 if os.name=='nt' else 12), foreground='#3f5c73', background='#ffffff', bordercolor='#c8d6e4')
-    style.map('Header.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
+    style.configure('TLabelframe.Label',font=(face,normal[1],'bold'))
+    style.configure('Header.TButton', padding=(8,3), width=0, font=(face,9 if os.name=='nt' else 11), foreground='#475569', background='#eef3f8', bordercolor='#eef3f8', lightcolor='#eef3f8', darkcolor='#eef3f8', relief='flat')
+    style.map('Header.TButton', background=[('active','#e0edf5'),('pressed','#d6e6f0')], foreground=[('active',ACCENT)], bordercolor=[('active','#e0edf5')])
+    style.configure('Vertical.TScrollbar', arrowsize=0, background='#cbd5e1', troughcolor=CARD, bordercolor=CARD, lightcolor='#cbd5e1', darkcolor='#cbd5e1', gripcount=0, relief='flat')
+    style.layout('Vertical.TScrollbar', [('Vertical.Scrollbar.trough', {'sticky':'ns','children':[('Vertical.Scrollbar.thumb', {'expand':'1','sticky':'nswe'})]})])
+
+    class SlimScrollbar(tk.Canvas):
+        """Thin rounded scrollbar without the dated clam arrow buttons."""
+        def __init__(self, master, command, *, bg=CARD, width=10):
+            super().__init__(master, width=width, height=1, highlightthickness=0, bd=0, bg=bg, takefocus=0)
+            self._command=command; self._width=width
+            self._first=0.0; self._last=1.0; self._drag=None; self._active=False
+            self.bind('<Configure>', lambda e: self._draw())
+            self.bind('<Button-1>', self._press)
+            self.bind('<B1-Motion>', self._motion)
+            self.bind('<ButtonRelease-1>', lambda e: setattr(self, '_drag', None))
+            self.bind('<Enter>', lambda e: self._hover(True))
+            self.bind('<Leave>', lambda e: self._hover(False))
+        def _hover(self, active):
+            self._active=active; self._draw()
+        def set(self, first, last):
+            try:
+                self._first=float(first); self._last=float(last)
+            except (TypeError, ValueError):
+                return
+            self._draw()
+        def _geometry(self):
+            h=max(1, self.winfo_height())
+            first=max(0.0, min(1.0, self._first))
+            last=max(first, min(1.0, self._last))
+            y1=first*h; y2=last*h
+            if last-first < 0.999 and y2-y1 < 30:
+                y2=min(h, y1+30); y1=max(0, y2-30)
+            return h, y1, y2
+        def _draw(self):
+            self.delete('all')
+            h, y1, y2 = self._geometry()
+            if self._last-self._first >= 0.999 or h < 12:
+                return
+            pad=3
+            color='#94a3b8' if self._active else '#cbd5e1'
+            self.create_line(self._width//2, y1+pad, self._width//2, max(y1+pad+2, y2-pad),
+                             width=max(4, self._width-4), capstyle='round', fill=color, tags='thumb')
+        def _press(self, event):
+            if self._last-self._first >= 0.999:
+                return
+            h, y1, y2 = self._geometry()
+            span=max(1e-6, self._last-self._first)
+            if not (y1 <= event.y <= y2):
+                target=event.y/max(1,h)-span/2
+                self._command('moveto', max(0.0, min(1.0-span, target)))
+                h, y1, y2 = self._geometry()
+            self._drag=(event.y, self._first)
+        def _motion(self, event):
+            if not self._drag:
+                return
+            y0, first = self._drag
+            h, _, _ = self._geometry()
+            span=max(1e-6, self._last-self._first)
+            target=first+(event.y-y0)/max(1,h)
+            self._command('moveto', max(0.0, min(1.0-span, target)))
+
+    def attach_smooth_wheel(widget, speed=3, delay=14, limit=24):
+        def wheel(event):
+            if getattr(event, 'num', None) == 4:
+                direction=-1
+            elif getattr(event, 'num', None) == 5:
+                direction=1
+            elif getattr(event, 'delta', 0):
+                direction=-1 if event.delta > 0 else 1
+            else:
+                return 'break'
+            q=getattr(widget, '_smooth_queue', 0) + direction*speed
+            widget._smooth_queue=max(-limit, min(limit, q))
+            if not getattr(widget, '_smooth_running', False):
+                widget._smooth_running=True
+                widget.after(delay, tick)
+            return 'break'
+        def tick():
+            if not widget.winfo_exists():
+                return
+            q=int(getattr(widget, '_smooth_queue', 0))
+            if q:
+                step=1 if q > 0 else -1
+                widget.yview_scroll(step, 'units')
+                widget._smooth_queue=q-step
+                widget.after(delay, tick)
+            else:
+                widget._smooth_running=False
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            widget.bind(sequence, wheel)
     logo = tk.PhotoImage(file=str(icon.with_suffix('.png')))
     if os.name=='nt':
         root.iconbitmap(default=str(icon))
@@ -861,11 +960,11 @@ def gui():
     buttons = {}
     header = ttk.Frame(base)
     header.pack(fill='x')
-    ttk.Label(header,image=logo).pack(side='left',padx=(0,10))
-    ttk.Label(header,text='CodePost 飞笺',font=(face,16,'bold')).pack(side='left')
-    footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#345f76',
-                         font=(face,11 if os.name=='nt' else 14,'bold'))
-    footnote.pack(side='left',padx=(14,0))
+    ttk.Label(header,image=logo).pack(side='left',padx=(0,8))
+    ttk.Label(header,text='CodePost 飞笺',font=(face,15,'bold'),foreground=INK).pack(side='left')
+    footnote = ttk.Label(header,text='很惭愧，只做了一点微小的工作',foreground='#526d82',
+                         font=(face,10 if os.name=='nt' else 12,'bold'))
+    footnote.pack(side='left',padx=(12,0))
     def changelog():
         from tkinter.scrolledtext import ScrolledText
         try:
@@ -882,82 +981,116 @@ def gui():
         win.withdraw()
         win.transient(root)
         win.title('飞笺 · 往期版本更新日志')
-        win.configure(background='#ffffff')
-        outer = ttk.Frame(win,padding=14)
+        win.configure(background=BG)
+        outer = ttk.Frame(win,padding=(20,18,20,16))
         outer.pack(fill='both',expand=True)
-        ttk.Label(outer,text='往期版本更新日志',font=(face,14,'bold'),foreground='#086e82').pack(anchor='w',pady=(0,10))
+        heading = ttk.Frame(outer)
+        heading.pack(fill='x',pady=(0,12))
+        ttk.Label(heading,text='往期版本更新日志',font=(face,15,'bold'),foreground=INK).pack(side='left')
+        ttk.Label(heading,text='选择版本查看更新内容',foreground=MUTED,font=small).pack(side='left',padx=(12,0))
         body = ttk.Frame(outer)
         body.pack(fill='both',expand=True)
-        left = ttk.Frame(body,padding=(5,5,0,5))
-        left.pack(side='left',fill='y',padx=(0,10))
-        versions = tk.Listbox(left,width=18,height=17,font=normal,exportselection=False,
-                              relief='flat',highlightthickness=1,highlightbackground='#c8d6e4',
-                              background='#f4f8fb',foreground='#315674',activestyle='none')
-        versions.pack(fill='both',expand=True)
+        left = tk.Frame(body,bg=CARD,highlightbackground=BORDER,highlightthickness=1)
+        left.pack(side='left',fill='y',padx=(0,12))
+        list_row = tk.Frame(left,bg=CARD)
+        list_row.pack(fill='both',expand=True,padx=8,pady=8)
+        versions = tk.Listbox(list_row,width=19,height=20,font=normal,exportselection=False,
+                              relief='flat',bd=0,highlightthickness=0,
+                              selectbackground='#dceef3',selectforeground=ACCENT,
+                              selectborderwidth=0,background='#f8fafc',foreground='#475569',
+                              activestyle='none')
+        versions.pack(side='left',fill='both',expand=True)
+        list_bar = SlimScrollbar(list_row, command=versions.yview, bg='#f8fafc', width=10)
+        versions.configure(yscrollcommand=list_bar.set)
+        list_bar.pack(side='right',fill='y',padx=(2,0))
+        attach_smooth_wheel(versions)
         for release in past:
             versions.insert('end', release['version'] + ('  ' + release['date'] if release['date'] else ''))
-        view = ScrolledText(body,wrap='word',width=68,height=21,padx=16,pady=12,
-                            spacing3=0,font=normal,background='#ffffff',foreground='#14324b',
-                            relief='flat',highlightthickness=1,highlightbackground='#d7e3ed',bd=0)
+        view_card = tk.Frame(body,bg=CARD,highlightbackground=BORDER,highlightthickness=1)
+        view_card.pack(side='left',fill='both',expand=True)
+        view = tk.Text(view_card,wrap='char',width=68,height=21,padx=18,pady=14,
+                       spacing3=0,font=normal,background=CARD,foreground=INK,
+                       relief='flat',highlightthickness=0,bd=0)
         view.pack(side='left',fill='both',expand=True)
-        view.tag_configure('title',font=(face,13,'bold'),foreground='#086e82',spacing3=8)
-        view.tag_configure('heading',font=(face,14,'bold'),foreground='#086e82',spacing3=8)
-        view.tag_configure('subheading',font=(face,11,'bold'),foreground='#14324b',spacing1=10,spacing3=4)
-        view.tag_configure('body',spacing3=4,lmargin1=4,lmargin2=4)
-        view.tag_configure('item',spacing3=5,lmargin1=20,lmargin2=34)
+        view_bar = SlimScrollbar(view_card, command=view.yview, bg=CARD, width=10)
+        view.configure(yscrollcommand=view_bar.set)
+        view_bar.pack(side='right',fill='y',padx=(0,4),pady=4)
+        attach_smooth_wheel(view)
+        view.tag_configure('title',font=(face,15,'bold'),foreground=INK,spacing3=10)
+        view.tag_configure('heading',font=(face,15,'bold'),foreground=INK,spacing3=10)
+        view.tag_configure('subheading',font=(face,12,'bold'),foreground=ACCENT,spacing1=10,spacing3=6)
+        view.tag_configure('body',spacing3=4,lmargin1=2,lmargin2=2)
+        view.tag_configure('item',spacing3=5,lmargin1=18,lmargin2=34)
         def render_release(release):
             view.configure(state='normal')
             view.delete('1.0','end')
             view.insert('end', release['version'] + (' · ' + release['date'] if release['date'] else ''), 'heading')
             for group in release['groups']:
-                view.insert('end','\n' + markdown_plain(group['title']),'subheading')
+                view.insert('end','\n','body')
+                view.insert('end', markdown_plain(group['title']),'subheading')
                 for item in group['items']:
-                    view.insert('end','\n•  ' + markdown_plain(item),'item')
+                    view.insert('end','\n','body')
+                    view.insert('end','•  ' + markdown_plain(item),'item')
             view.configure(state='disabled')
-            view.see('1.0')
+            view.yview_moveto(0)
         def select_version(event=None):
             chosen = versions.curselection()
             index = chosen[0] if chosen else 0
             render_release(past[index])
         versions.bind('<<ListboxSelect>>',select_version)
+        def keep_focus(event=None):
+            win.after_idle(win.focus_set)
+        versions.bind('<FocusIn>', keep_focus)
+        def move_selection(delta):
+            chosen = versions.curselection()
+            index = (chosen[0] if chosen else 0) + delta
+            index = max(0, min(len(past)-1, index))
+            versions.selection_clear(0, 'end')
+            versions.selection_set(index)
+            versions.activate(index)
+            versions.see(index)
+            select_version()
+            return 'break'
+        win.bind('<Up>', lambda e: move_selection(-1))
+        win.bind('<Down>', lambda e: move_selection(1))
         versions.selection_set(0)
         select_version()
         footer = ttk.Frame(outer)
-        footer.pack(fill='x',pady=(10,0))
-        ttk.Label(footer,text='左侧选择版本，右侧查看对应更新记录',foreground='#6a8299').pack(side='left')
-        ttk.Button(footer,text='关闭',command=win.destroy).pack(side='right')
+        footer.pack(fill='x',pady=(12,0))
+        ttk.Label(footer,text='左侧选择版本，右侧查看对应更新记录',foreground=MUTED,font=small).pack(side='left')
+        ttk.Button(footer,text='关闭',width=7,command=win.destroy).pack(side='right')
         win.bind('<Escape>', lambda e: win.destroy())
         win.update_idletasks()
-        width = min(max(win.winfo_reqwidth(), 700), max(420, root.winfo_screenwidth()-80))
-        height = min(max(win.winfo_reqheight(), 360), max(320, root.winfo_screenheight()-120))
+        width = min(max(win.winfo_reqwidth(), 760), max(420, root.winfo_screenwidth()-80))
+        height = min(max(win.winfo_reqheight(), 380), max(320, root.winfo_screenheight()-120))
         x = root.winfo_rootx() + (root.winfo_width() - width) // 2
         y = root.winfo_rooty() + (root.winfo_height() - height) // 2
         win.geometry(f'{width}x{height}+{max(0,x)}+{max(0,y)}')
         win.deiconify()
-        versions.focus_set()
+        win.focus_set()
         record('面板','查看往期版本更新日志')
         win.bind('<Destroy>',lambda e: record('面板','关闭往期版本更新日志') if e.widget is win else None)
     header_tools = ttk.Frame(header)
     header_tools.pack(side='right')
     for key,label,cmd in [('控制台','控制台','管理平台'),('安全中心','安全中心','安全中心'),('诊断中心','诊断中心','诊断中心')]:
         button = buttons[key] = ttk.Button(header_tools,text=label,command=lambda k=cmd:action(k),style='Header.TButton')
-        button.pack(side='left',padx=(0,5))
-    ttk.Separator(header_tools,orient='vertical').pack(side='left',fill='y',padx=(3,7),pady=4)
+        button.pack(side='left',padx=(0,2))
     buttons['隐私模式'] = ttk.Button(header_tools,text='隐私模式',command=toggle_privacy,style='Header.TButton')
-    buttons['隐私模式'].pack(side='left')
-    band = tk.Frame(base, bg='#e1edf6',padx=12,pady=8)
-    band.pack(fill='x',pady=(6,6))
-    light = tk.Label(band,text='未启动',font=(face,normal[1],'bold'),width=9,background='#d1e1ee',fg='#295574',pady=4)
+    buttons['隐私模式'].pack(side='left',padx=(6,0))
+    band = tk.Frame(base, bg=CARD, padx=14,pady=9, highlightbackground=BORDER, highlightthickness=1)
+    band.pack(fill='x',pady=(8,8))
+    light = tk.Label(band,text='未启动',font=(face,small[1],'bold'),width=7,background='#eef2f6',fg='#475569',pady=3,padx=4)
     light.pack(side='left')
-    detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background='#e1edf6',fg='#153954',wraplength=620)
-    detail.pack(side='left',fill='x',expand=True,padx=10)
-    controls = tk.Frame(band,bg='#e1edf6')
+    detail = tk.Label(band,textvariable=state,anchor='w',justify='left',background=CARD,fg=BODY,wraplength=620)
+    detail.pack(side='left',fill='x',expand=True,padx=12)
+    controls = tk.Frame(band,bg=CARD)
     controls.pack(side='right',before=detail)
-    style.configure('Side.TFrame',background='#f2f7fa')
-    style.configure('Nav.TButton',anchor='w',padding=(12,9),background='#f2f7fa',foreground='#48687f',bordercolor='#f2f7fa',lightcolor='#f2f7fa',darkcolor='#f2f7fa')
-    style.map('Nav.TButton',background=[('active','#edf5f9')],foreground=[('active','#075d70')])
-    style.configure('NavActive.TButton',anchor='w',padding=(12,9),background='#d7ebf0',foreground='#075d70',bordercolor='#d7ebf0',lightcolor='#d7ebf0',darkcolor='#d7ebf0',font=(face,normal[1],'bold'))
-    style.map('NavActive.TButton',background=[('active','#d7ebf0')],foreground=[('active','#075d70')])
+    style.configure('Side.TFrame',background='#fafcfe')
+    style.configure('Nav.TButton',anchor='w',padding=(10,6),background='#fafcfe',foreground='#64748b',bordercolor='#fafcfe',lightcolor='#fafcfe',darkcolor='#fafcfe',relief='flat',font=(face,normal[1]))
+    style.map('Nav.TButton',background=[('active','#edf5f9')],foreground=[('active',ACCENT)],bordercolor=[('active','#edf5f9')])
+    style.configure('NavActive.TButton',anchor='w',padding=(10,6),background=ACCENT_SOFT,foreground=ACCENT,bordercolor=ACCENT_SOFT,lightcolor=ACCENT_SOFT,darkcolor=ACCENT_SOFT,relief='flat',font=(face,normal[1],'bold'))
+    style.map('NavActive.TButton',background=[('active',ACCENT_SOFT)],foreground=[('active',ACCENT)],bordercolor=[('active',ACCENT_SOFT)])
+    style.configure('SideNav.TNotebook',background=BG,bordercolor=BG,lightcolor=BG,darkcolor=BG,borderwidth=0,tabmargins=(0,0,0,0))
     style.layout('SideNav.TNotebook',[('Notebook.client',{'sticky':'nswe'})])
     style.layout('SideNav.TNotebook.Tab',[])
     settings_box = ttk.Frame(base)
@@ -996,7 +1129,7 @@ def gui():
     root.bind_all('<<NotebookTabChanged>>',tab_change_nav,add='+')
     bar = ttk.Frame(base)
     bar.pack(fill='x', pady=(6, 4))
-    main = ttk.Frame(tabs,padding=9)
+    main = ttk.Frame(tabs,padding=(16,10))
     tabs.add(main,text='邮箱与授权')
     page_frames['mail'] = main
     main.columnconfigure(1,weight=1);main.columnconfigure(3,weight=1)
@@ -1033,12 +1166,12 @@ def gui():
     field(main, 1, 0, "login", "登录名（选填）")
     field(main, 1, 2, "key", "主题标记 Key（必填）")
     caption(main,2,0,"allow","允许通信的邮箱\n每行一个")
-    users = tk.Text(main,width=55,height=3,font=normal,relief="flat",padx=5,pady=3,highlightthickness=1,highlightbackground="#c8d6e4",background="white",foreground="#14324b")
+    users = tk.Text(main,width=55,height=3,font=normal,relief="flat",padx=6,pady=4,highlightthickness=1,highlightbackground=FIELD,background=CARD,foreground=INK)
     users.grid(row=2, column=1, columnspan=3, sticky="ew", padx=5, pady=4)
     users.insert("1.0", "\n".join(defaults.get("allow", [])))
     observe_edit(users,'允许通信的邮箱')
     inputs.append((users,'normal'))
-    ttk.Label(main, foreground='#315674',
+    ttk.Label(main, foreground=MUTED, font=small,
               text=r'从历史版本加载：选旧版安装目录（含 CodePost.pyw 和 data\settings.json），或含 settings.json 的用户配置目录。'
               ).grid(row=3, column=0, columnspan=4, sticky='w', padx=5)
 
@@ -1064,13 +1197,13 @@ def gui():
         display_mask()
         refresh_autostart_state()
 
-    srv = ttk.Frame(tabs,padding=(9, 4))
+    srv = ttk.Frame(tabs,padding=(16,8))
     tabs.add(srv,text='服务器与 OpenCode')
     page_frames['srv'] = srv
     srv.columnconfigure(1, weight=1)
 
     def server_hint(row, text):
-        ttk.Label(srv, text=text, foreground='#48617a', anchor='w').grid(
+        ttk.Label(srv, text=text, foreground=MUTED, font=small, anchor='w').grid(
             row=row, column=3, columnspan=3, sticky='ew', padx=(10, 5), pady=0)
 
     for i, k in enumerate(("imap", "smtp")):
@@ -1108,12 +1241,12 @@ def gui():
         if isinstance(btn,ttk.Button):
             inputs.append((btn,'normal'))
 
-    general = ttk.Frame(tabs, padding=(16, 8))
+    general = ttk.Frame(tabs, padding=(20, 8))
     tabs.add(general, text='常规与启动')
     page_frames['general'] = general
-    ttk.Label(general, text='常规与启动', font=(face,14,'bold'), foreground='#14324b').pack(anchor='w')
-    ttk.Label(general, text='应用启动与通知偏好', foreground='#6a8299').pack(anchor='w', pady=(2,12))
-    auto_box = ttk.LabelFrame(general, text='启动', padding=8)
+    ttk.Label(general, text='常规与启动', font=(face,15,'bold'), foreground=INK).pack(anchor='w')
+    ttk.Label(general, text='应用启动与通知偏好', foreground=MUTED, font=small).pack(anchor='w', pady=(2,10))
+    auto_box = ttk.LabelFrame(general, text='启动', padding=(12,8))
     auto_box.pack(fill='x', pady=(0,8))
     v['autostart'] = tk.StringVar(value=defaults.get('autostart','否'))
     autostart_state = tk.StringVar()
@@ -1137,24 +1270,24 @@ def gui():
                                  onvalue='是', offvalue='否',
                                  command=lambda: (record('面板','选择 · 开机自启动'), refresh_autostart_state()))
     auto_check.pack(anchor='w')
-    ttk.Label(auto_box, text='默认不勾选。勾选并保存后生效；登录后最小化到托盘，并开始后台收发。', foreground='#4c687e').pack(anchor='w', padx=24, pady=(4,0))
-    ttk.Label(auto_box, textvariable=autostart_state, foreground='#426079', wraplength=620, justify='left').pack(anchor='w', padx=24, pady=(4,0))
+    ttk.Label(auto_box, text='默认不勾选。勾选并保存后生效；登录后最小化到托盘，并开始后台收发。', foreground=MUTED, font=small).pack(anchor='w', padx=24, pady=(4,0))
+    ttk.Label(auto_box, textvariable=autostart_state, foreground='#526d82', wraplength=620, justify='left').pack(anchor='w', padx=24, pady=(3,0))
     if os.name != 'nt':
         auto_check.state(['disabled'])
     else:
         inputs.append((auto_check, 'normal'))
     refresh_autostart_state()
-    notice_box = ttk.LabelFrame(general, text='提醒', padding=8)
+    notice_box = ttk.LabelFrame(general, text='提醒', padding=(12,8))
     notice_box.pack(fill='x')
     field(notice_box, 0, 0, 'progress_notice', '进度提醒')
-    ttk.Label(notice_box, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。', foreground='#4c687e').grid(row=0,column=2,sticky='w',padx=(10,0))
+    ttk.Label(notice_box, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。', foreground=MUTED, font=small).grid(row=0,column=2,sticky='w',padx=(10,0))
 
-    data_page = ttk.Frame(tabs, padding=12)
+    data_page = ttk.Frame(tabs, padding=(20, 10))
     tabs.add(data_page, text='数据存储')
     page_frames['data'] = data_page
     location = tk.StringVar(value=str(home))
     storage_state = tk.StringVar()
-    ttk.Label(data_page, textvariable=storage_state, foreground='#075963').pack(anchor='w')
+    ttk.Label(data_page, textvariable=storage_state, foreground=ACCENT).pack(anchor='w')
     ttk.Entry(data_page, textvariable=location, state='readonly').pack(fill='x', pady=6)
     ttk.Label(data_page, justify='left', text=(
         r'当前目录由 %APPDATA%\CodePost\settings.json 的 data_dir 指定，保存队列、附件及运行记录。' '\n'
@@ -1239,14 +1372,14 @@ def gui():
         inputs.append((button, 'normal'))
     ttk.Label(tools, text='主库满：停止后选空目录，精简已投递问答，原目录保留。').pack(side='left')
 
-    about = ttk.Frame(tabs, padding=(18, 6))
+    about = ttk.Frame(tabs, padding=(20, 8))
     tabs.add(about, text='关于')
     page_frames['about'] = about
     about_head = ttk.Frame(about)
     about_head.pack(fill='x', pady=(0,6))
-    ttk.Label(about_head, text='关于', font=(face,14,'bold'), foreground='#14324b').pack(side='left')
-    ttk.Label(about_head, text='版本与更新记录', foreground='#6a8299').pack(side='left', padx=(12,0))
-    log_panel = tk.Frame(about, bg='#ffffff', highlightbackground='#d7e3ed', highlightthickness=1, padx=14, pady=10)
+    ttk.Label(about_head, text='关于', font=(face,15,'bold'), foreground=INK).pack(side='left')
+    ttk.Label(about_head, text='版本与更新记录', foreground=MUTED, font=small).pack(side='left', padx=(12,0))
+    log_panel = tk.Frame(about, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=18, pady=10)
     log_panel.pack(fill='x')
     try:
         releases = changelog_releases()
@@ -1255,27 +1388,28 @@ def gui():
         record('面板','关于页更新日志读取失败','WARN')
     if releases:
         current_release = releases[0]
-        row = tk.Frame(log_panel, bg='#ffffff')
-        row.pack(fill='x', pady=(0,5))
-        tk.Label(row, text=current_release['version'], bg='#ffffff', fg='#14324b',
-                 font=(face,13,'bold')).pack(side='left')
+        row = tk.Frame(log_panel, bg=CARD)
+        row.pack(fill='x', pady=(0,8))
+        tk.Label(row, text=current_release['version'], bg=CARD, fg=INK,
+                 font=(face,15,'bold')).pack(side='left')
         if current_release.get('date'):
-            tk.Label(row, text=current_release['date'], bg='#ffffff', fg='#7b90a2',
-                     font=(face,10)).pack(side='left', padx=(10,0))
-        tk.Label(row, text='当前版本', bg='#e6f3f5', fg='#075d70',
-                 font=(face,9,'bold'), padx=7, pady=2).pack(side='right')
+            tk.Label(row, text=current_release['date'], bg=CARD, fg=MUTED,
+                     font=small).pack(side='left', padx=(10,0))
+        tk.Label(row, text='当前版本', bg=ACCENT_SOFT, fg=ACCENT,
+                 font=(face,9,'bold'), padx=8, pady=3).pack(side='right')
         from tkinter.scrolledtext import ScrolledText
-        about_row = tk.Frame(log_panel, bg='#ffffff')
+        about_row = tk.Frame(log_panel, bg=CARD)
         about_row.pack(fill='x')
-        about_log = tk.Text(about_row, wrap='word', width=80, height=10, padx=1, pady=1,
-                           spacing3=0, font=(face,10), background='#ffffff', foreground='#3e596f',
+        about_log = tk.Text(about_row, wrap='char', width=80, height=8, padx=0, pady=0,
+                           spacing3=0, font=(face,10), background=CARD, foreground='#475569',
                            relief='flat', highlightthickness=0, bd=0)
-        about_scroll = ttk.Scrollbar(about_row, orient='vertical', command=about_log.yview)
+        about_scroll = SlimScrollbar(about_row, command=about_log.yview, bg=CARD, width=10)
         about_log.configure(yscrollcommand=about_scroll.set)
         about_log.pack(side='left', fill='both', expand=True)
-        about_scroll.pack(side='right', fill='y')
-        about_log.tag_configure('subheading', font=(face,10,'bold'), foreground='#18465e', spacing1=4, spacing3=1)
-        about_log.tag_configure('item', spacing3=2, lmargin1=8, lmargin2=20)
+        about_scroll.pack(side='right', fill='y', padx=(4,0), pady=2)
+        attach_smooth_wheel(about_log)
+        about_log.tag_configure('subheading', font=(face,10,'bold'), foreground=ACCENT, spacing1=6, spacing3=2)
+        about_log.tag_configure('item', spacing3=3, lmargin1=8, lmargin2=20)
         for group in current_release['groups']:
             if about_log.index('end-1c') != '1.0':
                 about_log.insert('end', '\n', 'item')
@@ -1285,10 +1419,10 @@ def gui():
         about_log.configure(state='disabled')
         about_log.log_view = 'about_changelog'
     else:
-        tk.Label(log_panel, text='无法读取 CHANGELOG.md，请检查安装目录。', bg='#ffffff', fg='#6a8299', font=normal).pack(anchor='w')
+        tk.Label(log_panel, text='无法读取 CHANGELOG.md，请检查安装目录。', bg=CARD, fg=MUTED, font=normal).pack(anchor='w')
     log_footer = ttk.Frame(about)
     log_footer.pack(fill='x', pady=(6,0))
-    ttk.Label(log_footer, text='显示当前版本更新内容', foreground='#7a90a2').pack(side='left')
+    ttk.Label(log_footer, text='显示当前版本更新内容', foreground=MUTED, font=small).pack(side='left')
     more_logs = ttk.Button(log_footer, text='更多往期版本', style='Link.TButton', command=changelog)
     more_logs.pack(side='right')
     if len(releases) <= 1:
@@ -2157,19 +2291,18 @@ def gui():
         if '允许通信' in text:
             users.focus_set()
 
-    style.configure('Link.TButton', padding=(3,0), borderwidth=0, background='#f1f5f9', foreground='#0b5ec2')
-    style.map('Link.TButton', background=[('active','#e3eefb')], foreground=[('active','#0b3f82')])
-    style.map('Start.TButton',background=[('disabled','#cee5e7'),('active','#125775')],foreground=[('disabled','#075963')])
+    style.configure('Link.TButton', padding=(5,2), width=0, borderwidth=0, background=BG, foreground=ACCENT, relief='flat')
+    style.map('Link.TButton', background=[('active','#e6f2f6'),('pressed','#dcebef')], foreground=[('active',ACCENT_DARK),('disabled',MUTED)])
     console_button = buttons['控制台']
     for key,label in [('保存','保存设置'), ('历史','从历史版本加载')]:
         button = buttons[key] = ttk.Button(bar, text=label, width=0, command=lambda k=key: action(k),
                                           style='Link.TButton' if key=='历史' else 'TButton')
         button.pack(side='right' if key=='保存' else 'left', padx=5)
-    buttons['停止'] = ttk.Button(controls, text='停止', width=8, command=lambda: action('停止'))
+    buttons['停止'] = ttk.Button(controls, text='停止', width=6, command=lambda: action('停止'))
     buttons['停止'].pack(side='right')
-    buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=8, command=lambda: action('启动'))
-    buttons['启动'].pack(side='right', padx=(0, 8))
-    note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground='#315674')
+    buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=6, command=lambda: action('启动'))
+    buttons['启动'].pack(side='right', padx=(0,8))
+    note=ttk.Label(base,textvariable=msg,justify='left',wraplength=780,foreground=MUTED,font=small)
     note.pack(fill='x',pady=(1,2))
 
     def confirm_retry(event=None):
@@ -2273,12 +2406,16 @@ def gui():
     log_selector = ttk.Combobox(row, values=('任务日志','系统日志'), state='readonly', width=9)
     log_selector.current(0)
     log_selector.pack(side='left')
-    ttk.Label(row,text='· 只读，可选中复制',foreground='#6a8299').pack(side='left',padx=(6,0))
+    ttk.Label(row,text='· 只读，可选中复制',foreground=MUTED,font=small).pack(side='left',padx=(6,0))
     ttk.Button(row,text='清屏',style='Link.TButton',command=lambda:clear_log()).pack(side='left',padx=(2,0))
-    ttk.Label(row,textvariable=usage,foreground='#6a8299').pack(side='right')
-    history = ScrolledText(base,height=10,width=70,wrap='word',font=normal,state='disabled',background='#f3f7fa',foreground='#203b52')
+    ttk.Label(row,textvariable=usage,foreground=MUTED,font=small).pack(side='right')
+    history = ScrolledText(base,height=10,width=70,wrap='word',font=normal,state='disabled',
+                           background=CARD,foreground=BODY,relief='flat',borderwidth=1,
+                           highlightthickness=1,highlightbackground=BORDER,highlightcolor=ACCENT,
+                           padx=12,pady=9)
+    attach_smooth_wheel(history)
     history.log_view = 'history'
-    history.pack(fill='both',expand=True,pady=4)
+    history.pack(fill='both',expand=True,pady=(4,0))
 
     last_log = None
     log_kind = 'task'
@@ -2412,7 +2549,7 @@ def gui():
         buttons['启动'].configure(text=label)
         bad = '失败' in raw or '暂停' in raw or '异常' in raw
         title = '正在检查' if busy else ('未运行' if label=='启动' else '启动失败' if label=='重新启动' else label)
-        light.config(text=title,fg='#a53221' if bad else '#075b5d',bg='#ffe2d9' if bad else '#cbeae6')
+        light.config(text=title,fg='#b91c1c' if bad else ACCENT,bg='#fee2e2' if bad else ACCENT_SOFT)
         if stopping:
             text='等待当前操作结束，不再接收新任务。'
         elif busy:
@@ -2437,7 +2574,7 @@ def gui():
             msg.set('收信已恢复。')
         elif label=='重试中':
             msg.set('收信异常，后台会自动重试。可停止后修改设置。')
-        note.configure(foreground='#ab3025' if any(k in msg.get() for k in ('失败','未完成','异常','暂停')) else '#315674')
+        note.configure(foreground='#b91c1c' if any(k in msg.get() for k in ('失败','未完成','异常','暂停')) else MUTED)
 
     def refresh():
         try:

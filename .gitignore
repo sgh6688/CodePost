@@ -39,6 +39,8 @@
 !/docs/
 /docs/*
 !/docs/*.md
+!/docs/screenshots/
+!/docs/screenshots/*
 
 # Never commit runtime state, local secrets or generated pages.
 /data/
