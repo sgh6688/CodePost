@@ -222,8 +222,8 @@ footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
   <div id="logTools" class="filter-row" hidden>
     <label class="filter-field"><span>任务编号</span><input id="logJob" placeholder="全部任务" size="14" maxlength="19"></label>
     <label class="filter-field"><span>日志级别</span><select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></label>
-    <button id="exportLogs" class="btn">导出诊断 JSON</button>
-    <span class="note">合并任务和系统日志，仅按起止日期、任务编号、级别筛选；不按关键词或当前日志类别筛选。未设条件时导出全部留存的脱敏记录。</span>
+    <button id="exportLogs" class="btn">导出所选日志</button>
+    <span class="note">按当前类别和筛选条件导出全部匹配的留存日志（脱敏 TXT），不限于页面最近 250 条。</span>
     <span class="note" id="exportStatus" role="status"></span>
   </div>
 </section>
@@ -671,7 +671,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.6.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.6.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -950,7 +950,7 @@ async function consoleRequest(action,data={}){
   const response=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json'},
     cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data),signal:AbortSignal.timeout(action==='facts'?30000:120000)});
   if(!response.ok)throw Error();
-  return response.json();
+  return action==='export'?response.text():response.json();
 }
 const local=location.protocol==='http:'&&location.host===`127.0.0.1:${DATA.viewer?.port}`;
 let complete=false,lastStamp=stamp,revision='',receivedCount=0,requestId=0,factsTimer;
@@ -1273,17 +1273,17 @@ $('bad').onclick=()=>{auditAction('bad');bad=!bad;rememberFilter();render()};
 for(const id of ['logKind','logLevel','logJob'])$(id).onchange=()=>{auditAction(id);render()};
 $('logJob').oninput=render;
 $('exportLogs').onclick=async()=>{
-  const data={start:$('start').value,end:$('end').value,job:$('logJob').value.trim(),level:$('logLevel').value};
-  const status=$('exportStatus');
+  const data={kind:$('logKind').value,q:$('q').value.trim(),bad,start:$('start').value,end:$('end').value,job:$('logJob').value.trim(),level:$('logLevel').value};
+  const status=$('exportStatus'),label=data.kind==='system'?'系统日志':'任务日志';
   if(data.start&&data.end&&data.start>data.end){status.textContent='结束日期不能早于开始日期';return}
   if(data.job&&!/^#?[1-9][0-9]{0,17}$/.test(data.job)){status.textContent='请输入有效的任务编号';return}
-  $('exportLogs').disabled=true;status.textContent='正在整理两类日志…';auditAction('exportLogs');
+  $('exportLogs').disabled=true;status.textContent=`正在整理${label}…`;auditAction('exportLogs');
   try{
-    const rows=await consoleRequest('export',data);
-    if(!Array.isArray(rows))throw new Error();
-    const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(rows)],{type:'application/json'}));
-    a.href=url;a.download='CodePost-diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
-    auditAction('exportReady');status.textContent=`已请求下载 ${rows.length} 条诊断记录（两类日志，仅按日期、任务编号和级别筛选）`;
+    const text=await consoleRequest('export',data);
+    if(!text){auditAction('exportEmpty');status.textContent=`${label}无匹配记录，请调整筛选条件。`;return}
+    const a=document.createElement('a'),url=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));
+    a.href=url;a.download=`CodePost-${data.kind}.txt`;a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    auditAction('exportReady');status.textContent=`已请求下载 ${text.split('\n').length-1} 条${label}（TXT）`;
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
 };

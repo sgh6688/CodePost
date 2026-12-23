@@ -10,11 +10,11 @@ class Storage(unittest.TestCase):
             folder=Path(t)/'data';folder.mkdir()
             with patch.object(audit,'LOG_LIMIT',256,create=True):
                 for n in range(22):audit.log(folder,'日志',str(n)+'x'*90)
-            files=list((folder.parent/'log').glob('*'))
+            files=list((folder/'log').glob('*'))
             self.assertEqual(len(files),3)
             self.assertTrue(all(f.stat().st_size<=256 for f in files))
-            self.assertIn('21x',(folder.parent/'log/CodePost.log').read_text(encoding='utf8'))
-            self.assertEqual({x.name for x in Path(t).iterdir()},{'data','log'})
+            self.assertIn('21x',(folder/'log/CodePost.log').read_text(encoding='utf8'))
+            self.assertEqual({x.name for x in Path(t).iterdir()},{'data'})
 
     def test_both_capacity_reasons(self):
         with tempfile.TemporaryDirectory() as t:
@@ -36,14 +36,14 @@ class Storage(unittest.TestCase):
             db.executemany("insert into jobs(mid,state,delivery,question) values(?,'已有答复','SMTP已接收',?)",[(i,'q'*3200) for i in range(800)])
             db.commit();db.close();audit.publish(f)
             def payload(name):
-                html=(f.parent/'console'/name).read_text(encoding='utf8')
+                html=(f/'console'/name).read_text(encoding='utf8')
                 return json.loads(html.split('id=data>')[1].split('</script>')[0])
             self.assertEqual(len(payload('dashboard.html')['jobs']),100)
-            self.assertLess((f.parent/'console/dashboard.html').stat().st_size,500000)
+            self.assertLess((f/'console/dashboard.html').stat().st_size,500000)
             audit.publish(f,50);old=payload('history.html')['jobs'];self.assertEqual(old[0]['id'],50)
             self.assertEqual(payload('dashboard.html')['jobs'][0]['id'],800)
             self.assertFalse(list(f.glob('*.html')))
-            self.assertEqual({i.name for i in (f.parent/'console').iterdir()},{'dashboard.html','history.html'})
+            self.assertEqual({i.name for i in (f/'console').iterdir()},{'dashboard.html','history.html'})
             msg=audit.capacity(f)
             with patch.object(audit,'DB_LIMIT',1):msg=audit.capacity(f)
             self.assertIn('暂停',msg);self.assertIn('queue.db',msg);self.assertIn('清理主库',msg);self.assertIn('不要删除',msg)

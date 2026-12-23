@@ -153,6 +153,13 @@ class StoragePage(unittest.TestCase):
             until(lambda: len(starts)==4)
             self.assertEqual(starts, [self.source]*3+[self.target])
             error.assert_called_once()
+            rows = desk.audit.export_logs(self.target, {})
+            events = [row['outcome'] for row in rows if row['stage'] == '数据存储']
+            for action in ('清理主库', '迁移数据'):
+                for stage in ('请求操作', '请求停止后台', '后台已停止', '请求恢复后台', '已启动后台进程'):
+                    self.assertIn(action+' · '+stage, events)
+            self.assertIn('清理主库 · 取消确认', events)
+            self.assertIn('迁移数据 · 迁移完成', events)
 
         errors_at_start = []
         checks = []

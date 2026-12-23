@@ -5,6 +5,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 from post import ATTACHMENT_REASONS
@@ -17,7 +18,7 @@ DB_LIMIT = 512 * 1024 * 1024
 
 
 def console_dir(folder):
-    return (folder.parent if folder.name == 'data' else folder) / 'console'
+    return folder / 'console'
 
 
 LOG_TABLES = {'task': 'task_ops', 'system': 'ops'}
@@ -34,8 +35,7 @@ def log_kind(area, detail):
 
 
 def log_path(folder, kind='system'):
-    base = folder.parent if folder.name == 'data' else folder
-    return base / 'log' / ('CodePost.task.log' if kind == 'task' else 'CodePost.log')
+    return folder / 'log' / ('CodePost.task.log' if kind == 'task' else 'CodePost.log')
 
 
 def append_log(folder, line, kind='system'):
@@ -122,7 +122,7 @@ def log(folder, area, detail, level="INFO", *, event_id=None):
 
 
 LOG_STAGES = TASK_AREAS | {'IMAP', 'SMTP', 'OpenCode', '后台', '设置', '控制台', '安全中心',
-                           '帮助', '面板', '自检', '诊断', '心跳', '回环', '快照', '通信', '系统'}
+                           '帮助', '面板', '自检', '诊断', '心跳', '回环', '快照', '通信', '系统', '数据存储'}
 LOG_LEVELS = {'INFO', 'WARN', 'ERROR'}
 OUTCOMES = ('执行超时', '手动终止', '服务曾中断', '模型报告错误', '服务通信或结果处理异常', '前序会话状态异常', '会话创建失败',
             '运行中', '已接收', '安全拦截', '入队', '取出任务', '创建会话', '续接会话', '已定位会话',
@@ -216,6 +216,66 @@ def _failure_hint(row):
     }.get(name)
 
 
+STORAGE_ACTIONS = {'迁移数据', '清理主库', '清理恢复'}
+STORAGE_ERRORS = ERROR_TYPES | {'DatabaseError', 'FileExistsError', 'NotADirectoryError',
+                                'IsADirectoryError', 'JSONDecodeError', 'UnicodeDecodeError', '异常'}
+
+
+def storage_event(folder, action, stage, level='INFO', *, error=None, before=None, after=None):
+    """Log only controlled metadata; never create a missing live database during recovery."""
+    import storage
+    if action not in STORAGE_ACTIONS or stage not in storage.LOG_STAGES or level not in LOG_LEVELS:
+        return
+    parts = [action, stage]
+    if error is not None:
+        name = type(error).__name__
+        parts.append(name if name in STORAGE_ERRORS else '异常')
+        if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):
+            reason = storage.LOG_REASONS.get(error.args[0])
+            if reason:
+                parts.append(reason)
+        for key in ('errno', 'winerror', 'sqlite_errorcode'):
+            code = getattr(error, key, None)
+            if type(code) is int and abs(code) <= 999999:
+                parts.append(f'{key}={code}')
+    for key, size in (('清理前', before), ('清理后', after)):
+        if type(size) is int and 0 <= size < 2**63:
+            parts.append(f'{key}={size}B')
+    detail = ' · '.join(parts)
+    from datetime import datetime
+    stamp = datetime.now().isoformat(' ', timespec='milliseconds')
+    try:
+        append_log(folder, f'{stamp}  {level:<5} 数据存储 | {detail}\n')
+    except OSError:
+        pass
+
+
+def _storage_diagnostic(row, text):
+    # Historical detail is untrusted even if the current writer uses a fixed vocabulary.
+    import storage
+    parts = text.split(' · ')
+    if len(parts) < 2 or parts[0] not in STORAGE_ACTIONS or parts[1] not in storage.LOG_STAGES:
+        return row
+    row['outcome'] = ' · '.join(parts[:2])
+    for part in parts[2:]:
+        if part in STORAGE_ERRORS:
+            row['error_type'] = part
+        elif part in storage.LOG_REASONS.values():
+            row['reason'] = part
+        elif re.fullmatch(r'(errno|winerror|sqlite_errorcode)=-?[0-9]{1,6}', part):
+            key, value = part.split('=')
+            row['context'][key] = int(value)
+        elif re.fullmatch(r'清理[前后]=[0-9]{1,19}B', part):
+            key, value = part.split('=')
+            row['context'][key] = value
+        else:
+            break
+    hint = _failure_hint(row)
+    if hint:
+        row['hint'] = hint
+    return row
+
+
 def diagnostic_row(kind, stamp, area, detail, level):
     # Never return a free-form substring. Only decode known prefixes, before any
     # subject, address, attachment name, model output or exception description.
@@ -223,12 +283,25 @@ def diagnostic_row(kind, stamp, area, detail, level):
     row = dict(kind=kind, time=stamp, stage=area if area in LOG_STAGES else '其他',
                level=level if level in LOG_LEVELS else 'UNKNOWN', context=context)
     text = detail if isinstance(detail, str) else ''
+    if area == '数据存储':
+        row['outcome'] = '记录'
+        return _storage_diagnostic(row, text)
     ref = re.match(r'(流水 |任务 )?#([1-9][0-9]{0,17})(?: |$)', text)
     if ref and area in LOG_STAGES:
         row['intake' if ref[1] == '流水 ' else 'job'] = int(ref[2])
         text = text[ref.end():].removeprefix('· ')
     row['outcome'] = next((key for key in OUTCOMES if text.startswith(key)),
                           {'ERROR':'异常', 'WARN':'警告'}.get(level, '记录'))
+    if area in ('设置','后台'):
+        # Older releases recorded storage events under general settings or worker.
+        first = text.partition(' · ')[0]
+        if first in {'开始迁移数据', '取消迁移数据', '取消清理主库', '清理主库完成',
+                     '数据已校验并切换，原目录保留', '迁移数据失败', '清理主库失败', '恢复启动失败'}:
+            row['outcome'] = first
+    elif area == '控制台':
+        action = text.partition(' · ')[0]
+        if action in ACTIONS.values():
+            row['outcome'] = action
     received = re.match(r'已接收 · 流水 #([0-9]{1,18}) · UID ([0-9]{1,10})(?: |$)', text)
     if area == '收件' and received:
         row['intake'], context['uid'] = map(int, received.groups())
@@ -268,11 +341,53 @@ def diagnostic_row(kind, stamp, area, detail, level):
     return row
 
 
+@lru_cache(maxsize=4)
+def _storage_lines(path, mtime, size, inode):
+    # Desktop polls frequently. Re-read only files changed since the last pass.
+    marker = '数据存储 | '.encode('utf8')
+    with path.open('rb') as stream:
+        raw = stream.read(LOG_LIMIT + 4096)
+    return tuple(line for line in raw.splitlines() if marker in line) if marker in raw else ()
+
+
+def storage_records(folder):
+    # During a failed cleanup even adding an ops row would change the source DB.
+    # Read only fixed-format storage events from bounded system log rotations.
+    import storage
+    path = log_path(folder)
+    if not path.parent.is_dir() or path.parent.resolve() != folder.resolve() / 'log':
+        return
+    pattern = re.compile(r'([0-9-]{10} [0-9:]{8}\.[0-9]{3})  (INFO |WARN |ERROR) 数据存储 \| (.{1,512})')
+    for suffix in ('.2', '.1', ''):
+        file = path.with_name(path.name + suffix)
+        try:
+            if not storage._safe(file):
+                continue
+            info = file.stat()
+            lines = _storage_lines(file, info.st_mtime_ns, info.st_size, info.st_ino)
+        except (OSError, ValueError):
+            continue
+        for line in lines:
+            match = pattern.fullmatch(line.decode('utf8', errors='replace'))
+            if match:
+                stamp, severity, text = match.groups()
+                row = diagnostic_row('system', stamp, '数据存储', text, severity.strip())
+                if row['outcome'] != '记录':
+                    fields = [row['outcome']]
+                    fields.extend(row[k] for k in ('error_type', 'reason') if k in row)
+                    fields.extend(f'{k}={v}' for k,v in row['context'].items())
+                    yield stamp, '数据存储', ' · '.join(fields), severity.strip()
+
+
 def export_logs(folder, data):
     from datetime import date
     if not isinstance(data, dict):
         raise ValueError('Invalid filters')
     start, end, job, level = (data.get(k, '') for k in ('start', 'end', 'job', 'level'))
+    selected, query, bad = data.get('kind'), data.get('q', ''), data.get('bad', False)
+    if ('kind' in data and selected not in ('task', 'system')) or not isinstance(query, str) or type(bad) is not bool:
+        raise ValueError('Invalid selection')
+    query = query.strip().lower()
     for day in (start, end):
         if not isinstance(day, str) or (day and date.fromisoformat(day).isoformat() != day):
             raise ValueError('Invalid date')
@@ -289,15 +404,43 @@ def export_logs(folder, data):
         init(db)
         db.execute('BEGIN')
         for kind, table in LOG_TABLES.items():
-            for record in db.execute(f'SELECT stamp,area,detail,level FROM {table} ORDER BY id'):
+            if selected and kind != selected:
+                continue
+            records = db.execute(f'SELECT stamp,area,detail,level FROM {table} ORDER BY id')
+            if kind == 'system':
+                from itertools import chain
+                records = chain(records, storage_records(folder))
+            for record in records:
                 if isinstance(record[0], str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?', record[0]):
                     day = record[0][:10]
                     if (start and day < start) or (end and day > end) or (level and record[3] != level):
                         continue
-                    row = diagnostic_row(kind, *record)
-                    if not job or row.get('job') == job:
-                        rows.append(row)
+                    # Match the panel's 512-character preview, not redacted labels or hidden metadata.
+                    _, area, detail, severity = record
+                    if bad and severity == 'INFO':
+                        continue
+                    if query and query not in f'{area} · {str(detail)[:512]}'.lower():
+                        continue
+                    if job and not re.match(rf'^(?:任务 )?#{job}(?: |$)', detail or ''):
+                        continue
+                    rows.append(diagnostic_row(kind, *record))
     return sorted(rows, key=lambda row: row['time'])
+
+
+def log_line(row):
+    """One line per sanitized diagnostic. Never fall back to the original log."""
+    parts = [row['time'], row['level'], row['stage']]
+    for key, prefix in (('job', '#'), ('intake', '流水#')):
+        if key in row:
+            parts.append(prefix + str(row[key]))
+    parts.append(row['outcome'])
+    for key in ('error_type','reason'):
+        if row.get(key):
+            parts.append(row[key])
+    parts.extend(f'{key}={value}' for key, value in row['context'].items())
+    if row.get('hint'):
+        parts.append(row['hint'])
+    return ' '.join(parts)
 
 
 def atomic(path, content):
@@ -327,7 +470,7 @@ ACTIONS = {
     'closeInbox':'关闭扫描结果','preview':'查看候选正文','previewError':'候选正文读取失败',
     'stopJob':'确认终止任务','keepJob':'取消终止','stopAccepted':'已受理终止请求','stopDenied':'未受理终止请求',
     'logKind':'切换日志类别','logJob':'日志任务筛选','logLevel':'日志级别筛选',
-    'exportLogs':'请求导出诊断','exportReady':'诊断下载已请求','exportError':'诊断导出失败',
+    'exportLogs':'请求导出所选日志','exportReady':'所选日志下载已请求','exportError':'所选日志导出失败','exportEmpty':'导出无匹配日志',
     'security':'安全中心（只读）','reloadPolicy':'重新读取安全策略','showDefault':'请求查看默认 ZIP 口令',
     'policyError':'安全策略读取失败，请从飞笺重新打开控制台',
     'open':'打开或刷新','exit':'离开页面','flow':'收件流水','tasks':'会话任务','failed':'异常件',
@@ -443,14 +586,16 @@ class KeyViewer:
                         data = json.loads(self.rfile.read(size).decode('utf8'))
                         if not isinstance(data, dict):
                             raise ValueError()
-                        value = commands.dispatch(self.path[len(prefix):], data)
-                        content = json.dumps(value, ensure_ascii=False).encode('utf8')
+                        action = self.path[len(prefix):]
+                        value = commands.dispatch(action, data)
+                        plain = action == 'export'
+                        content = (value if plain else json.dumps(value, ensure_ascii=False)).encode('utf8')
                     except (ValueError, OverflowError, RecursionError):
                         return self.send_error(403)
                     except Exception as exc:
                         access('本机操作失败 · ' + type(exc).__name__, 'ERROR')
                         return self.send_error(503)
-                    return self.respond(content, 'application/json')
+                    return self.respond(content, 'text/plain' if plain else 'application/json', local_only=True)
                 if (self.path not in ('/','/events','/security','/default-key') or
                         self.headers.get_all('Origin') not in (['null'], ['http://' + authority]) or
                         self.headers.get_content_type() != 'text/plain'):
@@ -527,13 +672,14 @@ class KeyViewer:
                 access('读取安全中心 · 只读','INFO')
                 self.respond(json.dumps(policy,ensure_ascii=False).encode('utf8'))
 
-            def respond(self, value, mime='text/plain'):
+            def respond(self, value, mime='text/plain', *, local_only=False):
                 self.send_response(200)
                 self.send_header('Content-Type',mime+'; charset=utf-8')
                 self.send_header('Referrer-Policy','no-referrer')
                 self.send_header('X-Frame-Options','DENY')
-                self.send_header('Cross-Origin-Resource-Policy','same-origin' if mime != 'text/plain' else 'cross-origin')
-                if mime == 'text/plain':
+                cross_origin = mime == 'text/plain' and not local_only
+                self.send_header('Cross-Origin-Resource-Policy','cross-origin' if cross_origin else 'same-origin')
+                if cross_origin:
                     self.send_header('Access-Control-Allow-Origin','null')
                 self.send_header('Cache-Control','no-store')
                 self.send_header('X-Content-Type-Options','nosniff')
@@ -1159,6 +1305,12 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             stats=stats,
             issues=[],
         )
+        if not live and full:
+            system = payload['ops']['system']
+            extra = [dict(stamp=t,area=a,detail=d,level=l) for t,a,d,l in storage_records(files_root.parent)]
+            system.extend(reversed(extra))
+            system.sort(key=lambda x:x['stamp'] or '', reverse=True)
+            del system[250:]
         payload['health'], diagnostics = _observations(db, tables)
         exceptions = {e['job']: e for e in rows('SELECT job,code,elapsed,minutes FROM exceptions')} if 'exceptions' in tables else {}
 

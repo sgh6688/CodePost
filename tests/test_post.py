@@ -764,8 +764,8 @@ class Tests(unittest.TestCase):
             ):
                 desk.worker()
                 cred.assert_called_once_with(C["account"])
-            page = (Path(d) / "console/dashboard.html").read_text(encoding="utf8")
-            log = (Path(d) / "log/CodePost.log").read_text(encoding="utf8")
+            page = (desk.home / "console/dashboard.html").read_text(encoding="utf8")
+            log = (desk.home / "log/CodePost.log").read_text(encoding="utf8")
             self.assertIn("sample-answer", page)
             self.assertIn("trace-sample", page)
             self.assertNotIn("trace-sample", log)
@@ -840,7 +840,7 @@ class Tests(unittest.TestCase):
             f.mkdir()
             audit.log(f, "IMAP", "开始登录")
             self.assertIn(
-                "开始登录", (f.parent / "log/CodePost.log").read_text(encoding="utf8")
+                "开始登录", (f / "log/CodePost.log").read_text(encoding="utf8")
             )
             self.assertFalse((f.parent / "console/dashboard.html").exists())
 

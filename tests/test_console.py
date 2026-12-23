@@ -412,7 +412,7 @@ class Ledger(unittest.TestCase):
                     self.assertEqual(len(scopes['by_security']), 1)
                     self.assertEqual(scopes['by_security'][0]['code'], 'S1-01')
                     self.assertEqual(scopes['top_senders'][0]['total'], 3)
-                tasks = self.payload(home.parent / 'console' / 'tasks.html')
+                tasks = self.payload(home / 'console' / 'tasks.html')
                 self.assertEqual(tasks['page_kind'], 'tasks')
                 self.assertEqual(tasks['jobs'], data['jobs'])
                 self.assertEqual([j['id'] for j in data['jobs']], [2])

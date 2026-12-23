@@ -41,6 +41,104 @@ class Logs(unittest.TestCase):
         self.assertEqual((7, 3, 25), (item['job'], item['intake'], item['context']['uid']))
         err, = [e for e in rows if e['stage']=='投递']
         self.assertEqual(('回复失败', 'TimeoutError', 60), (err['outcome'], err['error_type'], err['context']['errno']))
+    def test_real_storage_export_and_paths(self):
+        import os
+        import post
+        from unittest.mock import patch
+        from inbox_console import Console
+        from test_post import C, mail
+        root = self.home.resolve()
+        origin = root/'source'
+        origin.mkdir()
+        target = root/'chosen'/'data'
+        target.mkdir(parents=True)
+        with patch.dict(os.environ, CODEPOST_PROFILE_DIR=str(root/'profile')):
+            desk.save_profile(dict(C, data_dir=str(origin)))
+            with closing(post.open_db(origin/'queue.db')) as db, db:
+                post.enqueue(db,mail(),C)
+                post.step(db,C,lambda:'sid',lambda *_:'answer',lambda _:None)
+                db.execute('UPDATE archive SET answer=?',('a'*700000,))
+            audit.publish_console(origin)
+            (origin/'console'/'unrelated.html').write_text('do not copy')
+            desk.move_data(origin,target)
+            self.assertFalse((target/'console').exists())
+            desk.cleanup_data(target)
+            console=Console(target)
+            self.assertIn('迁移完成',desk.log_text(target,'system'))
+            self.assertIn('清理完成',desk.log_text(target,'system'))
+            for action, stages in [('迁移数据', ['复制文件','迁移完成']), ('清理主库',['备份主库','替换主库','清理完成','清理前=','清理后='])]:
+                txt=console.dispatch('export',dict(kind='system',q=action))
+                for stage in stages:
+                    self.assertIn(stage,txt)
+                self.assertTrue(all(action in line for line in txt.splitlines()))
+                self.assertNotIn(str(root),txt)
+            with self.assertRaises(ValueError):
+                desk.move_data(target,origin)
+            err=console.dispatch('export',dict(kind='system',q='迁移数据',bad=True))
+            self.assertIn('目标目录不是空目录',err)
+            self.assertEqual(audit.publish_console(target),target/'console/records.html')
+            self.assertFalse((target/'console/unrelated.html').exists())
+            self.assertTrue((target/'log/CodePost.log').is_file())
+            self.assertEqual(list(target.parent.iterdir()),[target])
+
+    def test_older_history_and_exception_filters(self):
+        audit.log(self.home,'设置','迁移数据失败 · 目标目录不是空目录','ERROR')
+        audit.log(self.home,'设置','清理主库完成')
+        audit.log(self.home,'设置','开始迁移数据')
+        audit.log(self.home,'设置','取消迁移数据')
+        audit.console_event(self.home,['a'*32,1700000000000,'exportReady',0])
+        with closing(sqlite3.connect(self.home/'queue.db')) as db, db:
+            db.execute("UPDATE ops SET stamp='2026-01-02 00:00:00'")
+            db.executemany("INSERT INTO ops VALUES(NULL,'2026-01-03 00:00:00','设置','迁移数据失败','ERROR')",[()]*251)
+        selection = dict(kind='system',q='迁移数据',bad=True,start='2026-01-02',end='2026-01-02')
+        line, = [audit.log_line(r) for r in audit.export_logs(self.home,selection)]
+        self.assertIn('迁移数据失败',line)
+        self.assertIn('目标目录不是空目录',line)
+        self.assertEqual(len(audit.export_logs(self.home, dict(kind='system',q='迁移数据'))),254)
+        for label in ['清理主库完成','开始迁移数据','取消迁移数据','所选日志下载已请求']:
+            item, = audit.export_logs(self.home,dict(kind='system',q=label))
+            self.assertIn(label,audit.log_line(item))
+
+    def test_selected_logs(self):
+        audit.log(self.home, 'IMAP', '轮询完成 · SECRET')
+        audit.log(self.home, '队列', '#7 入队 · SECRET')
+        audit.log(self.home, 'OpenCode', '#7 处理异常 · TimeoutError · errno=60 · SECRET', 'ERROR')
+        audit.log(self.home, 'OpenCode', '#78 处理异常', 'ERROR')
+        audit.log(self.home, 'OpenCode', '#7 开始处理')
+        params = dict(kind='task', q='  oPenCode · #7 ', job='#7', bad=True)
+        row, = audit.export_logs(self.home, params)
+        line = audit.log_line(row)
+        self.assertIn('OpenCode',line)
+        self.assertIn('#7',line)
+        self.assertIn('errno=60',line)
+        self.assertNotIn('SECRET',line)
+        self.assertNotIn('\n',line)
+        for extra in [dict(level='INFO'), dict(kind='system'), dict(q='impossible')]:
+            self.assertEqual(audit.export_logs(self.home, params | extra), [])
+        for data in [dict(kind=''),dict(kind=[]),dict(bad='false'),dict(q=7)]:
+            with self.assertRaises(ValueError):
+                audit.export_logs(self.home, data)
+
+    def test_storage_event_export_without_secrets(self):
+        import storage
+        from unittest.mock import patch
+        params = dict(kind='system', q='迁移数据', bad=True)
+        with patch.object(storage,'LOG_STAGES',{'复制校验'},create=True), patch.object(storage,'LOG_REASONS',{'副本无效':'副本无效'},create=True):
+            audit.storage_event(self.home,'迁移数据','复制校验')
+            self.assertFalse((self.home/'queue.db').exists())
+            audit.log(self.home,'设置','已保存')
+            audit.storage_event(self.home,'迁移数据','复制校验','ERROR',error=PermissionError(13,'SECRET'),before=20480,after=4096)
+            audit.storage_event(self.home,'迁移数据','复制校验','ERROR',error=ValueError('副本无效'))
+            audit.append_log(self.home,'2026-12-23 23:59:59.100  ERROR 数据存储 | 迁移数据 · 复制校验 · SECRET\n')
+            lines = [audit.log_line(r) for r in audit.export_logs(self.home, params)]
+            for label in ('迁移数据','复制校验','PermissionError','errno=13','20480','4096'):
+                self.assertIn(label,lines[0])
+            self.assertIn('副本无效',lines[1])
+            self.assertEqual(len(lines),3)
+            self.assertNotIn('SECRET',str(lines))
+            self.assertNotIn('SECRET',str(list(audit.storage_records(self.home))))
+            self.assertNotIn('SECRET',str(audit.log_path(self.home).read_text(encoding='utf8').splitlines()[:-1]))
+
     def test_migrate_and_filter(self):
         with closing(sqlite3.connect(self.home / 'queue.db')) as db, db:
             db.execute('CREATE TABLE ops(id INTEGER PRIMARY KEY,stamp TEXT,area TEXT,detail TEXT,level TEXT)')
@@ -67,6 +165,7 @@ class Logs(unittest.TestCase):
             pass
         audit.log(self.home, '队列', '#7 入队 · SECRET')
         audit.log(self.home, 'IMAP', '轮询完成')
+        audit.storage_event(self.home,'清理主库','检查当前目录','ERROR',error=PermissionError(13,'SECRET'))
         with audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
             audit.publish_console(self.home,viewer)
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
@@ -78,15 +177,49 @@ class Logs(unittest.TestCase):
             page.select_option('#logKind','system')
             self.assertIn('轮询完成', page.inner_text('#logs'))
             self.assertNotIn('入队', page.inner_text('#logs'))
-            self.assertIn('不按关键词或当前日志类别',page.inner_text('#logTools'))
+            self.assertEqual(page.inner_text('#exportLogs'),'导出所选日志')
             page.fill('#q','no-match')
+            downloads=[]
+            page.on('download',downloads.append)
+            page.click('#exportLogs')
+            page.wait_for_selector('#exportStatus:has-text("无匹配")')
+            self.assertEqual(downloads,[])
+            page.fill('#q','轮询完成')
+            with page.expect_download() as download:
+                page.click('#exportLogs')
+            self.assertIn('轮询完成',download.value.path().read_text(encoding='utf-8-sig'))
+            page.select_option('#logKind','task')
+            page.fill('#q','队列 · #7')
             page.fill('#logJob','7')
             page.select_option('#logLevel','INFO')
             with page.expect_download() as download:
                 page.click('#exportLogs')
-            item, = json.loads(download.value.path().read_text(encoding='utf8'))
-            self.assertEqual(item['job'],7)
-            self.assertNotIn('SECRET', str(item))
+            self.assertTrue(download.value.suggested_filename.endswith('.txt'))
+            line, = download.value.path().read_text(encoding='utf-8-sig').splitlines()
+            self.assertIn('#7',line)
+            self.assertIn('入队',line)
+            self.assertNotIn('SECRET',line)
+            self.assertNotIn('轮询完成',line)
+            page.click('#bad')
+            page.click('#exportLogs')
+            page.wait_for_selector('#exportStatus:has-text("无匹配")')
+            self.assertEqual(len(downloads),2)
+            page.click('#reset')
+            page.select_option('#logKind','system')
+            page.fill('#q','清理主库')
+            page.select_option('#logLevel','ERROR')
+            self.assertIn('检查当前目录',page.inner_text('#logs'))
+            day=page.inner_text('#logs .log-time')[:10]
+            page.fill('#start',day)
+            page.fill('#end',day)
+            with page.expect_download() as download, page.expect_response('**/export') as response:
+                page.click('#exportLogs')
+            self.assertIn('text/plain',response.value.headers['content-type'])
+            self.assertEqual(response.value.headers['cross-origin-resource-policy'],'same-origin')
+            line, = download.value.path().read_text(encoding='utf8').splitlines()
+            self.assertIn('清理主库 · 检查当前目录',line)
+            self.assertIn('errno=13',line)
+            self.assertNotIn('SECRET',line)
             browser.close()
     @unittest.skipUnless(__import__('os').environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
     def test_desktop_switch(self):

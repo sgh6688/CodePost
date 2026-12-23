@@ -36,7 +36,7 @@ class Manual(unittest.TestCase):
     def api(self, name, data=None):
         status, body = self.request(self.base + name, data or {})
         self.assertEqual(status, 200)
-        return json.loads(body)
+        return body.decode('utf8') if name == 'export' else json.loads(body)
 
     def test_unconfigured_console_has_no_live_jobs(self):
         post.enqueue(self.db, mail(), C)
@@ -47,9 +47,10 @@ class Manual(unittest.TestCase):
         from types import SimpleNamespace
         scheduler = SimpleNamespace(status=lambda folder, c: [c['key']], cancel=lambda folder, n: n == 7)
         with patch.dict('sys.modules', scheduler=scheduler), patch.object(audit, 'export_logs', create=True,
-                                                                         side_effect=lambda folder, d: [d['kind']]):
+                                                                         side_effect=lambda folder, d: [audit.diagnostic_row(d['kind'], '2026-01-01 09:00:00', '队列', '#7 入队', 'INFO')]):
             self.assertEqual(self.api('status'), [C['key']])
-            self.assertEqual(self.api('export', {'kind': 'task'}), ['task'])
+            self.assertEqual(self.api('export', {'kind': 'task'}), '2026-01-01 09:00:00 INFO 队列 #7 入队\r\n')
+            self.assertEqual(self.request(self.base+'export', {})[0], 403)
             for value in (False, 'true', 1):
                 self.assertEqual(self.request(self.base + 'cancel', {'confirmed': value, 'id': 7})[0], 403)
             self.assertEqual(self.api('cancel', {'confirmed': True, 'id': '7'}), {'ok': True})
@@ -435,10 +436,10 @@ class Manual(unittest.TestCase):
                 self.viewer = viewer
                 url = urlsplit(viewer.url)
                 self.origin, self.base = 'http://' + url.netloc, url.path.rsplit('/', 1)[0] + '/'
-                future = pool.submit(self.api, 'export')
+                future = pool.submit(self.api, 'export', {'kind':'system'})
                 self.assertTrue(started.wait(2))
             self.assertTrue(finished.is_set())
-            self.assertEqual(future.result(), [])
+            self.assertEqual(future.result(), '')
 
     def test_http_local_file_actions(self):
         import os

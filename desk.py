@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from time import time as wall_clock
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 import managed
@@ -19,7 +19,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.6.0'
+VERSION = '2.6.1'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -248,16 +248,17 @@ def startup_home():
             # A swap interrupted before startup may have left no usable root DB.
             # Never open/create one until recovery has inspected this generation.
             if os.path.lexists(active / '.codepost'):
-                handle = lock_open(active)
-                if handle is None:
-                    state = storage.cleanup_state(active)
-                    if state and state['phase'] in ('staging', 'swapping'):
-                        raise ValueError('主库清理尚未结束，请稍后重新启动')
-                else:
-                    try:
+                with ExitStack() as locks, storage.Trace(active, '清理恢复') as trace:
+                    trace.mark('获取后台锁')
+                    handle = lock_open(active)
+                    if handle is None:
+                        trace.mark('检查清理状态')
+                        state = storage.cleanup_state(active)
+                        if state and state['phase'] in ('staging', 'swapping'):
+                            raise ValueError('主库清理尚未结束，请稍后重新启动')
+                    else:
+                        locks.callback(lock_close, handle)
                         storage.recover_cleanup(active)
-                    finally:
-                        lock_close(handle)
             if not (active / 'queue.db').is_file():
                 raise ValueError('当前目录缺少 queue.db，请恢复数据后重试；不会自动启用旧副本')
             return active
@@ -267,33 +268,42 @@ def startup_home():
 
 
 def cleanup_data(root):
-    handle = lock_open(root)
-    if handle is None:
-        raise ValueError('数据目录正被占用，请稍后重试')
-    try:
+    with ExitStack() as locks, storage.Trace(root, '清理主库') as trace:
+        trace.mark('获取后台锁')
+        handle = lock_open(root)
+        if handle is None:
+            raise ValueError('数据目录正被占用，请稍后重试')
+        locks.callback(lock_close, handle)
+        trace.mark('检查当前目录')
         if json.loads(profile_path().read_text(encoding='utf8')).get('data_dir') != str(root):
             raise ValueError('数据目录已变更，请重新启动')
         db = root / 'queue.db'
         previous_size = db.stat().st_size
         storage.cleanup_in_place(root)
-        return previous_size, db.stat().st_size
-    finally:
-        lock_close(handle)
+        size = db.stat().st_size
+        trace.mark('清理完成', before=previous_size, after=size)
+        return previous_size, size
 
 
 def move_data(source, target, *, upgrade=False):
-    target = storage.checked(target, source=source)
-    if not upgrade:
-        shared = profile_path()
-        if not shared.is_file() or json.loads(shared.read_text(encoding='utf8')).get('data_dir') != str(source):
-            raise ValueError('数据目录已变更，请重新启动')
-        if not (source / 'queue.db').is_file():
-            raise ValueError('原数据库不可用，请恢复后重试')
-    handle = lock_open(source) if source.is_dir() else lock_open(profile_folder(), 'setup.lock')
-    if handle is None:
-        raise ValueError('数据目录正被占用，请稍后重试')
-    try:
-        with storage.staged_copy(source, target):
+    # Do not modify legacy data or create a log tree on first installation.
+    with ExitStack() as locks, storage.Trace(None if upgrade else source, '迁移数据') as trace:
+        trace.mark('检查目标目录')
+        target = storage.checked(target, source=source)
+        if not upgrade:
+            trace.mark('检查当前目录')
+            shared = profile_path()
+            if not shared.is_file() or json.loads(shared.read_text(encoding='utf8')).get('data_dir') != str(source):
+                raise ValueError('数据目录已变更，请重新启动')
+            if not (source / 'queue.db').is_file():
+                raise ValueError('原数据库不可用，请恢复后重试')
+        trace.mark('获取后台锁')
+        handle = lock_open(source) if source.is_dir() else lock_open(profile_folder(), 'setup.lock')
+        if handle is None:
+            raise ValueError('数据目录正被占用，请稍后重试')
+        locks.callback(lock_close, handle)
+        with storage.staged_copy(source, target, upgrade=upgrade):
+            trace.mark('切换配置')
             cfg = target / 'settings.json'
             if cfg.exists():
                 c = dict(load(cfg), data_dir=str(target))
@@ -309,9 +319,10 @@ def move_data(source, target, *, upgrade=False):
                 tmp = profile_path().with_suffix('.new')
                 tmp.write_text(json.dumps({'data_dir': str(target)}), encoding='utf8')
                 tmp.replace(profile_path())
+        if not upgrade:
+            trace.folder = target
+            trace.mark('迁移完成')
         return target
-    finally:
-        lock_close(handle)
 
 
 def lock_open(folder=None, name="worker.lock"):
@@ -575,8 +586,14 @@ def log_text(folder, kind='task'):
     try:
         with closing(sqlite3.connect(dbfile.resolve().as_uri()+'?mode=ro', uri=True,timeout=.15)) as db:
             table = audit.LOG_TABLES[kind]
-            rows = db.execute(f'SELECT stamp,level,area,detail FROM {table} ORDER BY id DESC LIMIT 120').fetchall()
-        return '\n'.join(f'{t[11:19]}  {level}  {area} | {detail}' for t,level,area,detail in reversed(rows))
+            rows = []
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                rows = db.execute(f'SELECT stamp,level,area,detail FROM {table} ORDER BY id DESC LIMIT 120').fetchall()
+        if kind == 'system':
+            events = [(t,l,a,d) for t,a,d,l in audit.storage_records(folder)]
+            rows.extend(reversed(events))
+            rows.sort(key=lambda r:r[0], reverse=True)
+        return '\n'.join(f'{t[11:19]}  {level}  {area} | {detail}' for t,level,area,detail in reversed(rows[:120]))
     except sqlite3.Error:
         return ''
 
@@ -1336,6 +1353,7 @@ def gui():
         if private or migrate.instate(['disabled']):
             return
         action = '清理主库' if trim else '迁移数据'
+        storage.event(home, action, '请求操作')
         folder = None
         if trim:
             prompt = ('清除所有已成功投递的普通问答正文及对应来信正文，不分日期。\n'
@@ -1343,18 +1361,19 @@ def gui():
         else:
             folder = filedialog.askdirectory(title='迁移数据 · 选择本机空目录', mustexist=True, parent=root)
             if not folder:
-                record('设置', '取消迁移数据')
+                storage.event(home, action, '取消选择目录')
                 return
             prompt = f'从 {home}\n复制到 {folder}\n校验通过后切换，原目录保留，仍占磁盘。'
         if child is not None:
             prompt += '\n程序会自动停止后台，操作结束后恢复运行。'
         if not messagebox.askyesno(action, prompt + f'\n操作期间请勿关闭程序。确认{action}？',
                                    parent=root, default='no'):
-            record('设置', '取消'+action)
+            storage.event(home, action, '取消确认')
             return
         # Native dialogs run a nested event loop: check ownership and tasks again.
         sync()
         if private or migrate.instate(['disabled']):
+            storage.event(home, action, '操作条件已变化', 'WARN')
             msg.set(storage_state.get())
             return
         storage_action = action
@@ -1362,12 +1381,12 @@ def gui():
         if resume_worker:
             try:
                 stop.touch()
-            except OSError:
+            except OSError as exc:
                 storage_action = ''
-                record('设置', action+'失败 · 无法请求停止后台', 'ERROR')
+                storage.event(home, action, '请求停止后台', 'ERROR', error=exc)
                 messagebox.showerror(action+'失败', '无法请求停止后台，请检查目录权限。', parent=root)
                 return
-            record('后台', action+' · 请求停止')
+            storage.event(home, action, '请求停止后台')
             msg.set('正在等待后台退出，请勿关闭程序…')
         sync()
 
@@ -1381,14 +1400,18 @@ def gui():
                 return
             try:
                 sync()
+                if resume_worker:
+                    storage.event(home, action, '后台已停止')
                 problem = apply_storage(action, folder)
             finally:
                 storage_action = ''
                 if resume_worker and not closing_app:
                     try:
+                        storage.event(home, action, '请求恢复后台')
                         start_worker()
+                        storage.event(home, action, '已启动后台进程')
                     except Exception as exc:
-                        record('后台', '恢复启动失败 · '+type(exc).__name__, 'ERROR')
+                        storage.event(home, action, '请求恢复后台', 'ERROR', error=exc)
                         msg.set(msg.get()+' · 后台未恢复，请核对后重新启动。')
                 sync()
             if problem:
@@ -1411,8 +1434,11 @@ def gui():
             if trim:
                 previous_size, size = cleanup_data(home)
             else:
-                old = load(cfg) if cfg.exists() else {}
-                record('设置', '开始迁移数据')
+                try:
+                    old = load(cfg) if cfg.exists() else {}
+                except Exception as exc:
+                    storage.event(home, action, '读取配置', 'ERROR', error=exc)
+                    raise
                 home = move_data(home, Path(folder))
                 cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
                 location.set(str(home))
@@ -1420,26 +1446,6 @@ def gui():
                 update_storage_state('后台已停止，可迁移')
         except Exception as exc:
             raw = str(exc)
-            label = next((name for key, name in (
-                ('请选择空目录', '目标目录不是空目录'),
-                ('目标已有数据或日志', '目标目录已有数据'),
-                ('数据目录必须在程序目录之外', '目录位于程序目录内'),
-                ('数据目录不能与原目录、日志或控制台重叠', '目录与原目录重叠'),
-                ('请选择本机绝对路径', '非本机绝对路径'),
-                ('请选择可用的本机磁盘', '磁盘不可用'),
-                ('数据目录不可用', '数据目录不可用'),
-                ('数据目录已变更', '数据目录已变更'),
-                ('原数据库不可用', '原数据库不可用'),
-                ('数据目录正被占用', '数据目录正被占用'),
-                ('空间不足', '磁盘空间不足'),
-                ('没有可释放', '没有可释放的主库空间'),
-                ('文件复制校验失败', '复制校验失败'),
-                ('数据库完整性校验失败', '数据库完整性校验失败'),
-                ('附件缺失或校验失败', '附件校验失败'),
-                ('链接或重解析点', '数据含链接或重解析点'),
-            ) if key in raw), type(exc).__name__)
-            if label != '数据目录正被占用':
-                record('设置', action+'失败 · ' + label, 'ERROR')
             msg.set(action+'失败，仍使用原目录。')
             if isinstance(exc, PermissionError):
                 reason = '无法访问文件，请检查目录权限并关闭占用文件的程序。'
@@ -1454,10 +1460,8 @@ def gui():
             return '仍使用原目录。\n' + reason
         else:
             if trim:
-                record('设置', '清理主库完成')
                 msg.set(f'主库 {previous_size/1048576:.2f} → {size/1048576:.2f} MiB')
             else:
-                record('设置', '数据已校验并切换，原目录保留')
                 msg.set('已切换到新位置，原目录保留。请重新打开控制台查看。')
                 if old:
                     audit.settings(home, old, dict(old, data_dir=str(home)), False, False)

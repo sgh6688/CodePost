@@ -9,9 +9,95 @@ import sqlite3
 import shutil
 import tempfile
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import audit
+
+
+LOG_STAGES = frozenset({
+    '请求操作', '取消选择目录', '取消确认', '操作条件已变化', '请求停止后台', '后台已停止',
+    '请求恢复后台', '已启动后台进程', '检查目标目录', '检查当前目录', '获取后台锁',
+    '检查目标为空', '复制文件', '校验数据库', '校验附件', '升级校验副本', '安装目标文件',
+    '切换配置', '撤回目标文件', '撤回目标文件完成', '迁移完成', '读取配置',
+    '检查清理状态', '准备清理', '备份主库', '精简校验副本', '合并主库日志', '替换主库',
+    '丢弃清理副本', '清理回退完成', '清理收尾', '清理完成', '检查中断主库',
+    '保留完整主库', '恢复清理前副本', '恢复完成',
+})
+LOG_REASONS = {
+    '数据目录格式不正确': '数据目录格式不正确',
+    '请选择本机绝对路径，不支持网络目录': '非本机绝对路径',
+    '数据目录必须在程序目录之外': '目录位于程序目录内',
+    '数据目录不能与原目录、日志或控制台重叠': '目录与原目录重叠',
+    '请选择可用的本机磁盘': '磁盘不可用',
+    '数据目录不可用，请恢复原目录后重试': '数据目录不可用',
+    '数据中含链接或重解析点，请先核对': '数据含链接或重解析点',
+    '文件复制校验失败': '复制校验失败',
+    '数据中含非常规文件': '数据含非常规文件',
+    '请选择空目录，不覆盖或合并已有数据': '目标目录不是空目录',
+    '目标已有数据或日志，请选择其他空目录': '目标目录已有数据',
+    '数据库完整性校验失败': '数据库完整性校验失败',
+    '升级后的数据库完整性校验失败': '升级后数据库校验失败',
+    '任务编号或收信进度有变化，未切换': '任务编号或收信进度变化',
+    '清理后主库仍达上限或目标盘空间不足，未切换。请核对数据量和目标盘余量。': '主库仍达上限或磁盘空间不足',
+    '没有可释放的主库空间，未切换。请核对是否有已成功投递的问答。': '没有可释放的主库空间',
+    '附件路径无效，请核对原目录': '附件路径无效',
+    '附件缺失或校验失败，请核对原目录': '附件校验失败',
+    '清理路径含链接或非常规文件，请先核对': '清理路径含链接或非常规文件',
+    '清理前的主库副本缺失或损坏，请先核对': '清理前副本缺失或损坏',
+    '主库清理记录无效，请先核对': '主库清理记录无效',
+    '主库清理阶段不明，请先核对': '主库清理阶段不明',
+    '原目录缺少主库，请先核对': '原目录缺少主库',
+    '清理代次已存在，请重试': '清理代次已存在',
+    '主库正在使用，请稍后重试': '主库正在使用',
+    '主库仍有未合并的日志，请稍后重试': '主库日志未合并',
+    '主库清理尚未结束，请稍后重新启动': '主库清理尚未结束',
+    '数据目录正被占用，请稍后重试': '数据目录正被占用',
+    '数据目录已变更，请重新启动': '数据目录已变更',
+    '原数据库不可用，请恢复后重试': '原数据库不可用',
+    '后台已运行': '后台已运行',
+}
+
+
+def event(folder, action, stage, level='INFO', **fields):
+    try:
+        audit.storage_event(folder, action, stage, level, **fields)
+    except Exception:
+        # A diagnostic write cannot undo a committed switch or mask its error.
+        pass
+
+
+_current_trace = ContextVar('storage_trace', default=None)
+
+
+class Trace:
+    """Defer writes until copying, validation and rollback have finished."""
+    def __init__(self, folder=None, action=None):
+        self.folder, self.action = folder, action
+        self.events = []
+
+    def mark(self, stage, **fields):
+        self.events.append((stage, fields))
+
+    def failed(self, exc):
+        stage, fields = self.events[-1]
+        if not any(data.get('error') is exc for _, data in self.events):
+            fields['error'] = exc
+
+    def __enter__(self):
+        self.token = _current_trace.set(self)
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        _current_trace.reset(self.token)
+        if self.folder is None or not self.events:
+            return
+        if exc is not None:
+            self.failed(exc)
+        elif self.action == '清理恢复' and self.events[-1][0] != '恢复完成':
+            return  # No interrupted cleanup on this startup.
+        for stage, fields in self.events:
+            event(self.folder, self.action, stage, 'ERROR' if 'error' in fields else 'INFO', **fields)
 
 
 def checked(path, *, source=None, create=False):
@@ -71,8 +157,10 @@ def _copy(source, target):
 
 
 @contextmanager
-def staged_copy(source, target):
-    if any(target.iterdir()) or any(os.path.lexists(p) for p in (audit.log_path(target).parent, audit.console_dir(target))):
+def staged_copy(source, target, *, upgrade=False):
+    trace = _current_trace.get() or Trace()
+    trace.mark('检查目标为空')
+    if any(target.iterdir()):
         raise ValueError('请选择空目录，不覆盖或合并已有数据')
     # Never publish partially verified files. Roll back only entries we installed.
     installed = []
@@ -80,46 +168,69 @@ def staged_copy(source, target):
         with tempfile.TemporaryDirectory(dir=target) as temp:
             stage = Path(temp) / 'payload'
             stage.mkdir()
-            _copy_data(source, stage)
+            _copy_data(source, stage, trace, upgrade)
+            trace.mark('安装目标文件')
 
             for item in stage.iterdir():
-                dest = audit.log_path(target).parent if item.name == 'log' else target / item.name
+                dest = target / item.name
                 if os.path.lexists(dest):
                     raise ValueError('目标已有数据或日志，请选择其他空目录')
                 item.rename(dest)
                 installed.append(dest)
         # Finish all fallible staging cleanup before committing the profile.
         yield
-    except BaseException:
+    except BaseException as exc:
+        trace.failed(exc)
+        if installed:
+            trace.mark('撤回目标文件')
         for path in reversed(installed):
             if path.is_dir():
                 shutil.rmtree(path)
             else:
                 path.unlink()
+        if installed:
+            trace.mark('撤回目标文件完成')
         raise
 
 
-def _copy_data(source, target):
-    external = audit.log_path(source).parent
+def _legacy_logs(source, target):
+    # Only the old application layout had known log files outside its data tree.
+    logs = source.parent / 'log'
+    if not _safe(logs, directory=True):
+        return
+    for name in ('CodePost.log', 'CodePost.task.log'):
+        for suffix in ('', '.1', '.2'):
+            old = logs / (name + suffix)
+            dest = target / 'log' / old.name
+            if not dest.exists() and _safe(old):
+                dest.parent.mkdir(exist_ok=True)
+                _copy(old, dest)
+
+
+def _copy_data(source, target, trace, upgrade):
+    trace.mark('复制文件')
     for item in source.iterdir() if source.is_dir() else ():
-        if item.name in {'worker.lock', 'admission.lock', 'stop', 'status.txt', 'console'} or item.name.endswith('.db-shm'):
+        if item.name in {'worker.lock', 'admission.lock', 'stop', 'status.txt'} or item.name.endswith('.db-shm'):
             continue
-        if item == external or item.name.casefold() == '.codepost':
+        if item.name.casefold() in {'.codepost', 'console'}:
             continue
         _copy(item, target / item.name)
-    if external.exists():
-        _copy(external, audit.log_path(target).parent)
+    if upgrade and source == audit.ROOT / 'data' and source.is_dir():
+        _legacy_logs(source, target)
     if not (target / 'queue.db').exists():
         with closing(sqlite3.connect(target / 'queue.db')):
             pass
     for path in target.glob('*.db'):
+        trace.mark('校验数据库')
         with closing(sqlite3.connect(path)) as db:
             if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
                 raise ValueError('数据库完整性校验失败')
             if path.name == 'queue.db':
+                trace.mark('校验附件')
                 _verify_attachments(db, target / 'attachments')
     # Upgrade and recover the staged copy only. Never point the profile to an
     # incompatible schema or let an interrupted delivery become eligible again.
+    trace.mark('升级校验副本')
     import post
     with closing(post.open_db(target / 'queue.db')) as db:
         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
@@ -304,24 +415,35 @@ def cleanup_state(root):
 
 
 def recover_cleanup(root):
+    trace = _current_trace.get() or Trace()
+    trace.mark('检查清理状态')
     data = cleanup_state(root)
     if data is None:
         return
     meta = root / '.codepost'
     generation, phase = data['generation'], data['phase']
     if phase == 'staging':
+        trace.mark('丢弃清理副本')
         _finish(meta, generation, 'failed')
     elif phase == 'swapping':
         live = root / 'queue.db'
+        trace.mark('检查中断主库')
         if _intact(live):
+            trace.mark('保留完整主库')
             _finish(meta, generation, 'done')
         else:
+            trace.mark('恢复清理前副本')
             _restore(meta, generation, live)
             _finish(meta, generation, 'failed', restored=True)
+    else:
+        return
+    trace.mark('恢复完成')
 
 
 def cleanup_in_place(root):
+    trace = _current_trace.get() or Trace()
     recover_cleanup(root)
+    trace.mark('准备清理')
     live, meta = root / 'queue.db', root / '.codepost'
     if not _check_files(live):
         raise ValueError('原目录缺少主库，请先核对')
@@ -340,6 +462,7 @@ def cleanup_in_place(root):
     try:
         stage.mkdir()
         before.parent.mkdir()
+        trace.mark('备份主库')
         # sqlite3.backup retries BUSY indefinitely, even past connect timeout.
         def stop_if_busy(status, remaining, total):
             if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -352,9 +475,12 @@ def cleanup_in_place(root):
                 raise ValueError('数据库完整性校验失败')
         candidate = stage / 'queue.db'
         _copy(before, candidate)
+        trace.mark('精简校验副本')
         _trim_copy(stage)
+        trace.mark('校验附件')
         with closing(sqlite3.connect(candidate)) as db:
             _verify_attachments(db, root / 'attachments')
+        trace.mark('合并主库日志')
         # A stale WAL must never be replayed onto the compacted database.
         # Let SQLite checkpoint and remove sidecars; refuse a busy database.
         with closing(sqlite3.connect(live.as_uri() + '?mode=rw', uri=True)) as db:
@@ -362,9 +488,14 @@ def cleanup_in_place(root):
                 raise ValueError('主库正在使用，请稍后重试')
         if any(os.path.lexists(str(path) + suffix) for path in (live, candidate) for suffix in _SIDECARS):
             raise ValueError('主库仍有未合并的日志，请稍后重试')
+        trace.mark('替换主库')
         _record(meta, generation, 'swapping')
         os.replace(candidate, live)
-    except Exception:
+    except Exception as exc:
+        trace.failed(exc)
+        trace.mark('丢弃清理副本')
         _finish(meta, generation, 'failed')
+        trace.mark('清理回退完成')
         raise
+    trace.mark('清理收尾')
     _finish(meta, generation, 'done')

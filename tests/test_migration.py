@@ -227,6 +227,7 @@ class Migration(unittest.TestCase):
             labels['迁移数据'].invoke()
             self.assertEqual(desk.home, dest)
             self.assertEqual(desk.startup_home(), dest)
+            self.assertTrue((dest / 'console/dashboard.html').is_file())
             labels['保存设置'].invoke()
             self.assertEqual(desk.load(dest / 'settings.json')['data_dir'], str(dest))
             self.assertEqual(desk.load(current / 'settings.json')['data_dir'], str(current))
@@ -339,7 +340,44 @@ class Migration(unittest.TestCase):
             desk.move_data(dest, vacant)
         self.assertFalse(desk.profile_path().exists())
 
-    def test_no_switch_if_sibling_logs_would_be_shared(self):
+    def test_data_leaf_ignores_unrelated_siblings_and_skips_snapshots(self):
+        source = desk.startup_home()
+        target = self.base / 'other' / 'data'
+        target.mkdir(parents=True)
+        for root in (source.parent, target.parent, source):
+            for name in ('log', 'console'):
+                folder = root / name
+                folder.mkdir(exist_ok=True)
+                (folder / 'private').write_text(root.name)
+        audit.append_log(source, 'internal history\n')
+        self.assertEqual(desk.move_data(source, target), target)
+        self.assertIn('internal history', (target / 'log/CodePost.log').read_text(encoding='utf8'))
+        events = [row['outcome'] for row in audit.export_logs(target, {}) if row['stage'] == '数据存储']
+        self.assertIn('迁移数据 · 迁移完成', events)
+        self.assertEqual((target / 'log/private').read_text(), source.name)
+        self.assertFalse((target / 'console').exists())
+        for root in (source.parent, target.parent):
+            for name in ('log', 'console'):
+                self.assertEqual([p.name for p in (root / name).iterdir()], ['private'])
+                self.assertEqual((root / name / 'private').read_text(), root.name)
+        self.assertEqual((source / 'console/private').read_text(), source.name)
+
+    def test_legacy_program_import_only_known_rotated_logs(self):
+        logs = self.program / 'log'
+        logs.mkdir()
+        for name in ('CodePost.log', 'CodePost.task.log.2', 'CodePost.private.log', 'secret'):
+            (logs / name).write_text(name)
+        (self.program / 'console').mkdir()
+        (self.program / 'console/records.html').write_text('private')
+        (self.old / 'log').mkdir()
+        (self.old / 'log/CodePost.log').write_text('internal')
+        current = desk.startup_home()
+        self.assertEqual({p.name: p.read_text() for p in (current / 'log').iterdir()},
+                         {'CodePost.log': 'internal', 'CodePost.task.log.2': 'CodePost.task.log.2'})
+        self.assertFalse((current / 'console').exists())
+        self.assertEqual((logs / 'CodePost.log').read_text(), 'CodePost.log')
+
+    def test_no_switch_if_target_has_internal_logs(self):
         source = desk.startup_home()
         other = self.base / 'other' / 'data'
         other.mkdir(parents=True)
