@@ -82,31 +82,25 @@ class Desktop(unittest.TestCase):
                         yield child
                         yield from widgets(child)
                 button = next(w for w in widgets(root) if 'text' in w.keys() and w.cget('text')=='控制台')
-                started = time.monotonic()
                 button.invoke()
                 deadline = time.monotonic()+4
                 while not opened.called and time.monotonic()<deadline:
                     root.update(); time.sleep(.05)
                 opened.assert_called_once()
-                path = audit.console_dir(folder)/'records.html'
+                self.assertFalse((folder/'console').exists())
                 self.assertTrue(opened.call_args.args[0].startswith('http://127.0.0.1:'))
                 page.goto(opened.call_args.args[0])
                 page.click('#t-flow')
                 expect(page.locator('aside button')).to_have_count(0)
                 root.tk.call(root.protocol('WM_DELETE_WINDOW'))
                 def refresh_until(text):
-                    deadline = time.monotonic()+10
-                    while time.monotonic()<deadline:
-                        root.update();time.sleep(.1)
-                        if text in path.read_text(encoding='utf8'):
-                            break
+                    self.assertFalse((folder/'console').exists())
                     page.reload()
                     expect(page.locator('#detail')).to_contain_text(text,timeout=1000)
                     opened.assert_called_once()
                 with closing(post.open_db(folder/'queue.db')) as db:
                     post.enqueue(db, mail('refresh',text='新增来信测试'), C)
                     refresh_until('新增来信测试')
-                    self.assertGreaterEqual(time.monotonic()-started, 4.0)
                     page.click('#t-tasks')
                     post.step(db,C,lambda:'ses_refresh',lambda *_:'刷新后已答复',lambda _:None)
                     refresh_until('刷新后已答复')
@@ -210,10 +204,10 @@ class Desktop(unittest.TestCase):
                 notes=next(x for x in walk(win) if isinstance(x,tk.Text))
                 versions=next(x for x in walk(win) if isinstance(x,tk.Listbox))
                 listed='\n'.join(versions.get(0,'end'))
-                for version in ('2.6.0','2.5.1','2.4.2','2.0.0','1.10.0'):
+                for version in ('2.6.1','2.5.1','2.4.2','2.0.0','1.10.0'):
                     self.assertIn(version, listed)
-                self.assertNotIn('2.6.1', listed)
-                self.assertIn('2.6.0', notes.get('1.0','end'))
+                self.assertNotIn('2.7.0', listed)
+                self.assertIn('2.6.1', notes.get('1.0','end'))
                 win.destroy()
                 self.assertIn('******',labels)
                 self.assertIn('选择程序',labels)
@@ -354,8 +348,8 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('/', root.title())
                 self.assertIn('CodePost 飞笺',root.title())
                 self.assertIn('CodePost 飞笺',labels)
-                self.assertNotIn('  2.6.1', labels)
-                self.assertIn('2.6.1', labels)
+                self.assertNotIn('  2.7.0', labels)
+                self.assertIn('2.7.0', labels)
                 box=next(x for x in items if isinstance(x,ttk.Entry) and str(x.cget('show'))=='*')
                 self.assertEqual(box.get(),'')
                 selector=next(x for x in items if isinstance(x,ttk.Combobox) and x.get()=='任务日志')
@@ -410,7 +404,7 @@ class Desktop(unittest.TestCase):
                 menu.invoke('end');root.update_idletasks()
                 self.assertTrue((folder/'stop').exists())
             tray=Mock();tray.events=[];tray.available=True;tray.secondary=False
-            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True),patch('desk.snapshot',return_value=True):
+            with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk,'home',folder),patch.object(desk,'credential',return_value='test') as cred,patch.object(tk.Tk,'mainloop',inspect),patch('tray.Tray',return_value=tray,create=True):
                 desk.gui()
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
     def test_changelog_window_style(self):
@@ -435,7 +429,7 @@ class Desktop(unittest.TestCase):
                 self.assertTrue(all(w.winfo_reqwidth() <= w.winfo_width() for w in hints))
                 self.assertEqual(labels['选择程序'].winfo_x(), labels['选择目录'].winfo_x())
                 self.assertEqual(labels['选择程序'].winfo_width(), labels['选择目录'].winfo_width())
-                self.assertIn('2.6.1', labels)
+                self.assertIn('2.7.0', labels)
                 about_text = next(w for w in walk(root) if getattr(w, 'log_view', None) == 'about_changelog')
                 current = about_text.get('1.0', 'end')
                 self.assertIn('● 改进', current)
@@ -451,10 +445,10 @@ class Desktop(unittest.TestCase):
                 notes = next(x for x in walk(win) if isinstance(x, tk.Text))
                 versions = next(x for x in walk(win) if isinstance(x, tk.Listbox))
                 listed = list(versions.get(0, 'end'))
-                self.assertTrue(listed[0].startswith('2.6.0'))
+                self.assertTrue(listed[0].startswith('2.6.1'))
                 self.assertTrue(any(x.startswith('2.5.1') for x in listed))
                 self.assertTrue(any(x.startswith('1.10.0') for x in listed))
-                self.assertFalse(any(x.startswith('2.6.1') for x in listed))
+                self.assertFalse(any(x.startswith('2.7.0') for x in listed))
                 index = next(i for i, x in enumerate(listed) if x.startswith('1.10.0'))
                 versions.selection_clear(0, 'end'); versions.selection_set(index)
                 versions.event_generate('<<ListboxSelect>>'); root.update_idletasks()
@@ -476,7 +470,7 @@ class Desktop(unittest.TestCase):
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t) / 'profile')}), \
                  patch.object(desk, 'home', folder), patch.object(tk.Tk, 'mainloop', inspect), \
                  patch('tray.Tray', return_value=tray, create=True), \
-                 patch.object(desk, 'credential', return_value='test'), patch('desk.snapshot', return_value=True):
+                 patch.object(desk, 'credential', return_value='test'):
                 desk.gui()
 
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
@@ -563,8 +557,7 @@ class Desktop(unittest.TestCase):
                 self.assertNotIn('封顶日志', shown)
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
-                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
-                 patch('desk.snapshot', return_value=True):
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True):
                 desk.gui()
 
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
@@ -643,8 +636,7 @@ class Desktop(unittest.TestCase):
                     self.assertEqual(saved, desk.load(profile / 'settings.json'))
                 tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
                 with patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
-                     patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
-                     patch('desk.snapshot', return_value=True):
+                     patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True):
                     desk.gui()
 
     @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires graphical desktop')
@@ -715,8 +707,7 @@ class Desktop(unittest.TestCase):
                 actions['关闭'].invoke()
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
-                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
-                 patch('desk.snapshot', return_value=True), patch('desk.checks.run', side_effect=fake_conn), \
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), patch('desk.checks.run', side_effect=fake_conn), \
                  patch.object(diagnostics, 'run', side_effect=fake_run), patch.object(desk, 'service'), \
                  patch('tkinter.messagebox.askyesno', return_value=True):
                 try:
@@ -803,6 +794,5 @@ class Desktop(unittest.TestCase):
                 self.assertTrue(buttons['收信暂停'].instate(['disabled']))
             tray = Mock(); tray.events = []; tray.available = True; tray.secondary = False
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(t)/'profile')}), patch.object(desk, 'home', folder), patch.object(desk, 'credential', return_value='test'), \
-                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), \
-                 patch('desk.snapshot', return_value=True), patch.object(desk, 'lock', held_lock):
+                 patch.object(tk.Tk, 'mainloop', inspect), patch('tray.Tray', return_value=tray, create=True), patch.object(desk, 'lock', held_lock):
                 desk.gui()

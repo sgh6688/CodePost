@@ -35,7 +35,7 @@ class Facts(unittest.TestCase):
         audit.log(self.home, 'SMTP', '登录 失败 · OSError · sensitive', 'ERROR')
         audit.log(self.home, '投递', '#1 回复失败 · 是否回复：否 · 原因：SMTPDataError · smtp_code=550 · sensitive', 'ERROR')
         with patch.object(audit, 'PAGE_JOBS', 1), audit.KeyViewer(self.home) as viewer:
-            url = viewer.url.replace('records.html', 'facts')
+            url = viewer.url.replace('index.html', 'facts')
             headers = {'Content-Type':'application/json'}
             with self.assertRaises(HTTPError) as caught:
                 urlopen(Request(url, b'{}', headers), timeout=5)
@@ -74,7 +74,7 @@ class Facts(unittest.TestCase):
             flow = self.facts()['intakes'][-1]
             self.assertEqual(flow['resolution'], {'status':status, 'note':'已核对'})
             self.assertEqual(flow['state'], '未提交')
-        data = json.loads(audit.publish_console(self.home).read_text('utf8').split('id=data>')[1].split('</script>')[0])
+        data = audit.console_view(self.home)
         self.assertEqual(data['intakes'][-1]['resolution'], flow['resolution'])
         events = [e for e in data['intake_events'] if e['stage']=='人工处置']
         self.assertEqual(len(events), 3)

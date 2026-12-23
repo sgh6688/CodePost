@@ -41,7 +41,7 @@ class Recovery(TestCase):
             return '正常'
         clock.sleep.side_effect=advance
         with (patch.object(desk,'time',clock),patch.object(desk,'wall_clock',lambda:wall[0]),
-              patch('desk.snapshot'),patch('desk.credential'),patch('desk.service'),
+              patch('desk.credential'),patch('desk.service'),
               patch('post.poll',poll),patch('scheduler.Pool') as pool):
             desk.worker()
         self.assertEqual(calls,[0,3])
@@ -67,7 +67,7 @@ class Recovery(TestCase):
             return '正常'
 
         clock.sleep.side_effect = advance
-        with patch.object(desk, 'time', clock), patch('desk.snapshot'), patch('desk.credential'), \
+        with patch.object(desk, 'time', clock), patch('desk.credential'), \
                 patch('desk.service'), patch('post.poll', poll), patch('scheduler.Pool') as pool:
             desk.worker()
         self.assertEqual(calls, [0, 300, 900, 1800, 1830, 1980])
@@ -281,7 +281,7 @@ class Recovery(TestCase):
             if clock.monotonic() > 72:
                 (self.home/'stop').touch()
         clock.sleep.side_effect = advance
-        with patch.object(desk, 'time', clock), patch('desk.snapshot'), patch('desk.credential'), \
+        with patch.object(desk, 'time', clock), patch('desk.credential'), \
                 patch('desk.service'), patch('post.poll', side_effect=[OSError(), OSError(), '正常']), \
                 patch('scheduler.Pool') as pool:
             desk.worker()

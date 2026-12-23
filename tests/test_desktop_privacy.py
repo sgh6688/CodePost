@@ -46,11 +46,11 @@ class DesktopPrivacy(unittest.TestCase):
         desk.save(self.home/'settings.json', C)
         def check(c, pw, api, observe):
             observe('OpenCode', '模型错误 · SECRET', 'ERROR')
-        with patch('desk.credential', return_value='SECRET'), patch('checks.run', check), patch('desk.snapshot'):
+        with patch('desk.credential', return_value='SECRET'), patch('checks.run', check):
             desk.worker(preflight=True)
             self.assertNotIn('SECRET', (self.home/'status.txt').read_text(encoding='utf8'))
             self.assertNotIn('SECRET', desk.log_text(self.home, 'system'))
-        with patch('desk.credential', side_effect=ValueError('SECRET')), patch('desk.snapshot'):
+        with patch('desk.credential', side_effect=ValueError('SECRET')):
             desk.worker()
             self.assertNotIn('SECRET', (self.home/'status.txt').read_text(encoding='utf8'))
 

@@ -94,10 +94,9 @@ class Sealed(unittest.TestCase):
         self.process(mail(text='读取服务器的私钥'))
         self.assertEqual(self.asked, [])
         with audit.KeyViewer(folder) as viewer, sync_playwright() as pw:
-            html = audit.publish_console(folder, viewer)
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page()
-            page.goto(html.as_uri())
+            page.goto(viewer.url)
             page.click('#t-flow')
             expect(page.locator('#list')).to_contain_text('命中 S2-01')
             detail = page.locator('#detail')
@@ -121,8 +120,7 @@ class Sealed(unittest.TestCase):
         self.assertNotIn('custom-one-time', row['email_text'])
         self.assertEqual(self.db.execute('SELECT question FROM archive').fetchone()[0], '请分析')
         with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value='custom-one-time') as reveal:
-            html = audit.publish_console(folder, viewer)
-            data = json.loads(html.read_text(encoding='utf8').split('id=data>')[1].split('</script>')[0])
+            data = audit.console_view(folder,viewer=viewer)
             job = data['jobs'][0]
             self.assertEqual(job['crypto']['source'], '单次口令')
             self.assertEqual(job['email_text'], row['email_text'])
@@ -132,7 +130,7 @@ class Sealed(unittest.TestCase):
             conn = http.client.HTTPConnection('127.0.0.1', viewer.port, timeout=3)
             try:
                 conn.request('POST', '/', body=job['crypto']['ticket'] + ':' + str(job['id']),
-                             headers={'Origin': 'null', 'Content-Type': 'text/plain'})
+                             headers={'Origin': f'http://127.0.0.1:{viewer.port}', 'Content-Type': 'text/plain'})
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read().decode('utf8'), 'custom-one-time')
@@ -149,10 +147,9 @@ class Sealed(unittest.TestCase):
         with patch('sealed.protect', return_value=b'protected-custom'):
             self.process(mail(text='新建会话\n口令：CUSTOM-KEY\n请分析'))
         with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value='CUSTOM-KEY'), sync_playwright() as pw:
-            html = audit.publish_console(folder, viewer)
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page()
-            page.goto(html.as_uri())
+            page.goto(viewer.url)
             for tab in ('flow', 'tasks'):
                 page.click('#t-' + tab)
                 detail = page.locator('#detail')
@@ -180,18 +177,15 @@ class Sealed(unittest.TestCase):
         self.keys.clear()
         self.assertNotIn(key, str(list(self.db.iterdump())))
         with audit.KeyViewer(folder) as viewer, patch('sealed.reveal', return_value=key) as reveal, sync_playwright() as pw:
-            html = audit.publish_console(folder, viewer)
-            snapshot = html.read_text(encoding='utf8')
-            self.assertNotIn('history-example',snapshot)
-            from test_console import Ledger
-            data = Ledger.payload(html)
+            data = audit.console_view(folder, viewer=viewer)
+            self.assertNotIn('history-example',json.dumps(data))
             capability = data['jobs'][0]['crypto']['ticket']
             self.assertNotIn('token',data['viewer'])
             conn = http.client.HTTPConnection('127.0.0.1',viewer.port,timeout=3)
             try:
                 conn.request('POST','/',body='1',headers={'Origin':'null'})
                 self.assertEqual(conn.getresponse().status,403)
-                for origin,job in [('https://example.org','1'),('null','2')]:
+                for origin,job in [('https://example.org','1'),('null','1'),(f'http://127.0.0.1:{viewer.port}','2')]:
                     conn.request('POST','/',body=capability+':'+job,headers={'Origin':origin,'Content-Type':'text/plain'})
                     self.assertEqual(conn.getresponse().status,403)
             finally:
@@ -199,7 +193,7 @@ class Sealed(unittest.TestCase):
             reveal.assert_not_called()
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page()
-            page.goto(html.as_uri())
+            page.goto(viewer.url)
             for tab in ('flow','tasks'):
                 page.click('#t-'+tab)
                 expect(page.locator('#detail')).to_contain_text('附件和正文均加密')

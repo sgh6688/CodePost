@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import audit
 import desk
 import post
 import storage
@@ -27,7 +28,7 @@ class RestartCleanup(unittest.TestCase):
         with closing(post.open_db(self.db)) as db, db:
             post.enqueue(db, mail(), C)
             post.step(db, C, lambda: 'original', lambda *_: 'answer', lambda _: None)
-            db.execute('UPDATE archive SET answer=zeroblob(800000) WHERE job=1')
+            db.execute('UPDATE archive SET answer=? WHERE job=1', ('a' * 800000,))
             db.execute("INSERT INTO cursor VALUES('inbox',72)")
 
     def test_recovery_precedes_missing_database_check_under_lock(self):
@@ -100,6 +101,21 @@ storage.cleanup_in_place(root)
                 self.assertEqual(db.execute('SELECT uid FROM cursor').fetchall(), [(72,)])
                 self.assertEqual(db.execute('SELECT rowid,sid FROM jobs').fetchall(), [(1, 'original')])
                 self.assertEqual(db.execute('SELECT length(answer) FROM archive').fetchone()[0], expected)
+
+    def test_console_reopens_after_recovery_without_html(self):
+        import json
+        from urllib.request import build_opener, ProxyHandler
+        self.interrupt('after')
+        self.db.write_bytes(b'broken')
+        root = desk.startup_home()
+        with audit.KeyViewer(root) as viewer:
+            url = viewer.url.rsplit('/',1)[0] + '/view?page=1'
+            with build_opener(ProxyHandler({})).open(url,timeout=5) as response:
+                data = json.load(response)
+            self.assertEqual(data['jobs'][0]['sid'], 'original')
+            self.assertEqual(len(data['jobs'][0]['answer']), 800000)
+        self.assertFalse((root / 'console').exists())
+        self.assertFalse(list(root.rglob('*.html')))
 
     def test_exit_before_replace_preserves_original(self):
         self.interrupt('before')

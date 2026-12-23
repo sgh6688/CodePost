@@ -227,7 +227,7 @@ class Migration(unittest.TestCase):
             labels['迁移数据'].invoke()
             self.assertEqual(desk.home, dest)
             self.assertEqual(desk.startup_home(), dest)
-            self.assertTrue((dest / 'console/dashboard.html').is_file())
+            self.assertFalse((dest / 'console').exists())
             labels['保存设置'].invoke()
             self.assertEqual(desk.load(dest / 'settings.json')['data_dir'], str(dest))
             self.assertEqual(desk.load(current / 'settings.json')['data_dir'], str(current))

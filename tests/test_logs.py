@@ -58,7 +58,7 @@ class Logs(unittest.TestCase):
                 post.enqueue(db,mail(),C)
                 post.step(db,C,lambda:'sid',lambda *_:'answer',lambda _:None)
                 db.execute('UPDATE archive SET answer=?',('a'*700000,))
-            audit.publish_console(origin)
+            (origin/'console').mkdir()
             (origin/'console'/'unrelated.html').write_text('do not copy')
             desk.move_data(origin,target)
             self.assertFalse((target/'console').exists())
@@ -76,7 +76,8 @@ class Logs(unittest.TestCase):
                 desk.move_data(target,origin)
             err=console.dispatch('export',dict(kind='system',q='迁移数据',bad=True))
             self.assertIn('目标目录不是空目录',err)
-            self.assertEqual(audit.publish_console(target),target/'console/records.html')
+            self.assertTrue(audit.console_view(target)['jobs'])
+            self.assertFalse((target/'console').exists())
             self.assertFalse((target/'console/unrelated.html').exists())
             self.assertTrue((target/'log/CodePost.log').is_file())
             self.assertEqual(list(target.parent.iterdir()),[target])
@@ -167,7 +168,6 @@ class Logs(unittest.TestCase):
         audit.log(self.home, 'IMAP', '轮询完成')
         audit.storage_event(self.home,'清理主库','检查当前目录','ERROR',error=PermissionError(13,'SECRET'))
         with audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
-            audit.publish_console(self.home,viewer)
             browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
             page = browser.new_page()
             page.set_default_timeout(2500)
@@ -248,8 +248,7 @@ class Logs(unittest.TestCase):
         tray = Mock(events=[], available=True, secondary=False)
         with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR':str(self.home/'profile')}), \
                 patch.object(desk,'home',self.home), patch.object(desk,'credential',return_value='test'), \
-                patch.object(tk.Tk,'mainloop',inspect), patch('tray.Tray',return_value=tray), \
-                patch('desk.snapshot',return_value=True):
+                patch.object(tk.Tk,'mainloop',inspect), patch('tray.Tray',return_value=tray):
             desk.gui()
     def test_heartbeat(self):
         audit.log(self.home, 'OpenCode', '#11 运行中 · 已耗时 120 秒 · 上限 60 分钟')

@@ -25,8 +25,7 @@ class Panel21(unittest.TestCase):
                 SELECT a.received,j.account,j.owner,j.mid,j.subject,a.question,'已建任务',j.rowid
                 FROM jobs j JOIN archive a ON a.job=j.rowid ORDER BY j.rowid""")
         self.viewer = self.enterContext(audit.KeyViewer(self.home))
-        with patch.object(audit, 'PAGE_JOBS', 1):
-            self.path = audit.publish_console(self.home, self.viewer)
+        self.enterContext(patch.object(audit, 'PAGE_JOBS', 1))
         pw = self.enterContext(sync_playwright())
         browser = pw.chromium.launch(executable_path=os.getenv('CODEPOST_CHROMIUM'))
         self.addCleanup(browser.close)
@@ -40,17 +39,17 @@ class Panel21(unittest.TestCase):
 
     def test_workbench_and_legacy(self):
         p = self.page
-        p.goto(self.path.as_uri())
-        self.assertEqual(p.inner_text('#pageTitle'), '工作台')
+        p.goto(self.viewer.url)
+        self.expect(p.locator('#pageTitle')).to_have_text('工作台')
         self.assertNotIn('异常件', p.inner_text('#nav'))
         self.assertIn('待处理异常', p.inner_text('#workbench'))
         self.assertIn('未知', p.inner_text('#workbench'))
         p.click('#today')
         self.assertTrue(p.input_value('#start'))
-        p.goto(self.path.as_uri() + '#failed')
+        p.goto(self.viewer.url + '#failed')
         p.reload()
-        self.assertEqual(p.inner_text('#pageTitle'), '收件流水')
-        self.assertEqual(p.locator('#list .item').count(), 2)
+        self.expect(p.locator('#pageTitle')).to_have_text('收件流水')
+        self.expect(p.locator('#list .item')).to_have_count(2)
         self.assertIn('正文内容', p.inner_text('#detail'))
 
     def test_live_history_and_diagnostic(self):
@@ -68,7 +67,7 @@ class Panel21(unittest.TestCase):
         detail.get_by_text('复制异常原因', exact=True).click()
         self.expect(detail).to_contain_text('已复制')
         copied = p.evaluate('navigator.clipboard.readText()')
-        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.6.1'):
+        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.7.0'):
             self.assertIn(text, copied)
         for text in ('私有主题', '@', '正文内容', 'token', 'hidden'):
             self.assertNotIn(text, copied)

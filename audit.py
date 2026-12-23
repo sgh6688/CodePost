@@ -1,4 +1,4 @@
-"""Local read-only management snapshot and bounded diagnostic log."""
+"""Local console views and bounded diagnostic logs."""
 
 import json
 import re
@@ -15,10 +15,6 @@ ROOT = Path(__file__).resolve().parent
 
 LOG_LIMIT = 2 * 1024 * 1024
 DB_LIMIT = 512 * 1024 * 1024
-
-
-def console_dir(folder):
-    return folder / 'console'
 
 
 LOG_TABLES = {'task': 'task_ops', 'system': 'ops'}
@@ -443,23 +439,9 @@ def log_line(row):
     return ' '.join(parts)
 
 
-def atomic(path, content):
-    tmp = (
-        path.parent / "data" / (path.name + ".new")
-        if (path.parent / "data").is_dir()
-        else path.with_suffix(".new")
-    )
-    try:
-        tmp.write_text(content, encoding="utf8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-# The worker publishes previews; the desktop publisher maintains full pages.
 PAGE_JOBS = 2000
 PAGE_CHARS = 4_000_000
-# Live JSON duplicates bodies across the two ledgers. Fall back to HTML
+# Live JSON duplicates bodies across the two ledgers. Fall back to API
 # pagination rather than returning a truncated history as a complete one.
 LIVE_BODY_LIMIT = 64 * 1024 * 1024
 
@@ -561,16 +543,31 @@ class KeyViewer:
                         self.end_headers()
                         shutil.copyfileobj(stream, self.wfile)
                     return
-                if not re.fullmatch(r'records(?:-[1-9][0-9]{0,8})?\.html', name):
+                if self.headers.get_all('Origin') not in (None, ['http://' + authority]):
                     return self.send_error(403)
-                page = console_dir(folder) / name
-                if page.is_symlink():
+                match = re.fullmatch(r'(view|index\.html)(?:\?page=([1-9][0-9]{0,8}))?', name)
+                if match and match[1] == 'view':
+                    if commands.closed.is_set():
+                        return self.send_error(410)
+                    try:
+                        data = console_view(folder, int(match[2] or 1), commands.viewer)
+                        content = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf8')
+                    except (ValueError, OverflowError):
+                        return self.send_error(400)
+                    except (OSError, sqlite3.Error, TimeoutError, TypeError):
+                        return self.send_error(503)
+                    return self.respond(content, 'application/json')
+                asset = match[1] if match else name
+                if asset not in STATIC_TYPES:
                     return self.send_error(403)
                 try:
-                    content = page.read_bytes()
+                    path = STATIC_ROOT / asset
+                    if path.resolve() != path or not path.is_file():
+                        return self.send_error(404)
+                    content = path.read_bytes()
                 except OSError:
                     return self.send_error(404)
-                self.respond(content, 'text/html')
+                self.respond(content, STATIC_TYPES[asset])
 
             def do_POST(self):
                 if not self.local():
@@ -595,9 +592,9 @@ class KeyViewer:
                     except Exception as exc:
                         access('本机操作失败 · ' + type(exc).__name__, 'ERROR')
                         return self.send_error(503)
-                    return self.respond(content, 'text/plain' if plain else 'application/json', local_only=True)
+                    return self.respond(content, 'text/plain' if plain else 'application/json')
                 if (self.path not in ('/','/events','/security','/default-key') or
-                        self.headers.get_all('Origin') not in (['null'], ['http://' + authority]) or
+                        self.headers.get_all('Origin') != ['http://' + authority] or
                         self.headers.get_content_type() != 'text/plain'):
                     return self.send_error(403)
                 try:
@@ -613,7 +610,6 @@ class KeyViewer:
                         except (sqlite3.Error,OSError):
                             return self.send_error(503)
                         self.send_response(204)
-                        self.send_header('Access-Control-Allow-Origin','null')
                         self.send_header('Cache-Control','no-store')
                         self.end_headers()
                         return
@@ -672,15 +668,12 @@ class KeyViewer:
                 access('读取安全中心 · 只读','INFO')
                 self.respond(json.dumps(policy,ensure_ascii=False).encode('utf8'))
 
-            def respond(self, value, mime='text/plain', *, local_only=False):
+            def respond(self, value, mime='text/plain'):
                 self.send_response(200)
                 self.send_header('Content-Type',mime+'; charset=utf-8')
                 self.send_header('Referrer-Policy','no-referrer')
                 self.send_header('X-Frame-Options','DENY')
-                cross_origin = mime == 'text/plain' and not local_only
-                self.send_header('Cross-Origin-Resource-Policy','cross-origin' if cross_origin else 'same-origin')
-                if cross_origin:
-                    self.send_header('Access-Control-Allow-Origin','null')
+                self.send_header('Cross-Origin-Resource-Policy','same-origin')
                 self.send_header('Cache-Control','no-store')
                 self.send_header('X-Content-Type-Options','nosniff')
                 self.send_header('Content-Length',str(len(value)))
@@ -692,9 +685,9 @@ class KeyViewer:
         self.server.daemon_threads = False
         self.commands = commands
         authority = f'127.0.0.1:{self.server.server_port}'
-        self.url = 'http://' + authority + prefix + 'records.html'
+        self.url = 'http://' + authority + prefix + 'index.html'
         self.port = self.server.server_port
-        self.info = dict(port=self.port, events=event_auth, security=policy_auth)
+        self.info = dict(port=self.port, events=event_auth, security=policy_auth, queueId=secrets.token_hex(12))
         self.thread = Thread(target=self.server.serve_forever, args=(.1,), daemon=True)
 
     def __enter__(self):
@@ -708,35 +701,15 @@ class KeyViewer:
         self.thread.join()
 
 
-def publish_console(folder, viewer=None):
-    from tempfile import TemporaryDirectory
-
-    console = console_dir(folder)
-    console.mkdir(exist_ok=True)
-    # Stage every page before replacing the entry point, including on disk-full errors.
-    with TemporaryDirectory(dir=console) as temp:
-        staging = Path(temp)
-        # Copy in short read transactions; HTML rendering never locks the live queue.
-        with closing(sqlite3.connect(folder/'queue.db', timeout=2)) as src, closing(sqlite3.connect(staging/'queue.db')) as dst:
-            deadline = time.monotonic() + 45
-            def limit(status, remaining, total):
-                if remaining and time.monotonic() > deadline:
-                    raise TimeoutError('控制台快照超时')
-            src.backup(dst,pages=128,progress=limit,sleep=.05)
-        first = _render(staging, staging, full=True, attachments=folder / 'attachments', viewer=viewer)
-        fresh = {page.name for page in staging.glob('*.html')}
-        for page in list(staging.glob('*.html')):
-            page.replace(console / page.name)
-        for stale in list(console.glob('records-*.html')) + list(console.glob('tasks-*.html')):
-            if stale.name not in fresh:
-                stale.unlink(missing_ok=True)
-        return console / first.name
+STATIC_ROOT = ROOT / 'console'
+STATIC_TYPES = {'index.html':'text/html', 'style.css':'text/css', 'app.js':'text/javascript'}
 
 
-def publish(folder, end=None):
-    console = console_dir(folder)
-    console.mkdir(exist_ok=True)
-    return _render(folder, console, end)
+def console_view(folder, page=1, viewer=None):
+    """Return current data without creating a database, files or persistent tickets."""
+    if type(page) is not int or not 1 <= page <= 999999999:
+        raise ValueError('页码无效')
+    return _render(folder, viewer=viewer, page=page)
 
 
 def _event_rows(db, jobs, intakes, attachments_root):
@@ -824,7 +797,7 @@ def _delivery_phase(delivery, attempt=0):
 
 def _derive_status(disposition=None, state=None, delivery=None, attempt=0, reply=None,
                    result_ready=False):
-    """Latest observable lifecycle stage; updated on every new snapshot."""
+    """Latest observable lifecycle stage; updated on every view request."""
     attempt = int(attempt or 0)
     if disposition == '只读查询':
         return '只读查询 · ' + (reply or '待回复')
@@ -1236,7 +1209,7 @@ def _stats(db, now=None):
     return result
 
 
-def _intake_dict(row, attachments_root):
+def _intake_dict(row):
     item = dict(row)
     full = item.pop('full_question', None)
     if full is not None:
@@ -1256,21 +1229,17 @@ def labels(db):
             db.execute('SELECT account,sid,title,pinned,favorite FROM session_labels')}
 
 
-def _render(folder, console, end=None, *, full=False, attachments=None, viewer=None, live=False, round_id=None):
-    from panel import PAGE
+def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
     from datetime import datetime
 
     now = datetime.now()
-    first = console / ('records.html' if full else
-                       'dashboard.html' if end is None else 'history.html')
-    with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db, db:
+    uri = (folder / 'queue.db').resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db, db:
+        db.execute('PRAGMA query_only=ON')
         if live:
-            db.execute('PRAGMA query_only=ON')
             deadline = time.monotonic() + 10
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        else:
-            init(db)
-        db.execute('BEGIN' if full else 'BEGIN IMMEDIATE')
+        db.execute('BEGIN')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         db.row_factory = sqlite3.Row
 
@@ -1291,13 +1260,12 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                     total = max(total, count)
                 cost += size or 0
                 if cost > LIVE_BODY_LIMIT:
-                    return {'error': '流水过大，请从桌面重新打开分页快照。'}
+                    return {'error': '流水较多，已切换为分页查看。'}
         stats = {} if round_id else _stats(db, now)
         prefs = labels(db)
-        files_root = attachments or (folder / 'attachments')
+        files_root = folder / 'attachments'
         payload = dict(
-            full=full,
-            page_kind='records' if full else ('dashboard' if end is None else 'history'),
+            full=True, page_kind='records',
             ops={kind: rows(f'SELECT id,stamp,area,level,substr(detail,1,512) detail FROM {table} ORDER BY id DESC LIMIT 250')
                  if not live and table in tables else [] for kind, table in LOG_TABLES.items()},
             changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100') if not live and 'changes' in tables else [],
@@ -1305,7 +1273,7 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             stats=stats,
             issues=[],
         )
-        if not live and full:
+        if not live:
             system = payload['ops']['system']
             extra = [dict(stamp=t,area=a,detail=d,level=l) for t,a,d,l in storage_records(files_root.parent)]
             system.extend(reversed(extra))
@@ -1335,9 +1303,8 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                 item['status'] = '执行超时 · ' + item['status']
             item['execution'], item['reply_kind'] = _outcome(item)
 
-        if full and viewer and not live:
+        if viewer and not live:
             payload['viewer'] = viewer.info
-            PAGE = PAGE.replace("default-src 'none';", f"default-src 'none'; connect-src http://127.0.0.1:{viewer.port};")
         has_crypto = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_history'").fetchone()
         def add_crypto(items, field):
             if not has_crypto:
@@ -1350,17 +1317,16 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
                 for record in rows('SELECT h.job,h.incoming,h.scope,h.source,h.actual,h.protected IS NOT NULL AS available,j.rid '
                                    f'FROM crypto_history h JOIN jobs j ON j.rowid=h.job WHERE h.job IN ({marks})', batch):
                     rid = record.pop('rid')
-                    if full and viewer and record['available']:
+                    if viewer and record['available']:
                         record['ticket'] = viewer.ticket(record['job'], rid)
                     records[record['job']] = record
             for item in items:
                 item['crypto'] = records.get(item.get(field))
-        task_body = 'a.question,a.answer' if full else 'substr(a.question,1,1601) question,substr(a.answer,1,3201) answer'
         has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
         warnings = _attachment_warnings(db)
         rejected = 'OR j.rowid IN (SELECT job FROM attachment_issues)' if warnings else ''
-        if full and not round_id:
+        if not round_id:
             issues = []
             if has_jobs:
                 for issue in rows(f"""SELECT j.rowid AS id,j.rowid AS job,i.id AS intake_id,{_NOTICE_SQL} premodel,
@@ -1396,24 +1362,37 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             payload['issues'] = issues
         task_sql = f"""SELECT j.rowid AS id,j.account,j.owner,substr(j.subject,1,256) subject,
             j.sid,j.state,j.delivery,j.attempt,{_NOTICE_SQL} premodel,substr(j.mid,1,255) mid,substr(j.rid,1,255) rid,
-            substr(j.parent,1,255) parent,a.received,{task_body},
+            substr(j.parent,1,255) parent,a.received,a.question,a.answer,
             (SELECT email_text FROM intake i WHERE i.job=j.rowid ORDER BY i.id DESC LIMIT 1) email_text,
             (j.result IS NOT NULL) result_ready,
             (j.delivery='投递失败' AND j.result IS NOT NULL) retryable
             FROM jobs AS j CROSS JOIN archive AS a ON a.job=j.rowid
             WHERE j.rowid<=? AND j.state IS NOT '安全拦截' ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
 
+        def page_events(jids, iids):
+            if live:
+                return _event_rows(db, jids, iids, files_root)
+            # _event_rows uses BETWEEN. Split gaps so a late link to an old
+            # job cannot fetch the entire intervening timeline and file list.
+            from itertools import groupby
+            timeline, details, files = [], [], []
+            for _, group in groupby(enumerate(sorted(set(jids))), lambda pair: pair[1] - pair[0]):
+                events, _, batch = _event_rows(db, [job for _, job in group], [], files_root)
+                timeline.extend(events)
+                files.extend(batch)
+            for start in range(0, len(iids), 500):
+                _, batch, _ = _event_rows(db, [], iids[start:start + 500], files_root)
+                details.extend(batch)
+            timeline.sort(key=lambda e: e['seq'], reverse=True)
+            details.sort(key=lambda e: e['seq'], reverse=True)
+            return timeline, details, files
+
         def task_page(limit, offset, where_end=None):
             if not has_jobs:
                 return [], []
             items = rows(task_sql, (where_end if where_end is not None else 9223372036854775807, limit, offset))
-            if not full:
-                for job in items:
-                    for k, n in [('question', 1600), ('answer', 3200)]:
-                        if job.get(k) and len(job[k]) > n:
-                            job[k] = job[k][:n] + '…【预览截断，请从桌面打开控制台查看全文】'
             jids = [j['id'] for j in items]
-            timeline, _, files = _event_rows(db, jids, [], files_root)
+            timeline, _, files = page_events(jids, [])
             for job in items:
                 job['attachments'] = [f for f in files if f['job'] == job['id']]
                 _enrich_status(job, warnings.get(job['id']))
@@ -1438,10 +1417,10 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
         def intake_page(limit, offset):
             if not has_intake:
                 return [], [], []
-            items = [_intake_dict(r, attachments) for r in rows(intake_sql, (limit, offset))]
+            items = [_intake_dict(r) for r in rows(intake_sql, (limit, offset))]
             iids = [x['id'] for x in items]
             jids = [x['job'] for x in items if x.get('job')]
-            timeline, intake_events, files = _event_rows(db, jids, iids, files_root)
+            timeline, intake_events, files = page_events(jids, iids)
             sent = {e['job']: e['stamp'] for e in timeline if 'SMTP已接收' in (e['stage'] or '')}
             for item in items:
                 if item.get('job') in sent:
@@ -1454,12 +1433,12 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
 
         if live:
             # One read transaction for both ledgers; bound SQL variable counts even
-            # on older SQLite. The static publisher remains independently paged.
+            # on older SQLite. The initial view is paged independently.
             payload.update(jobs=[], intakes=[], events=[], intake_events=[], more=False, older=None, newer=None)
             events = {}
             for offset in range(0, total, 500):
                 if time.monotonic() > deadline:
-                    return {'error': '流水过大，请从桌面重新打开分页快照。'}
+                    return {'error': '流水较多，已切换为分页查看。'}
                 flows, flow_events, details = intake_page(500, offset)
                 jobs, job_events = task_page(500, offset)
                 payload['intakes'].extend(flows)
@@ -1469,26 +1448,11 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             payload['events'] = sorted(events.values(), key=lambda e: e['seq'], reverse=True)
             return payload
 
-        if not full:
-            limit = 100
-            items, _ = task_page(limit, 0, end)
-            intakes, timeline, intake_events = intake_page(limit, 0)
-            payload.update(jobs=items, intakes=intakes, events=timeline, intake_events=intake_events,
-                           more=False, older=None, newer=None)
-            data = (json.dumps(payload, ensure_ascii=False).replace('<', r'\u003c')
-                    .replace('>', r'\u003e').replace('&', r'\u0026'))
-            atomic(first, PAGE.replace('@@DATA@@', data))
-            return first
-
         payload['log_urls'] = {}
         for kind in LOG_TABLES:
             log_file = log_path(files_root.parent, kind)
             if log_file.is_file():
                 payload['log_urls'][kind] = log_file.resolve().as_uri()
-
-        def embed(obj):
-            return (json.dumps(obj, ensure_ascii=False).replace('<', r'\u003c')
-                    .replace('>', r'\u003e').replace('&', r'\u0026'))
 
         # Unified console pages: each page carries both ledgers so tab
         # switches stay in-page (no reload, no scroll jump).
@@ -1498,40 +1462,34 @@ def _render(folder, console, end=None, *, full=False, attachments=None, viewer=N
             length(coalesce(a.answer,'')) + length(coalesce(i.email_text,'')) FROM intake i LEFT JOIN archive a ON a.job=i.job
             ORDER BY i.id DESC""") if has_intake else ()
         task_sizes = db.execute("""SELECT length(coalesce(a.question,'')) + length(coalesce(a.answer,''))
-            FROM jobs j JOIN archive a ON a.job=j.rowid WHERE j.state IS NOT '安全拦截'
+            FROM jobs j CROSS JOIN archive a ON a.job=j.rowid WHERE j.state IS NOT '安全拦截'
             ORDER BY j.rowid DESC""") if has_jobs else ()
-        sizes = []
-        count = chars = 0
+        # Walk lengths only as far as the next page boundary. A single
+        # oversized row still gets its own page, with both ledgers aligned.
+        number = 1
+        offset = count = chars = 0
+        more = False
         for left, right in zip_longest(intake_sizes, task_sizes):
             size = (left[0] if left else 0) + (right[0] if right else 0)
             if count and (count >= PAGE_JOBS or chars + size > PAGE_CHARS):
-                sizes.append(count)
+                if number == page:
+                    more = True
+                    break
+                offset += count
+                number += 1
                 count = chars = 0
             count += 1
             chars += size
-        sizes.append(count)
-        offset = 0
-        previous = None
-        for page_no, per_page in enumerate(sizes, 1):
-            intakes, intake_timeline, intake_events = intake_page(per_page, offset)
-            items, job_timeline = task_page(per_page, offset)
-            has_more = page_no < len(sizes)
-            name = 'records.html' if page_no == 1 else f'records-{page_no}.html'
-            page_path = console / name
-            older = f'records-{page_no + 1}.html' if has_more else None
-            seen = {e['seq'] for e in job_timeline}
-            timeline = job_timeline + [e for e in intake_timeline if e['seq'] not in seen]
-            payload.update(page_kind='records', intakes=intakes, jobs=items, events=timeline,
-                           intake_events=intake_events, more=has_more, older=older, newer=previous)
-            atomic(page_path, PAGE.replace('@@DATA@@', embed(payload)))
-            if page_no == 1:
-                # 兼容入口：同样的数据，默认选中「会话任务」
-                atomic(console / 'tasks.html',
-                       PAGE.replace('@@DATA@@', embed(dict(payload, page_kind='tasks'))))
-            if not has_more:
-                break
-            previous, offset = name, offset + per_page
-        return first
+        if number != page:
+            raise ValueError('页码超出范围')
+        intakes, intake_timeline, intake_events = intake_page(count, offset)
+        items, job_timeline = task_page(count, offset)
+        seen = {e['seq'] for e in job_timeline}
+        timeline = job_timeline + [e for e in intake_timeline if e['seq'] not in seen]
+        payload.update(intakes=intakes, jobs=items, events=timeline, intake_events=intake_events,
+                       page=page, more=more, older=f'index.html?page={page + 1}' if more else None,
+                       newer=f'index.html?page={page - 1}' if page > 1 else None)
+        return payload
 
 
 def settings(folder, old, new, mail_pw, api_pw):

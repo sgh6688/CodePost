@@ -19,7 +19,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.6.1'
+VERSION = '2.7.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -190,19 +190,6 @@ def record(area, text, level="INFO"):
                 f' {level} {area} | {safe} · 日志库异常 {type(exc).__name__}\n', audit.log_kind(area, text))
         except OSError:
             pass
-
-
-def snapshot():
-    try:
-        audit.publish(home)
-        return True
-    except (OSError, sqlite3.Error) as e:
-        record(
-            "快照",
-            "写入失败，检查目录权限、空间或文件占用 " + type(e).__name__,
-            "ERROR",
-        )
-        return False
 
 
 fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice autostart data_dir".split()
@@ -469,7 +456,6 @@ def worker(preflight=False):
                     text,
                     "ERROR" if "失败" in text or "暂停" in text else "INFO",
                 )
-                snapshot()
 
         api = db = pool = None
         try:
@@ -510,7 +496,6 @@ def worker(preflight=False):
             woke = False
             pool = scheduler.Pool(home, c, api, lambda m: p.smtp(c, pw, m, lambda step: record('SMTP', step)), record)
             pool.start(db)
-            last_version = None
 
             def poll_log(area, text, level='INFO'):
                 nonlocal interruption
@@ -550,10 +535,6 @@ def worker(preflight=False):
                 if stop.exists():
                     break
                 pool.publish(db)
-                version = db.execute('pragma data_version').fetchone()[0]
-                if version != last_version:
-                    snapshot()
-                    last_version = version
                 before, wall = time.monotonic(), wall_clock()
                 time.sleep(3)
                 now, real = time.monotonic(), wall_clock()
@@ -1424,12 +1405,12 @@ def gui():
 
     def apply_storage(action, folder):
         global home
-        nonlocal cfg, stop, status, publisher, console_requests
+        nonlocal cfg, stop, status, console_thread, console_requests
         trim = folder is None
         msg.set('正在清理主库，请勿关闭程序…' if trim else '正在复制并校验，请勿关闭程序…')
         root.update_idletasks()
         console_requests.put('stop')
-        publisher.join()
+        console_thread.join()
         try:
             if trim:
                 previous_size, size = cleanup_data(home)
@@ -1465,11 +1446,10 @@ def gui():
                 msg.set('已切换到新位置，原目录保留。请重新打开控制台查看。')
                 if old:
                     audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
-            snapshot()
         finally:
             console_requests = Queue()
-            publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
-            publisher.start()
+            console_thread = Thread(target=console_worker, name='console-server', daemon=False)
+            console_thread.start()
 
     def update_storage_state(condition):
         kind = '默认目录' if home == profile_folder() / 'data' else '自定义目录'
@@ -1576,68 +1556,22 @@ def gui():
     console_requests = Queue()
 
     def console_worker():
-        # One publisher for explicit opens and changes, even with the window hidden.
-        from queue import Empty
-        db = None
-        from contextlib import ExitStack
-        resources = ExitStack()
-        viewer = None
-        entry = audit.console_dir(home) / 'records.html'
-        enabled = entry.is_file()
-        published = None
-        warned = False
-        try:
-            while True:
+        # F5 reads the live database. Stop serving the old root before moving it.
+        with ExitStack() as resources:
+            viewer = None
+            while console_requests.get() == 'open':
                 try:
-                    command = console_requests.get(timeout=5 if enabled else None)
-                except Empty:
-                    command = 'refresh'
-                opening = command == 'open'
-                if not enabled and not opening:
-                    return
-                try:
-                    if db is None:
-                        path = home / 'queue.db'
-                        if not path.exists() and not opening:
-                            if command == 'stop': return
-                            continue
-                        db = sqlite3.connect(path, timeout=.5)
-                    # Read before backup: a concurrent commit triggers another pass.
-                    version = db.execute('PRAGMA data_version').fetchone()[0]
-                    if opening or version != published:
-                        if opening and viewer is None:
-                            viewer = resources.enter_context(audit.KeyViewer(home))
-                        audit.publish_console(home, viewer)
-                        published = version
-                        enabled = True
-                        if warned:
-                            record('控制台','快照已恢复更新')
-                            results.put('控制台快照已恢复更新。')
-                            warned = False
-                        if opening:
-                            open_console(viewer)
-                            record('控制台','已请求浏览器打开本机控制台')
-                            results.put('控制台已打开 · 数据变化后，按 F5 查看最新快照。')
+                    if viewer is None:
+                        viewer = resources.enter_context(audit.KeyViewer(home))
+                    open_console(viewer)
+                    record('控制台','已请求浏览器打开本机控制台')
+                    results.put('控制台已打开 · 按 F5 查看最新数据。')
                 except Exception as exc:
-                    if opening or not warned:
-                        reason = ('控制台打开失败' if opening else '控制台快照更新失败，将自动重试') + ' · ' + p.reason(exc)
-                        record('控制台',reason,'ERROR')
-                        results.put(reason)
-                        warned = True
-                    if db is not None:
-                        db.close()
-                        db = None
-                    published = None
+                    reason = '控制台打开失败 · ' + p.reason(exc)
+                    record('控制台', reason, 'ERROR')
+                    results.put(reason)
                 finally:
-                    if opening:
-                        results.put(('console',))
-                if command == 'stop':
-                    return
-        finally:
-            resources.close()
-            if db is not None:
-                db.close()
-
+                    results.put(('console',))
 
     busy = False
     diag_window = None
@@ -2051,10 +1985,7 @@ def gui():
                 raise
         saved()
         refresh_autostart_state()
-        if snapshot():
-            msg.set("已保存 · " + summary)
-        else:
-            msg.set("已保存，但快照更新失败，请核查文件占用")
+        msg.set("已保存 · " + summary)
 
     security_window = None
     def open_security():
@@ -2313,7 +2244,6 @@ def gui():
                 raise ValueError("后台已运行")
             stop.unlink(missing_ok=True)
         record("后台", "请求启动 · 正在检查连接，不发测试信")
-        snapshot()
         windowless = Path(sys.executable).with_name('pythonw.exe')
         child = subprocess.Popen(
             [
@@ -2349,7 +2279,6 @@ def gui():
                 return
             if cmd == "停止":
                 record("后台", "请求停止")
-                snapshot()
                 stop.touch()
                 sync()
                 msg.set("正在停止，等待当前操作结束")
@@ -2385,12 +2314,10 @@ def gui():
                 + ('主题标记校验失败' if '主题标记' in str(e) else p.reason(e)),
                 "WARN",
             )
-            snapshot()
             msg.set("未完成 · " + str(e)[:180])
             focus_error(str(e))
         except Exception as e:
             record("设置", cmd + " · " + p.reason(e), "ERROR")
-            snapshot()
             msg.set("操作失败 · " + p.reason(e))
 
     launched = None
@@ -2760,13 +2687,13 @@ def gui():
         root.after(150, autostart_session)
     else:
         root.deiconify()
-    publisher = Thread(target=console_worker, name='console-publisher', daemon=False)
-    publisher.start()
+    console_thread = Thread(target=console_worker, name='console-server', daemon=False)
+    console_thread.start()
     try:
         root.mainloop()
     finally:
         console_requests.put('stop')
-        publisher.join()
+        console_thread.join()
         tray.close()
         record('面板','关闭窗口并退出')
         lock_close(desktop_lock)

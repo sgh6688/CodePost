@@ -18,7 +18,6 @@ class Manual(unittest.TestCase):
         (self.home / 'settings.json').write_text(json.dumps(C), encoding='utf8')
         self.db = self.enterContext(closing(post.open_db(self.home / 'queue.db')))
         self.viewer = self.enterContext(audit.KeyViewer(self.home))
-        audit.publish_console(self.home, self.viewer)
         url = urlsplit(self.viewer.url)
         self.base = url.path.rsplit('/', 1)[0] + '/'
         self.origin = 'http://' + url.netloc
@@ -210,6 +209,7 @@ class Manual(unittest.TestCase):
             page.click('#t-flow')
             page.click('#scanInbox')
             page.wait_for_selector('#uid-32')
+            self.assertNotIn(self.base.strip('/'),page.evaluate('JSON.stringify(localStorage)'))
             rows = page.locator('#inboxList .preview-row:visible')
             self.assertEqual(rows.count(), 2)
             self.assertIn('2026-04-11 11:46', rows.first.inner_text())
@@ -463,12 +463,33 @@ class Manual(unittest.TestCase):
             self.assertEqual(self.request(self.base+'folder',{'id':num})[0],403)
             self.assertEqual(launch.call_count,2)
 
+    def test_protected_view_and_static_files_do_not_persist_business_data(self):
+        post.enqueue(self.db, mail(text='private-view-marker'), C)
+        legacy=self.home/'console'; legacy.mkdir()
+        previous=legacy/'records.html'; previous.write_text('old private data')
+        for asset in ['index.html','index.html?page=1','app.js','style.css']:
+            status, data = self.request(self.base + asset)
+            self.assertEqual(status,200,asset)
+            self.assertNotIn(b'private-view-marker',data)
+            self.assertNotIn(self.viewer.info['events'].encode(),data)
+        self.assertEqual(self.request(self.base+'view?page=1', Origin='null')[0],403)
+        self.assertEqual(self.request(self.base+'view', Origin='https://example.org')[0],403)
+        status, data=self.request(self.base+'view?page=1')
+        self.assertEqual(status,200)
+        self.assertIn('private-view-marker',json.loads(data)['jobs'][0]['question'])
+        post.enqueue(self.db, mail('2', text='updated-view-marker'), C)
+        self.assertIn(b'updated-view-marker',self.request(self.base+'view?page=1')[1])
+        self.assertEqual(previous.read_text(),'old private data')
+        self.assertEqual(list(legacy.iterdir()),[previous])
+        self.assertEqual(self.request(self.base+'view?page=1&page=2')[0],403)
+        self.assertEqual(self.request(self.base+'view',Host='elsewhere')[0],403)
+
     def test_local_page(self):
         self.assertEqual(self.viewer.server.server_address[0], '127.0.0.1')
-        self.assertEqual(self.request(self.base + 'records.html')[0], 200)
-        for path in ['/records.html', self.base + '../settings.json', self.base + '%2e%2e/queue.db']:
+        self.assertEqual(self.request(self.base + 'index.html')[0], 200)
+        for path in ['/records.html',self.base+'records.html',self.base+'settings.json',self.base+'view?page=0',self.base+'view?page=-1', self.base + '../settings.json', self.base + '%2e%2e/queue.db']:
             self.assertEqual(self.request(path)[0], 403)
-        self.assertEqual(self.request(self.base + 'records.html', Host='elsewhere')[0], 403)
+        self.assertEqual(self.request(self.base + 'index.html', Host='elsewhere')[0], 403)
         for headers in [{'Origin': 'null'}, {'Origin': 'https://example.org'}, {'Host': 'elsewhere'},
                         {'Content-Type': 'text/plain'}]:
             self.assertEqual(self.request(self.base + 'scan', {}, **headers)[0], 403)

@@ -50,25 +50,25 @@ class Documentation(unittest.TestCase):
                     headings = re.findall(r'^#+ (.+)$', read(target), re.M)
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
-        self.assertIn('v2.6.1', read(ROOT / 'README.md'))
-        self.assertIn('## [2.6.1] - 2026-12-23', read(ROOT / 'CHANGELOG.md'))
+        self.assertIn('v2.7.0', read(ROOT / 'README.md'))
+        self.assertIn('## [2.7.0] - 2026-12-23', read(ROOT / 'CHANGELOG.md'))
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
-            self.assertIn('**产品版本：2.6.1**', read(DOCS / (name + '.md')), name)
-        self.assertIn('CodePost-2.6.1.zip', read(DOCS / '使用手册.md'))
+            self.assertIn('**产品版本：2.7.0**', read(DOCS / (name + '.md')), name)
+        self.assertIn('CodePost-2.7.0.zip', read(DOCS / '使用手册.md'))
         for name in ('README.md', '使用手册.md', '技术设计说明.md'):
             path = ROOT / name if name == 'README.md' else DOCS / name
             self.assertNotIn('2.0.0', read(path), name)
 
     def test_in_place_cleanup(self):
         manual = read(DOCS / '使用手册.md').split('#### 7.2 清理主库')[1].split('\n##')[0]
-        for phrase in ('自动停止后台', '位置不变', '无需选择文件夹', '2.5.1'):
+        for phrase in ('自动停止后台', '位置不变', '无需选择文件夹', '回退旧版'):
             self.assertIn(phrase, manual)
         self.assertNotIn('CodePost-New', manual)
         design = read(DOCS / '技术设计说明.md')
         for term in ('R109', 'A169', '.codepost', 'before.db', 'staging', 'swapping', 'os.replace'):
             self.assertTrue(term in design, term)
-        self.assertIn('| 2.6.1 | 当前版本 |', read(ROOT / 'SECURITY.md'))
-        self.assertIn('CodePost-2.6.1.zip', design)
+        self.assertIn('| 2.7.0 | 当前版本 |', read(ROOT / 'SECURITY.md'))
+        self.assertIn('CodePost-2.7.0.zip', design)
 
     def test_selected_logs(self):
         for name in ('使用手册', '技术设计说明', '需求规格说明'):
@@ -79,8 +79,32 @@ class Documentation(unittest.TestCase):
             for obsolete in ('导出诊断 JSON', '导出合并两类日志', '合并任务和系统两类留存日志'):
                 self.assertNotIn(obsolete, text, name)
 
+    def test_static_console_contract(self):
+        for path in [ROOT / 'README.md', ROOT / 'SECURITY.md', *(DOCS / (name + '.md') for name in
+                     ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'))]:
+            text = read(path)
+            self.assertNotIn('未发布源码', text)
+            for term in ('2.7.0', 'console/'):
+                self.assertTrue(term in text, (path.name, term))
+        design = read(DOCS / '技术设计说明.md')
+        for term in ('R113', 'A173', '/<ticket>/index.html', 'GET view?page=N',
+                     'console/index.html', 'style.css', 'app.js', '127.0.0.1'):
+            self.assertTrue(term in design, term)
+
+    def test_no_periodic_console_publication(self):
+        for name in ('desk.py', 'console/index.html', 'console/app.js'):
+            self.assertNotIn('快照', read(ROOT / name), name)
+        for name in ('desk.py', 'audit.py'):
+            self.assertNotIn('publish_console', read(ROOT / name), name)
+
     def test_release_sections(self):
-        entries = read(ROOT / 'CHANGELOG.md').split('\n## [')[1:]
+        changelog = read(ROOT / 'CHANGELOG.md')
+        self.assertNotIn('## 未发布', changelog.split('\n## [', 1)[0])
+        versions = [tuple(map(int, v.split('.'))) for v in
+                    re.findall(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M)]
+        self.assertEqual(versions[0], (2, 7, 0))
+        self.assertEqual(versions, sorted(set(versions), reverse=True))
+        entries = changelog.split('\n## [')[1:]
         self.assertTrue(entries)
         for entry in entries:
             header, body = entry.split('\n', 1)
@@ -92,10 +116,10 @@ class Documentation(unittest.TestCase):
         matrix = read(DOCS / '验证与验收记录.md').split('## 2. 按需求编号追溯')[1].split('## 3.')[0]
         rules, acceptance = spec.split('## 11. 验收用例')
         ids = re.findall(r'^(?:\| |\*\*|- (?:\*\*)?|### )R(\d+)(?![\d–])', rules, re.M)
-        self.assertEqual(list(map(int, ids)), list(range(1, 113)))
-        self.assertEqual(cases(acceptance), list(range(1, 173)))
+        self.assertEqual(list(map(int, ids)), list(range(1, 114)))
+        self.assertEqual(cases(acceptance), list(range(1, 174)))
         self.assertEqual(cases(matrix), cases(acceptance))
-        for number in range(66, 113):
+        for number in range(66, 114):
             self.assertIn(f'R{number}（A{number + 60}）', rules)
         for r, issue in enumerate([21, 22, 24, 25, 34, 35, 36, 37, 38, 39, 40], 89):
             self.assertIn(f'| A{r+60} | R{r} · #{issue} ', matrix)
@@ -105,10 +129,11 @@ class Documentation(unittest.TestCase):
         self.assertIn('| A170 | R110 · ', matrix)
         self.assertIn('| A171 | R111 · ', matrix)
         self.assertIn('| A172 | R112 · ', matrix)
+        self.assertIn('| A173 | R113 · #44 ', matrix)
         docs = {name: read(DOCS / (name + '.md'))
                 for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录')}
         aliases = {'需求书': '需求规格说明', '技术设计': '技术设计说明'}
-        acceptance_ids = set(range(1, 173))
+        acceptance_ids = set(range(1, 174))
         sections = {name: {m for m in re.findall(r'^#{2,4} (\d+(?:\.\d+)?)[.\s]', text, re.M)}
                     for name, text in docs.items()}
         for name, text in docs.items():

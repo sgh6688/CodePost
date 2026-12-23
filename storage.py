@@ -111,7 +111,7 @@ def checked(path, *, source=None, create=False):
     if path == program or program in path.parents or path in program.parents:
         raise ValueError('数据目录必须在程序目录之外')
     if source:
-        for root in (source.resolve(), audit.log_path(source).parent.resolve(), audit.console_dir(source).resolve()):
+        for root in (source.resolve(), audit.log_path(source).parent.resolve()):
             if path == root or root in path.parents or path in root.parents:
                 raise ValueError('数据目录不能与原目录、日志或控制台重叠')
     if os.name == 'nt':

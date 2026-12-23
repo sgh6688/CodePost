@@ -156,7 +156,7 @@ class SchedulerTests(unittest.TestCase):
         api.create.side_effect = iter(['ses_a','ses_b','ses_c'])
         api.ask.side_effect = ask
         with patch.object(desk,'home',self.folder), patch.object(desk,'time',clock), patch.object(desk,'record'), \
-             patch.object(desk,'snapshot'), patch.object(desk,'credential',return_value='pw'), \
+             patch.object(desk,'credential',return_value='pw'), \
              patch.object(desk,'service',return_value=api), patch('post.poll',side_effect=poll), \
              patch('post.smtp',side_effect=lambda c,pw,m,*args:send(m)):
             desk.worker()

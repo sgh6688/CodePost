@@ -661,15 +661,13 @@ class Tests(unittest.TestCase):
             p.enqueue(db, mail(text="</script><img src=x>"), C)
             p.step(db, C, lambda: "ses_test", lambda *_: "ok", out.append)
             audit.log(folder, "检查", "开始")
-            audit.publish(folder)
-            self.assertNotIn(
-                "</script><img", (folder / "console/dashboard.html").read_text(encoding="utf8")
-            )
-            self.assertIn(
-                "ses_test", (folder / "console/dashboard.html").read_text(encoding="utf8")
-            )
+            data = audit.console_view(folder)
+            job, = data["jobs"]
+            self.assertEqual(job["question"], "</script><img src=x>")
+            self.assertEqual(job["sid"], "ses_test")
+            self.assertFalse((folder / "console").exists())
             log = (folder / "log/CodePost.log").read_text(encoding="utf8")
-            self.assertIn("SMTP已接收", (folder / "console/dashboard.html").read_text(encoding="utf8"))
+            self.assertEqual(job["delivery"], "SMTP已接收")
             self.assertNotIn("img", log)
             self.assertFalse(any(x.suffix == ".new" for x in folder.iterdir()))
             db.close()
@@ -738,6 +736,7 @@ class Tests(unittest.TestCase):
     def test_service_audit(self):
         from unittest.mock import patch
 
+        import audit
         import desk
 
         with (
@@ -764,13 +763,15 @@ class Tests(unittest.TestCase):
             ):
                 desk.worker()
                 cred.assert_called_once_with(C["account"])
-            page = (desk.home / "console/dashboard.html").read_text(encoding="utf8")
+            data = audit.console_view(desk.home)
+            self.assertFalse((desk.home / "console").exists())
             log = (desk.home / "log/CodePost.log").read_text(encoding="utf8")
-            self.assertIn("sample-answer", page)
-            self.assertIn("trace-sample", page)
+            job, = data["jobs"]
+            self.assertEqual(job["answer"], "sample-answer")
+            self.assertEqual(job["question"], "trace-sample")
             self.assertNotIn("trace-sample", log)
             self.assertIn("已停止", log)
-            self.assertNotIn("secretpw", page + log)
+            self.assertNotIn("secretpw", str(data) + log)
 
     def test_audit_outcome(self):
         db = p.open_db(":memory:")
@@ -824,12 +825,12 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d)
             audit.settings(f, C, dict(C, allow=[A], key="new"), True, False)
-            audit.publish(f)
-            page = (f / "console/dashboard.html").read_text(encoding="utf8")
+            changes = audit.console_view(f)["changes"]
+            self.assertFalse((f / "console").exists())
             log = (f / "log/CodePost.log").read_text(encoding="utf8")
-            self.assertIn(B, page)
+            self.assertIn(B, str(changes))
             self.assertNotIn(B, log)
-            self.assertIn("移除", page)
+            self.assertIn("移除", str(changes))
             self.assertIn("邮箱密码已更新", log)
 
     def test_live_log(self):
@@ -842,7 +843,8 @@ class Tests(unittest.TestCase):
             self.assertIn(
                 "开始登录", (f / "log/CodePost.log").read_text(encoding="utf8")
             )
-            self.assertFalse((f.parent / "console/dashboard.html").exists())
+            for root in (f, f.parent):
+                self.assertFalse((root / "console").exists())
 
     def test_protocol_stages(self):
         from unittest.mock import patch

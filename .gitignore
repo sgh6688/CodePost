@@ -12,7 +12,6 @@
 !/diagnostics.py
 !/guard.py
 !/managed.py
-!/panel.py
 !/post.py
 !/sealed.py
 !/scheduler.py
@@ -45,7 +44,6 @@
 # Never commit runtime state, local secrets or generated pages.
 /data/
 /log/
-/console/
 .env*
 *.db*
 *.sqlite*
@@ -57,3 +55,9 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+
+!/console/
+/console/*
+!/console/index.html
+!/console/style.css
+!/console/app.js

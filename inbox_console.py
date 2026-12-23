@@ -51,7 +51,7 @@ class Console:
             if type(job) is not int or not 0 < job < 2**63:
                 raise ValueError()
             if action == 'round':
-                return audit._render(folder, audit.console_dir(folder), full=True, viewer=self.viewer,
+                return audit._render(folder, viewer=self.viewer,
                                      live=True, round_id=job)
             with closing(scheduler.connect(folder)) as db, db:
                 return self.label(db, job, data)
@@ -87,7 +87,7 @@ class Console:
             if not self.reading.acquire(blocking=False):
                 return {'error': '正在读取流水，请稍后刷新。'}
             try:
-                return audit._render(folder, audit.console_dir(folder), full=True, viewer=self.viewer, live=True)
+                return audit._render(folder, viewer=self.viewer, live=True)
             finally:
                 self.reading.release()
         if action in ('scan', 'preview', 'enqueue'):

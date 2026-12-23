@@ -50,7 +50,7 @@ class Lifecycle(TestCase):
                 if len(ticks)==2:raise TimeoutError()
                 return '正常'
             clock.sleep.side_effect=advance
-            with patch.object(desk,'home',folder),patch.object(desk,'time',clock),patch.object(desk,'snapshot'),patch.object(desk,'credential',return_value='pw'),patch.object(desk,'service'),patch('post.poll',side_effect=receive),patch('post.step',return_value=False):
+            with patch.object(desk,'home',folder),patch.object(desk,'time',clock),patch.object(desk,'credential',return_value='pw'),patch.object(desk,'service'),patch('post.poll',side_effect=receive),patch('post.step',return_value=False):
                 desk.worker()
             self.assertEqual(ticks,[0,48,144,192])
 

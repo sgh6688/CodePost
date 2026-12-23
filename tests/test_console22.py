@@ -106,8 +106,7 @@ class Browser(unittest.TestCase):
             db.execute("UPDATE intake SET owner='older@example.org' WHERE job=1")
             db.execute("UPDATE archive SET received='2020-01-01 12:00:00' WHERE job=1")
             db.execute("UPDATE jobs SET state='已有答复' WHERE rowid=2")
-        with patch.object(audit, 'PAGE_JOBS', 1):
-            audit.publish_console(self.home, self.viewer)
+        self.enterContext(patch.object(audit, 'PAGE_JOBS', 1))
         p.goto(self.viewer.url + '#tasks')
         self.expect(p.locator('#sync')).to_contain_text('历史数据')
         self.assertFalse(p.evaluate('complete || jobs.some(j=>j.id===1)'))

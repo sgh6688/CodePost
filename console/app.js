@@ -1,261 +1,24 @@
-PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><link rel="icon" href="data:image/png;base64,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"><title>CodePost 飞笺 · 控制台</title>
-<style>
-:root{--bg:#f3f6fb;--card:#fff;--line:#e3eaf2;--ink:#152d47;--muted:#647d95;--brand:#0f5fbf;--soft:#f0f6fd;--shadow:0 1px 2px rgba(15,45,80,.05),0 10px 28px rgba(15,45,80,.05)}
-*{box-sizing:border-box}
-body{overflow-anchor:none;margin:0;background:var(--bg);color:var(--ink);font:14px/1.75 'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif;-webkit-font-smoothing:antialiased}
-a{color:#0b5ec2}
-.topbar{background:linear-gradient(120deg,#0e2c4b,#174b80);color:#fff;display:flex;align-items:center;gap:16px;padding:18px 36px}
-.topbar .brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.topbar b{font-size:20px;letter-spacing:.5px}
-.slogan{color:#d7e7f8;font-size:13px}
-.stamp{margin-left:auto;color:#c3d8ed;font-size:12px;white-space:nowrap}
-.tabbar{position:sticky;top:0;z-index:30;background:rgba(243,246,251,.93);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-.tabs{max-width:1520px;margin:0 auto;padding:12px 36px;display:flex;gap:6px;flex-wrap:wrap}
-.tab{border:1px solid transparent;background:transparent;border-radius:9px;padding:8px 18px;color:#4c6680;cursor:pointer;font-weight:500;font-size:14px}
-.tab:hover{background:#e6eef9;color:#0f4c94}
-.tab.active{background:#fff;color:#0d4f9e;border-color:#cfe0f4;box-shadow:0 1px 2px rgba(15,45,80,.08);font-weight:600}
-.shell{max-width:1520px;margin:0 auto;padding:26px 36px 44px}
-.pagehead{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
-h1{font-size:22px;line-height:1.3;margin:0;color:#112b47}
-.sub{color:var(--muted);font-size:13px;margin-top:7px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.pager-link{display:inline-block;padding:4px 13px;border:1px solid #cfe0f4;border-radius:8px;background:#fff;color:#0d5bb5;text-decoration:none;font-size:13px}
-.pager-link:hover{background:#eef5ff}
-.btn{border:1px solid #cfdcec;background:#fff;border-radius:8px;padding:8px 14px;cursor:pointer;color:#21435f;font:inherit;font-size:13px}
-.btn:hover{background:#eef5ff;border-color:#a9c6e6;color:#0b55a8}
-.btn.active{background:#e8f2ff;border-color:#8fb9ea;color:#0b55a8}
-.btn.small{padding:4px 11px;font-size:12px;border-radius:7px;text-decoration:none;display:inline-block}
-.btn.ghost{background:#f7fafd}
-.link-btn{border:0;background:transparent;color:#0b5ec2;cursor:pointer;font:inherit;font-size:13px;padding:4px 6px}
-.link-btn:hover{text-decoration:underline}
-.kpi-strip{display:flex;align-items:stretch;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 10px;margin-bottom:20px;box-shadow:var(--shadow);flex-wrap:wrap}
-.kpi{flex:1 1 130px;padding:2px 20px;border-left:1px solid #edf2f8;min-width:120px}
-.kpi:first-child{border-left:0}
-.kpi .k{display:block;color:var(--muted);font-size:12px}
-.kpi b{display:block;font-size:23px;line-height:1.35;color:#122c48;font-weight:700}
-.kpi .s{color:var(--muted);font-size:12px}
-.kpi-strip .link-btn{margin-left:auto;padding:0 18px;align-self:center;white-space:nowrap}
-.filter-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin-bottom:20px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px}
-.filter-row{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
-#liveQueue>.filter-row,#liveQueue>.filter-row>label{align-items:center}
-#liveQueue>.filter-row>label{display:inline-flex;gap:8px}
-.filter-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted);min-width:138px}
-.filter-row>*,.filter-row select{max-width:100%;min-width:0}
-.filter-row select,.filter-field input[type=date],#logJob,#q{height:38px}
-.filter-row select{appearance:none;cursor:pointer;padding-right:34px!important;background-image:linear-gradient(45deg,transparent 50%,#446487 50%),linear-gradient(135deg,#446487 50%,transparent 50%)!important;background-position:right 18px center,right 12px center!important;background-size:6px 6px!important;background-repeat:no-repeat!important}
-.filter-row select:hover{border-color:#7fb0ea}
-.filter-row select:focus-visible{outline:3px solid #b4d6fc;border-color:#2769ac}
-@media(forced-colors:active){.filter-row select{appearance:auto;background-image:none!important}}
-.filter-row select,.filter-field input[type=date],#logJob{border:1px solid #d5e1ee;border-radius:8px;padding:8px 10px;background:#fff;color:#1a3653;font-size:13px;font-family:inherit}
-.search-wrap{flex:1 1 320px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
-#q{border:1px solid #d5e1ee;border-radius:9px;padding:9px 13px;font-size:14px;background:#fbfdff;width:100%;font-family:inherit;color:#1a3653}
-#q:focus{outline:2px solid #c5dcf8;border-color:#7fb0ea}
-.filter-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-#grid{display:grid;grid-template-columns:minmax(300px,360px) minmax(0,1fr);gap:20px;align-items:start}
-aside.list{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px;max-height:calc(100vh - 190px);overflow:auto;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:6px}
-aside.list button.item{display:flex;flex-direction:column;gap:7px;width:100%;text-align:left;border:1px solid transparent;background:#fff;border-radius:10px;padding:12px 14px;cursor:pointer;font:inherit;color:inherit}
-aside.list button.item:hover{background:#f5f9ff;border-color:#d8e6f6}
-aside.list button.item.pick{background:#edf5ff;border-color:#a9cbef;box-shadow:inset 3px 0 0 #1a6bd0}
-.item-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-.item-head b{font-weight:600;font-size:14px;line-height:1.5;overflow-wrap:anywhere;color:#17324e}
-.item-meta{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--muted);font-size:12px;line-height:1.5}
-.tag{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;background:#e8f2ff;color:#0e579f;white-space:nowrap;flex-shrink:0;line-height:1.6}
-.tag.blocked{background:#fff0e8;color:#b24316}
-.tag.limited{background:#edf9ef;color:#176b2c}
-.tag.task{background:#e8f2ff;color:#0e579f}
-.tag.error{background:#fdecec;color:#a12626}
-.tag.warn{background:#fff4dd;color:#985b08}
-.tag.done{background:#e6f6ec;color:#176b2c}
-.tag.active{background:#e8f2ff;color:#0e579f}
-.tag.muted{background:#eef1f4;color:#5d6b78}
-#detail,#logs{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 28px;box-shadow:var(--shadow);overflow-wrap:anywhere}
-#detail{min-height:320px}
-.detail-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:6px}
-#detail h2{font-size:20px;line-height:1.4;margin:0;color:#102a46}
-.label{font-size:12px;color:var(--muted);margin:18px 0 6px;font-weight:600;letter-spacing:.3px;display:block}
-.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 22px;margin:16px 0 4px}
-.meta-item{display:flex;flex-direction:column;gap:2px;min-width:0}
-.meta-item .mk{font-size:12px;color:var(--muted)}
-.key-text{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
-.meta-item .mv{font-size:13px;color:#1b3854;overflow-wrap:anywhere}
-pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 16px;margin:8px 0 4px;background:#f4f7fb;border:1px solid #e6edf5;border-radius:10px;line-height:1.8}
-#privacy{line-height:20px;white-space:nowrap}
-.masked .shell>:not(#shield):not(#sync):not(#liveQueue){display:none!important}
-.masked #queueItems button,.masked #queueItems a{display:none!important}
-.masked .shell{margin-top:0!important}
-.chat-tools,.detail-head,.item-head{display:flex;gap:9px;flex-wrap:wrap;overflow-wrap:anywhere}
-.chat-tools{margin:12px 0}
-.detail .question{background:#edf5ff;margin-left:5%;border-radius:14px 14px 2px 14px}
-.answer{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line);padding:16px;margin:9px 5% 16px 0;border-radius:14px 14px 14px 2px;background:#f2faf6}
-.answer pre{font:13px/1.6 monospace;background:#142f47;color:#f4f7fb}
-pre.answer{background:#f2faf6;border-color:#dcefe5}
-section.detail{border-top:1px solid #e8eef5;margin:20px 0 0;padding-top:18px}
-.detail h4,.subhead{font-size:13px;color:#31506f;margin:16px 0 6px;font-weight:600}
-.events{display:flex;flex-direction:column}
-.event{display:grid;grid-template-columns:168px 1fr;gap:12px;padding:7px 0;border-bottom:1px dashed #e8eef5;font-size:13px;line-height:1.6}
-.event:last-child{border-bottom:0}
-.event time{color:var(--muted);font-variant-numeric:tabular-nums}
-.note-warn{background:#fff7ed;border:1px solid #ffe0bf;color:#974811;padding:10px 14px;border-radius:9px;margin:12px 0;font-size:13px}
-.attachment{border:1px solid #e1e9f3;border-radius:10px;padding:12px 14px;background:#fbfdff;margin:10px 0}
-.att-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.att-head b{font-size:13px;color:#163350}
-.pill{font-size:11px;padding:1px 8px;border-radius:999px;background:#e8f2ff;color:#0e579f}
-.pill.out{background:#eef7f0;color:#186b34}
-.att-meta{color:var(--muted);font-size:12px}
-.att-loc{display:flex;gap:8px;align-items:baseline;margin-top:8px;font-size:12px;color:var(--muted);flex-wrap:wrap}
-.att-path{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#314b66;background:#eef3f9;padding:3px 8px;border-radius:6px;overflow-wrap:anywhere;user-select:all}
-.att-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
-.att-sha{margin-top:8px;font-size:11px;color:#8aa0b5;overflow-wrap:anywhere}
-.att-sha code{font-family:ui-monospace,Consolas,monospace}
-details{margin:18px 0 0;border-top:1px solid #e8eef5;padding-top:12px}
-summary{cursor:pointer;font-size:13px;color:#2f587f;font-weight:600;padding:4px 0}
-details .events{margin-top:10px}
-.stats-head{display:flex;align-items:center;justify-content:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:14px}
-.stats-head h2{font-size:16px;margin:0;color:#153250}
-.scope-switch{display:flex;gap:6px;flex-wrap:wrap}
-.scope-switch button{border:1px solid #d5e1ee;background:#fff;border-radius:8px;padding:6px 14px;cursor:pointer;font-size:13px;color:#425f7b;font-family:inherit}
-.scope-switch button.active{background:#0f5fbf;border-color:#0f5fbf;color:#fff}
-.stats-cards{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:18px}
-.card-stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow)}
-.card-stat .k{display:block;font-size:12px;color:var(--muted)}
-.card-stat b{display:block;font-size:24px;line-height:1.35;color:#122c48}
-.card-stat small{font-size:12px;color:var(--muted)}
-.panel{background:#fff;border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
-#securityView .item-head{margin-bottom:14px;color:var(--muted)}
-.policy-body{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9}
-#securityView .btn{margin:8px 12px 0 0}
-.panel h3{margin:0 0 12px;font-size:15px;color:#173a5c}
-.charts{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
-.charts .panel{margin-bottom:0}
-.bar{display:grid;grid-template-columns:150px 1fr 46px;gap:10px;align-items:center;margin:8px 0;font-size:13px}
-.bar span{overflow-wrap:anywhere}
-.bar i{display:block;height:12px;border-radius:4px;background:#2373d7;min-width:2px}
-.bar .track{background:#eef4fb;border-radius:4px;height:12px;overflow:hidden}
-.bar em{font-style:normal;text-align:right;color:#426079;font-variant-numeric:tabular-nums}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #eef2f7}
-th{color:var(--muted);font-weight:600;font-size:12px}
-tr:last-child td{border-bottom:0}
-.legend{font-size:12px;color:var(--muted);margin:2px 0 10px}
-.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 12px;vertical-align:middle}
-.log-row{display:grid;grid-template-columns:168px 62px 1fr;gap:12px;padding:8px 0;border-bottom:1px solid #f0f4f9;font-size:13px;align-items:baseline}
-.log-row:last-child{border-bottom:0}
-.log-time{color:var(--muted);font-variant-numeric:tabular-nums}
-.log-level{font-size:11px;font-weight:700;color:#42607c}
-.log-level.WARN{color:#b45309}
-.log-level.ERROR{color:#b91c1c}
-.log-msg{overflow-wrap:anywhere}
-.empty{padding:34px 10px;text-align:center;color:var(--muted);font-size:13px}
-.empty-small{padding:8px 0;color:var(--muted);font-size:13px}
-[hidden]{display:none!important}
-.item-meta,.charts>*{min-width:0;overflow-wrap:anywhere}
-@media(max-width:640px){.topbar,.detail-head,.item-head{flex-wrap:wrap}.tabs{flex-wrap:nowrap;overflow:auto;padding:8px}.tab{white-space:nowrap;padding:7px 10px}.shell{padding:12px}#detail,#logs,.panel{padding:16px}.event,.log-row,.preview-row{grid-template-columns:1fr;gap:4px}.bar{grid-template-columns:100px 1fr 34px}.charts .panel{overflow:auto}.search-wrap,.filter-field,.stamp{min-width:0}.kpi{margin-block:6px}.stamp{margin-left:0}}
-footer{font-size:12px;color:#7b92a8;margin:22px 0 0;line-height:1.8}
-.preview-row{display:grid;grid-template-columns:160px 1fr;gap:12px;padding:8px 0;border-bottom:1px dashed #e8eef5;font-size:13px}
-#inboxFilters input{height:38px;border:1px solid #d5e1ee;border-radius:9px;padding:8px 10px;color:#1a3653;font:inherit;font-size:14px;max-width:100%;min-width:0}
-#inboxList .preview-row{grid-template-columns:20px minmax(0,1fr) auto;align-items:center;overflow-wrap:anywhere;padding:14px 0}
-#inboxList label{display:block;font-weight:600;font-size:15px;cursor:pointer}
-#inboxList .mail-meta{display:flex;flex-wrap:wrap;gap:4px 20px;margin-top:6px;color:var(--muted)}
-#inboxList pre{grid-column:2/-1;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:45vh;margin:0;padding:14px;background:#f5f8fc;border-radius:10px}
-@media(max-width:640px){#inboxList .preview-row{gap:8px}#inboxList pre{grid-column:1/-1}}
-#manualInbox button:disabled{opacity:.55;cursor:default}
-.preview-row time{color:var(--muted);font-variant-numeric:tabular-nums}
-@media(max-width:1000px){#grid{grid-template-columns:1fr}aside.list{max-height:320px}.stats-cards{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.shell{padding:18px}.topbar{padding:14px 18px}.tabs{padding:10px 18px}}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:14px;margin-bottom:18px}
-.tiles .panel,.tiles .btn{min-width:0;text-align:left;white-space:normal;overflow-wrap:anywhere}
-.tiles .btn{padding:14px;font-size:16px}
-#sync{overflow-wrap:anywhere;color:var(--muted)}
-#workbench .item{display:block;width:100%;text-align:left;background:white;border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;margin:7px 0;color:var(--ink);overflow-wrap:anywhere}
-#detail,section[data-ref]{scroll-margin-top:150px;min-width:0}
-.recovery{background:#edf6ff;border-left:3px solid #2775bf;border-radius:9px;padding:10px 14px;margin:12px 0;display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;overflow-wrap:anywhere;color:#164e80;font-size:13px}
-.recovery .btn{margin-left:auto}.incident .brief{margin:8px 0;line-height:1.65;overflow-wrap:anywhere}
-.incident details,.mail-ids{margin:10px 0;color:#466076;font-size:13px}.incident summary,.mail-ids summary{cursor:pointer;font-weight:600}
-.incident .comment{min-height:38px;height:42px}.incident .filter-row{gap:6px;flex-wrap:wrap}
-#detail .meta{grid-template-columns:repeat(auto-fit,minmax(min(145px,100%),1fr));gap:9px 14px;margin:10px 0}
-.incident .btn.recover{background:#175eaa;color:white;border-color:#175eaa;order:-1}.incident .btn.recover:disabled{opacity:.55}
-.incident{margin:16px 0;padding:14px;background:#fffbf1;border-radius:12px}
-.comment{display:block;width:100%;margin:12px 0;padding:10px;resize:vertical;border:1px solid var(--line);border-radius:8px;font:inherit}
-.incident pre{background:transparent;padding:4px}
-</style></head><body>
-<header class="topbar"><div class="brand"><img width="36" height="36" alt="信使燕" src="data:image/png;base64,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"><b>CodePost 飞笺</b><span class="slogan">很惭愧，只做了一点微小的工作</span></div><span class="stamp" id="stamp"></span></header>
-<div class="tabbar"><nav id="nav" class="tabs" aria-label="控制台导航"><button class="tab" id="t-home">工作台</button><button class="tab" id="t-flow">收件流水</button><button class="tab" id="t-tasks">会话任务</button><button class="tab" id="t-stats">统计分析</button><button class="tab" id="t-diag">运行与诊断</button><button class="tab" id="t-config">配置变更</button><button class="tab" id="t-security">安全中心</button><button class="btn" id="privacy">投屏遮挡</button></nav></div>
-<main class="shell">
-<div class="pagehead"><div><h1 id="pageTitle">收件流水</h1><div id="scope" class="sub"></div></div></div>
-<section id="shield" class="panel" hidden></section>
-<div id="sync" role="status"></div>
-<section id="workbench" hidden></section>
-<section id="homeStats" class="kpi-strip" hidden></section>
-<section id="liveQueue" class="filter-card" hidden><div class="filter-row"><strong id="queueCount"></strong><label>在办队列 <select id="queueFilter"><option value="">全部</option><option value="running">运行中</option><option value="queued">排队中</option><option value="waiting">等待补充</option></select></label><span id="waitingCount"></span></div><div id="queueItems" style="max-height:220px;overflow:auto"></div><span id="queueHint" role="status"></span></section>
-<section id="manualInbox" class="filter-card" hidden>
-  <div class="filter-row">
-    <button class="btn" id="scanInbox">扫描未处理邮件</button>
-    <button class="btn ghost" id="closeInbox" hidden>关闭扫描结果</button>
-    <button class="btn" id="olderInbox" hidden>更早 30 封</button>
-    <button class="btn" id="queueSelected" disabled>收取所选</button>
-    <span class="sub" id="inboxHint" role="status">每次只读扫描 30 封，含已读邮件；不移动自动收信起点。</span>
-  </div>
-  <div class="filter-row" id="inboxFilters" hidden>
-    <label class="search-wrap">本批关键词<input id="inboxQuery" type="search" autocomplete="off" spellcheck="false" placeholder="主题、正文或发件人邮箱"></label>
-    <label class="filter-field">发件时间从（本地）<input id="inboxStart" type="datetime-local" autocomplete="off"></label>
-    <label class="filter-field">至（含该分钟）<input id="inboxEnd" type="datetime-local" autocomplete="off"></label>
-    <button class="btn ghost" id="inboxReset">清空筛选</button>
-  </div>
-  <div class="sub" id="inboxCount" role="status" hidden></div>
-  <div id="inboxList"></div>
-</section>
-<section id="securityView" hidden></section>
-<section id="statsView" hidden></section>
-<section id="filters" class="filter-card">
-  <div class="filter-row">
-    <div class="search-wrap"><span>搜索</span><input type="search" autocomplete="off" id="q" placeholder="搜索主题、发件人、正文、附件名、规则编号或 #编号"></div>
-    <div class="filter-actions"><button id="bad" class="btn ghost">仅看异常</button><button id="reset" class="btn ghost">重置筛选</button></div>
-  </div>
-  <div class="filter-row">
-    <label id="f-favorite" hidden><input type="checkbox" id="favorites"> 仅收藏</label>
-    <label class="filter-field" id="f-kind" hidden><span>日志类别</span><select id="logKind"><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
-    <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option><option>只读查询</option></select></label>
-    <label class="filter-field" id="f-resolution" hidden><span>处理标记</span><select id="resolution"><option value="">全部标记</option><option value="open">待处理</option><option value="resolved">已处理</option><option value="deferred">暂不处理</option></select></label>
-    <label class="filter-field" id="f-issue" hidden><span>异常分类</span><select id="issueKind"><option value="">全部分类</option></select></label>
-    <label class="filter-field" id="f-sender"><span>发件人</span><select id="sender"><option value="">全部发件人</option></select></label>
-    <label class="filter-field"><span>开始日期</span><input type="date" id="start"></label>
-    <label class="filter-field"><span>结束日期</span><input type="date" id="end"></label>
-  </div>
-  <div id="logTools" class="filter-row" hidden>
-    <label class="filter-field"><span>任务编号</span><input id="logJob" placeholder="全部任务" size="14" maxlength="19"></label>
-    <label class="filter-field"><span>日志级别</span><select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></label>
-    <button id="exportLogs" class="btn">导出所选日志</button>
-    <span class="note">按当前类别和筛选条件导出全部匹配的留存日志（脱敏 TXT），不限于页面最近 250 条。</span>
-    <span class="note" id="exportStatus" role="status"></span>
-  </div>
-</section>
-<div id="grid"><aside id="list" class="list" aria-label="记录列表"></aside><article id="detail"></article></div>
-<section id="logs" hidden></section>
-<footer>收件流水含敏感问答与安全命中片段，仅限本机授权人员查阅，请勿转发本文件。后台摘要为最近 100 条预览；收件流水分页最多 2,000 条/页。时间为本机时间，SMTP 接收不代表对方已读。</footer>
-</main>
-<script type=application/json id=data>@@DATA@@</script><script>
 'use strict';
 const $=id=>document.getElementById(id);
-const DATA=JSON.parse($('data').textContent);
-let {full,page_kind,stats,ops,changes,stamp,more,older,newer}=DATA;
-let intakes=DATA.intakes||[],jobs=DATA.jobs||[],events=DATA.events||[],ievents=DATA.intake_events||[],issues=DATA.issues||[];
-$('stamp').textContent='快照更新 '+stamp;
+let DATA,stats,ops,changes,stamp,older,newer;
+let sessionExpired=false;
+let intakes=[],jobs=[],events=[],ievents=[],issues=[];
 const TABS=['home','flow','tasks','stats','diag','config','security'];
 const TITLES={home:'工作台',flow:'收件流水',tasks:'会话任务',stats:'统计分析',diag:'运行与诊断',config:'配置变更',security:'安全中心'};
 const SCOPE={today:'今日','7d':'近 7 天','30d':'近 30 天',all:'全部'};
 const SCOPE_ORDER=['today','7d','30d','all'];
 let scope='all';
-let mode = page_kind==='tasks' ? 'tasks' : 'home';
-if(!full) mode='stats';
+let mode='home';
 const hashMode=(location.hash||'').replace('#','');
-if(full && TABS.includes(hashMode)) mode=hashMode;
-if(full&&hashMode==='failed')mode='flow';
+if(TABS.includes(hashMode)) mode=hashMode;
+if(hashMode==='failed')mode='flow';
 let bad=hashMode==='failed',focusFlow='',focusTasks='';
 const el=(parent,tag,text,cl='')=>{const n=document.createElement(tag);n.textContent=text;n.className=cl;parent.appendChild(n);return n};
 const msText=ms=>ms==null?'—':ms<1000?Math.round(ms)+' 毫秒':ms<60000?(ms/1000).toFixed(1)+' 秒':(ms/60000).toFixed(1)+' 分钟';
 const svgEl=(tag,attrs={})=>{const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));return n};
 // Persist only a bounded queue of action codes. Never capture DOM text, paths, or field values.
-const pendingKey='CodePost.events.v1:'+location.pathname;
+let pendingKey;
 let sending=false, pending=[], storageOK=true;
-try{const saved=JSON.parse(localStorage.getItem(pendingKey)||'[]');if(Array.isArray(saved))pending=saved.slice(-500)}catch{storageOK=false}
 function queueStatus(){
   const label=$('eventState');if(!label)return;
   label.textContent=pending.length?` · ${pending.length} 条操作待补记${storageOK?'':'（仅本页暂存）'}`:'';
@@ -265,7 +28,7 @@ function saveEvents(){
   queueStatus();
 }
 async function flushEvents(){
-  if(sending||!DATA.viewer||!pending.length)return;
+  if(sessionExpired||sending||!DATA?.viewer||!pending.length)return;
   sending=true;
   try{
     while(pending.length){
@@ -283,7 +46,10 @@ function auditAction(action,ref=0){
   pending.push([id,Date.now(),action,Number(ref)||0]);if(pending.length>500)pending.shift();
   saveEvents();flushEvents();
 }
-if(full){
+function bindAudit(){
+  // The viewer path is a capability, never use it as a persistent storage key.
+  pendingKey='CodePost.events.v1:'+DATA.viewer.queueId;
+  try{const saved=JSON.parse(localStorage.getItem(pendingKey)||'[]');if(Array.isArray(saved))pending=saved.slice(-500)}catch{storageOK=false}
   const state=el($('stamp'),'span','');state.id='eventState';
   auditAction('open');
   window.addEventListener('pagehide',()=>auditAction('exit'));
@@ -328,7 +94,7 @@ function repaintStats(){
   }
   $('statsView').scrollTop=top;scrollTo(0,y);
 }
-window.addEventListener('storage',e=>{if(e.key==='CodePost.shield'){masked=e.newValue==='1';shield();render()}});
+window.addEventListener('storage',e=>{if(DATA&&e.key==='CodePost.shield'){masked=e.newValue==='1';shield();render()}});
 function copyText(btn,text,kind,ref){
   if(masked)return;
   auditAction(kind,ref);
@@ -427,7 +193,7 @@ function switchTab(next){
   render();
   window.scrollTo(0,y);
 }
-let health=DATA.health||{}, queue=null, live=false;
+let health={}, queue=null, live=false;
 const mark=i=>i.resolution?.status||'open';
 const markLabel={open:'待处理',resolved:'已处理',deferred:'暂不处理'};
 function exceptions(){
@@ -450,7 +216,7 @@ function restoreView(){
   rememberFilter();$('list').scrollTop=saved.top;scrollTo(0,saved.y);
 }
 function openJob(id){
-  const j=jobs.find(x=>x.id===id);if(!j){alert('当前快照未包含这轮任务，请从飞笺重新打开控制台。');return}
+  const j=jobs.find(x=>x.id===id);if(!j){alert('本页未包含这轮任务，请翻页或通过会话任务检索。');return}
   rememberView();bad=false;for(const key of filterFields)$(key).value='';
   focusTasks=groupKey(j);auditAction('job',id);
   if(mode==='tasks')render();else switchTab('tasks');
@@ -671,7 +437,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.6.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.7.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -693,7 +459,7 @@ function outcome(parent,i){
   const actions=el(box,'div','','filter-row');
   const copy=el(actions,'button','复制异常原因','btn small');copy.onclick=()=>copyText(copy,text,'selectCopy',i.job);
   if(i.resolution?.note)el(box,'pre','备注：'+i.resolution.note);
-  if(!local||!Number.isSafeInteger(i.id)||i.partial)return;
+  if(!Number.isSafeInteger(i.id)||i.partial)return;
   if(!live){el(box,'div','等待实时核对后可操作');return}
   const note=el(box,'textarea','','comment');note.maxLength=1000;note.placeholder='处理备注（不要输入口令或凭据）';
   note.value=drafts.get(i.id)??i.resolution?.note??'';note.oninput=()=>drafts.set(i.id,note.value);
@@ -743,7 +509,7 @@ function renderIntakeDetail(parent,i){
   metaGrid(parent,[['收件时刻',i.stamp],['发件人',i.owner],['关联任务',i.job?('#'+i.job):'—'],['回复时间',i.replied]]);
   if(i.job&&jobs.some(j=>j.id===i.job))el(head,'button','定位会话轮次','btn small').onclick=()=>openJob(i.job);
   outcome(parent,i);
-  if(i.partial){el(parent,'div','此记录不在当前快照页，请从本机控制台加载完整历史，或翻页查看。','note-warn')}
+  if(i.partial){el(parent,'div','此记录不在本页，请翻页查看。','note-warn')}
   if(intakeBad(i)){
     if(i.job) {const b=el(head,'button','复制任务编号','btn small');b.onclick=()=>copyText(b,String(i.job),'number',i.job)}
   }
@@ -795,7 +561,7 @@ function renderTaskDetail(parent,j,group){
   const rounds=group.slice().sort((a,b)=>(a.received||'').localeCompare(b.received||'')||a.id-b.id);
   const tools=el(parent,'div','','chat-tools');
   const transcript=m=>`#${m.id} 提问：${m.question||''}\n回复：${m.answer||''}`;
-  if(local&&j.sid){
+  if(j.sid){
     for(const [field,name] of [['pinned','置顶'],['favorite','收藏'],['title','改名']]){
       const btn=el(tools,'button',field!=='title'&&j.label?.[field]?'取消'+name:name,'btn small');
       btn.onclick=async()=>{
@@ -836,7 +602,7 @@ function renderTaskDetail(parent,j,group){
 function matches(s,q){return String(s??'').toLowerCase().includes(q)}
 const dateOk=t=>(!$('start').value||t&&String(t).slice(0,10)>=$('start').value)&&(!$('end').value||t&&String(t).slice(0,10)<=$('end').value);
 function renderScope(){
-  const s=$('scope');s.replaceChildren();if(!full)return;
+  const s=$('scope');s.replaceChildren();
   const n = mode==='flow'?intakes.length:mode==='tasks'?jobs.length:0;
   let text;
   if(mode==='flow')text=`本页 ${n} 条收件流水`;
@@ -845,7 +611,7 @@ function renderScope(){
   else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
   else if(mode==='security')text='只读 · 读取本机已保存的设置，不含未保存的草稿。停止后台后可在飞笺面板修改。';
   else if(mode==='config')text='最近 100 条配置变更（只读）';
-  else text='统计基于完整快照，可切换时间范围';
+  else text='统计基于完整数据，可切换时间范围';
   el(s,'span',complete?text.replace('本页','跨页'):text);
   if(back&&['tasks','flow'].includes(mode))el(s,'button','返回原筛选','btn small').onclick=restoreView;
   const selected=$('logKind').value, logUrl=DATA.log_urls?.[selected]||DATA.log_urls?.system;
@@ -862,10 +628,10 @@ function activeTab(){
   $('logs').hidden=!['diag','config'].includes(mode);
   $('workbench').hidden=mode!=='home';
   $('statsView').hidden=mode!=='stats';
-  $('homeStats').hidden=!(full&&mode==='flow');
-  $('manualInbox').hidden=!(full&&mode==='flow'&&location.protocol==='http:'&&DATA.viewer);
+  $('homeStats').hidden=mode!=='flow';
+  $('manualInbox').hidden=mode!=='flow';
   $('securityView').hidden=mode!=='security';
-  $('filters').hidden=!(full&&!['home','stats','security'].includes(mode));
+  $('filters').hidden=['home','stats','security'].includes(mode);
   $('f-favorite').hidden=mode!=='tasks';
   $('f-disp').hidden=mode!=='flow';
   $('f-issue').hidden=$('f-resolution').hidden=mode!=='flow'||!bad;
@@ -877,7 +643,7 @@ function activeTab(){
   $('bad').className='btn ghost'+(bad?' active':'');
   $('pageTitle').textContent=TITLES[mode];
   document.title='CodePost 飞笺 · '+TITLES[mode];
-  if(full)$('nav').parentElement.hidden=false;
+  $('nav').parentElement.hidden=false;
 }
 function renderLogs(list,prefixFn){
   const logs=$('logs');logs.replaceChildren();const q=$('q').value.trim().toLowerCase();
@@ -898,7 +664,7 @@ function hideHistory(){
   for(const key of $('detail').querySelectorAll('.key-text'))key.hideKey?.();
 }
 window.addEventListener('pagehide',hideHistory);
-window.addEventListener('pageshow',()=>{if(full)shield()});
+window.addEventListener('pageshow',()=>{if(DATA)shield()});
 window.addEventListener('visibilitychange',()=>{if(document.hidden)hideHistory()});
 function clearPolicy(){
   securityVersion++;clearTimeout(keyTimer);$('securityView').replaceChildren();
@@ -949,11 +715,12 @@ async function consoleRequest(action,data={}){
   if(location.protocol!=='http:'||location.host!==`127.0.0.1:${DATA.viewer?.port}`)throw Error();
   const response=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json'},
     cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data),signal:AbortSignal.timeout(action==='facts'?30000:120000)});
+  if([403,404,410].includes(response.status)&&action==='facts')expired();
   if(!response.ok)throw Error();
   return action==='export'?response.text():response.json();
 }
-const local=location.protocol==='http:'&&location.host===`127.0.0.1:${DATA.viewer?.port}`;
-let complete=false,lastStamp=stamp,revision='',receivedCount=0,requestId=0,factsTimer;
+
+let complete=false,lastStamp='',revision='',receivedCount=0,requestId=0,factsTimer;
 function repaint(){
   if(!['home','flow','tasks','stats'].includes(mode))return;
   const y=scrollY,list=$('list'),top=list.scrollTop,active=document.activeElement;
@@ -974,11 +741,13 @@ function repaint(){
   scrollTo(0,y);
 }
 async function refreshFacts(){
-  if(!local){$('sync').textContent='只读分页快照 · '+stamp+' · 从飞笺打开可实时更新和跨页定位';return}
+  if(sessionExpired)return;
   clearTimeout(factsTimer);const id=++requestId;
+  let paged=false;
   try{
     const data=await consoleRequest('facts');
     if(id!==requestId)return;
+    paged=!!data.error;
     if(!Array.isArray(data.intakes)||!Array.isArray(data.jobs)||!data.stats)throw Error();
     const next=JSON.stringify([data.intakes,data.jobs,data.events,data.intake_events,data.issues,data.stats,data.health]);
     const changed=next!==revision||!live;
@@ -989,7 +758,7 @@ async function refreshFacts(){
     $('sync').textContent='实时 · 数据时间 '+lastStamp+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
   }catch{
     if(id!==requestId)return;
-    live=false;$('sync').textContent='连接中断 · 数据时间 '+lastStamp+' · 正在重连，当前为历史数据';
+    live=false;$('sync').textContent=paged?'历史数据分页查看 · 数据时间 '+lastStamp+' · 刷新页面获取最新数据':'连接中断 · 数据时间 '+lastStamp+' · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。';
     if(!searchActive())repaint();
     // Oversize facts fall back to one snapshot page. Fetch only the missing
     // selector data, without replacing an active search or its focused row.
@@ -1046,7 +815,7 @@ function drawQueue(){
   if(focus)Array.from(list.querySelectorAll('button')).find(b=>b.dataset.queue===focus)?.focus({preventScroll:true});
 }
 async function refreshQueue(){
-  if(!local)return;
+  if(sessionExpired)return;
   $('liveQueue').hidden=false;
   try{
     const s=await consoleRequest('status');
@@ -1148,8 +917,12 @@ function bindInbox(){
   send.onclick=()=>request('enqueue',{selected:selected()});
 }
 let searchVersion=0,searchKey='',cursors=[],hit=null,extraOwners=[];
+function roundParams(){
+  return {q:$('q').value.trim().toLowerCase(),owner:$('sender').value,start:$('start').value,
+    end:$('end').value,bad,favorite:$('favorites').checked};
+}
 function roundFilter(){
-  return local&&mode==='tasks'&&(bad||$('favorites').checked||['q','sender','start','end'].some(k=>$(k).value.trim()));
+  return mode==='tasks'&&(bad||$('favorites').checked||['q','sender','start','end'].some(k=>$(k).value.trim()));
 }
 // Search is a separate paged snapshot. A facts tick must not cancel its
 // pending request, reset keyboard focus or replace the selected round.
@@ -1179,6 +952,10 @@ async function searchRounds(list,view,params,restoreId){
       el(b,'div',`${j.owner} · ${j.received||'未知'}`,'item-meta');
       if(j.id===restoreId&&document.activeElement===document.body)b.focus();
       b.onclick=async()=>{
+        // Ignore clicks on stale results, but don't let a redundant debounced
+        // input invalidate this request while the round is still loading.
+        if(key!==JSON.stringify(roundParams())){render();return}
+        clearTimeout(timer);
         auditAction('job',j.id);
         const seq=++searchVersion;
         try{
@@ -1194,7 +971,7 @@ async function searchRounds(list,view,params,restoreId){
 function render(restoreId){
   searchVersion++;
   const query=$('q').value.trim().toLowerCase(),who=$('sender').value,dispV=$('disp').value;
-  activeTab();if(!full)return;
+  activeTab();
   if(masked){shield();return}
   renderScope();
   if(mode==='security'){hideHistory();renderSecurity();return}
@@ -1231,7 +1008,7 @@ function render(restoreId){
   if(mode==='tasks'){
     const favorite=$('favorites').checked;
     if(roundFilter()){
-      searchRounds(list,view,{q:query,owner:who,start:$('start').value,end:$('end').value,bad,favorite},restoreId);return;
+      searchRounds(list,view,roundParams(),restoreId);return;
     }
     hit=null;searchKey='';
     const allowed=jobs.filter(j=>(!favorite||j.label?.favorite)&&dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
@@ -1288,16 +1065,33 @@ $('exportLogs').onclick=async()=>{
   finally{$('exportLogs').disabled=false}
 };
 $('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
-if(!full){
-  $('nav').parentElement.hidden=true;$('filters').hidden=true;$('grid').hidden=true;$('homeStats').hidden=true;$('statsView').hidden=false;
-  $('pageTitle').textContent='统计分析';
-  $('scope').textContent='后台摘要 · 只读快照（完整控制台已打开时，按 F5 更新）';
-  renderStats($('statsView'));
-  const logs=$('logs');logs.hidden=false;logs.replaceChildren();el(logs,'h3','最近收件预览');
-  const box=el(logs,'div','','');
-  for(const i of intakes.slice(0,30)){const row=el(box,'div','','preview-row');el(row,'time',i.stamp||'—');el(row,'span',`#流水 ${i.id} · ${i.owner||''} · ${i.subject||'（无主题）'} · ${i.disposition||''}`)}
-  if(!intakes.length)el(logs,'div','暂无收件流水','empty-small');
-}else{
-  shield();refreshFacts();refreshQueue();bindInbox();bindFilters();render();if(mode!=='home')auditAction(mode);
+async function start(){
+  const value=new URLSearchParams(location.search).get('page');
+  const page=/^[1-9][0-9]{0,8}$/.test(value)?Number(value):1;
+  const response=await fetch(`view?page=${page}`,{mode:'same-origin',credentials:'omit',
+    redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(120000)});
+  if(!response.ok){
+    if([403,404,410].includes(response.status))return expired();
+    throw Error();
+  }
+  const data=await response.json();
+  if(!data.full||!Array.isArray(data.intakes)||!Array.isArray(data.jobs)||!data.stats||
+     location.protocol!=='http:'||location.host!==`127.0.0.1:${data.viewer?.port}`)throw Error();
+  DATA=data;
+  ({stats,ops,changes,stamp,older,newer,intakes,jobs,events=[],intake_events:ievents=[],issues=[],health={}}=DATA);
+  lastStamp=stamp;
+  $('stamp').textContent='数据时间 '+stamp;
+  bindAudit();shield();bindInbox();bindFilters();
+  $('startup').hidden=true;document.body.classList.remove('loading');
+  render();if(mode!=='home')auditAction(mode);
+  refreshFacts();refreshQueue();
 }
-</script></body></html>"""
+function showError(message){
+  document.body.classList.add('loading');
+  $('startup').hidden=false;$('startup').textContent=message;
+}
+function expired(){
+  sessionExpired=true;requestId++;clearTimeout(factsTimer);
+  showError('控制台页面已过期，请从飞笺重新打开控制台。');
+}
+start().catch(()=>showError('控制台数据加载失败，请刷新页面或从飞笺重新打开控制台。'));
