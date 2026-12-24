@@ -249,7 +249,8 @@ class Logs(unittest.TestCase):
         tray = Mock(events=[], available=True, secondary=False)
         with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR':str(self.home/'profile')}), \
                 patch.object(desk,'home',self.home), patch.object(desk,'credential',return_value='test'), \
-                patch.object(tk.Tk,'mainloop',inspect), patch('tray.Tray',return_value=tray):
+                patch.object(tk.Tk,'mainloop',inspect), patch('tray.Tray',return_value=tray), \
+                patch.object(desk, 'safety_notice', side_effect=lambda root, proceed, leave: proceed()):
             desk.gui()
     def test_heartbeat(self):
         audit.log(self.home, 'OpenCode', '#11 运行中 · 已耗时 120 秒 · 上限 60 分钟')

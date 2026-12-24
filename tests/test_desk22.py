@@ -12,6 +12,7 @@ from test_post import C
 @unittest.skipUnless(os.environ.get('CODEPOST_GUI_TEST'), 'requires Tk')
 class StoragePage(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(desk, 'safety_notice', side_effect=lambda root, proceed, leave: proceed()))
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         profile, target = base / 'profile', base / '新目录'
         source = profile / 'data'

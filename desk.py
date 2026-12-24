@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.7.1'
+VERSION = '2.8.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -745,6 +745,139 @@ def open_console(viewer):
     os.startfile(viewer.url)
 
 
+STARTUP_NOTICE = '''CodePost 飞笺是 OpenCode 等智能体的邮件交互通道。邮件指令可能触发本机文件访问、代码修改和结果回传，请仅在可信环境中使用。
+
+请遵守法律法规、所在单位的安全保密要求及本项目使用约定：
+- 不通过本通道处理、传输国家秘密、工作秘密、商业秘密，以及其他未经授权对外提供的资料。
+- 不提交危险命令、破坏性操作、实际资金操作或其他违法违规任务。
+- 不传输账号密码、私钥、访问令牌等身份凭据，不向智能体开放与任务无关的敏感目录。
+- 仅授权可信邮箱，并确认使用者具备相应资料的访问、处理和外发权限。
+
+安全提示与关键词检查不能替代保密审查；未命中关键词不代表内容可以外发，加密发送也不改变资料的保密要求。'''
+
+
+def safety_notice(root, on_continue, on_exit):
+    """Count real elapsed time only after the reading window is mapped."""
+    import math
+    import tkinter as tk
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.transient(root)
+    win.title('安全使用须知')
+    frame = ttk.Frame(win, padding=20)
+    frame.pack(fill='both', expand=True)
+    ttk.Label(frame, text='安全使用须知', font=('', 15, 'bold')).pack(anchor='w', pady=(0, 12))
+    text = ScrolledText(frame, width=70, height=18, wrap='char', padx=8, pady=8)
+    text.insert('1.0', STARTUP_NOTICE)
+    text.configure(state='disabled')
+    text.pack(fill='both', expand=True)
+    foot = ttk.Frame(frame)
+    foot.pack(fill='x', pady=(12, 0))
+    started = None
+    timer = None
+
+    def dismiss(callback):
+        if started is None or time.monotonic() - started < 10:
+            return 'break'
+        if timer:
+            win.after_cancel(timer)
+        win.grab_release()
+        win.destroy()
+        callback()
+        return 'break'
+
+    proceed = ttk.Button(foot, text='请阅读（剩余 10 秒）', state='disabled', command=lambda: dismiss(on_continue))
+    proceed.pack(side='left')
+    leave = ttk.Button(foot, text='退出', state='disabled', command=lambda: dismiss(on_exit))
+    leave.pack(side='right')
+    win.protocol('WM_DELETE_WINDOW', lambda: dismiss(on_exit))
+    win.bind('<Escape>', lambda e: dismiss(on_exit))
+    win.bind('<Return>', lambda e: dismiss(on_continue))
+
+    def tick():
+        nonlocal timer
+        remaining = max(0, math.ceil(10 - (time.monotonic() - started)))
+        if remaining:
+            proceed.configure(text=f'请阅读（剩余 {remaining} 秒）')
+            timer = win.after(50, tick)
+        else:
+            proceed.configure(text='已了解，继续使用', state='normal')
+            leave.configure(state='normal')
+            timer = None
+
+    win.update_idletasks()
+    width = min(win.winfo_reqwidth(), root.winfo_screenwidth() - 40)
+    height = min(win.winfo_reqheight(), root.winfo_screenheight() - 90)
+    x = max(0, root.winfo_rootx() + (root.winfo_width() - width) // 2)
+    y = max(0, root.winfo_rooty() + (root.winfo_height() - height) // 2)
+    win.geometry(f'{width}x{height}+{x}+{y}')
+    win.deiconify()
+    win.wait_visibility()
+    started = time.monotonic()
+    win.grab_set()
+    win.focus_set()
+    tick()
+    return win
+
+
+AUTHORIZATION_NOTICE = '''授权邮箱可以通过邮件向本机智能体提交任务，并接收任务答复及获准回传的附件。
+
+请确认：
+- 新增或保留的邮箱属于可信使用者，并已核对地址，避免误授权。
+- 使用者具备相关资料的访问、处理和外发权限。
+- 邮箱白名单与邮件主题标记不能单独证明发件人身份，仍需依赖可信邮件系统的身份认证。
+- 不得利用本通道传输涉密资料、未经授权的商业资料或身份凭据。
+
+授权邮箱不等于授予无限制的本机访问权限，也不代表所有资料均可外发。'''
+
+
+def confirm_authorization_change(root, added, removed, private):
+    import tkinter as tk
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.transient(root)
+    win.title('确认授权邮箱变更')
+    frame = ttk.Frame(win, padding=20)
+    frame.pack(fill='both', expand=True)
+    ttk.Label(frame, text='确认授权邮箱变更', font=('', 15, 'bold')).pack(anchor='w')
+    text = ScrolledText(frame, width=70, height=20, wrap='char', padx=8, pady=8)
+    text.pack(fill='both', expand=True, pady=12)
+    text.insert('end', AUTHORIZATION_NOTICE)
+    for title, addresses in (('新增', added), ('移除', removed)):
+        values = (f'已隐藏（{len(addresses)} 个邮箱）' if private and addresses else '\n'.join(addresses)) or '无'
+        text.insert('end', '\n\n' + title + '：\n' + values)
+    text.configure(state='disabled')
+    accepted = False
+    previous = root.grab_current()
+    def dismiss(value=False):
+        nonlocal accepted
+        accepted = value
+        win.grab_release()
+        win.destroy()
+        if previous and previous.winfo_exists():
+            previous.grab_set()
+    foot = ttk.Frame(frame)
+    foot.pack(fill='x')
+    ttk.Button(foot, text='返回修改', command=dismiss).pack(side='right')
+    ttk.Button(foot, text='确认变更并保存', command=lambda: dismiss(True)).pack(side='right', padx=8)
+    win.protocol('WM_DELETE_WINDOW', dismiss)
+    win.bind('<Escape>', lambda e: dismiss())
+    win.update_idletasks()
+    width, height = min(win.winfo_reqwidth(), root.winfo_screenwidth()-40), min(win.winfo_reqheight(), root.winfo_screenheight()-90)
+    x = max(0, root.winfo_rootx() + (root.winfo_width()-width)//2)
+    y = max(0, root.winfo_rooty() + (root.winfo_height()-height)//2)
+    win.geometry(f'{width}x{height}+{x}+{y}')
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    root.wait_window(win)
+    return accepted
+
+
 def gui():
     global home
     import tkinter as tk
@@ -952,6 +1085,9 @@ def gui():
         root.iconphoto(True,logo)
     root.title("CodePost 飞笺")
     closing_app = False
+    notice_accepted = False
+    notice_window = None
+    starting_auto = False
     child = None
     root.resizable(True, True)
     base = ttk.Frame(root, padding=12)
@@ -1077,6 +1213,8 @@ def gui():
 
     def toggle_privacy(event=None):
         nonlocal private, previous_grab
+        if not notice_accepted:
+            return 'break'
         private = not private
         if private:
             previous_grab = root.grab_current()
@@ -1674,7 +1812,7 @@ def gui():
         return p.validate(
             dict(
                 c,
-                allow=[x.strip() for x in users.get("1.0", "end-1c").splitlines()],
+                allow=[x.strip() for x in users.get("1.0", "end-1c").splitlines() if x.strip()],
             )
         )
 
@@ -2066,16 +2204,23 @@ def gui():
         with lock() as free:
             if not free:
                 raise ValueError("请先停止后台，再保存")
-            credential(c["account"], v["password"].get())
-            if zip_key and clear_key:
-                raise ValueError('请勿同时填写新口令和勾选清除')
-            if zip_key or clear_key:
-                credential('zip/default/' + c['account'], None if clear_key else zip_key)
-                record('设置', '邮件默认口令已清除' if clear_key else '邮件默认口令已更新', 'INFO')
             try:
                 old = load(cfg) if cfg.exists() else {}
             except (ValueError, TypeError, KeyError):
                 old = {}
+            before = {address.strip() for address in old.get('allow', []) if address.strip()}
+            after = set(c['allow'])
+            if before != after:
+                if not confirm_authorization_change(root, sorted(after - before), sorted(before - after), private):
+                    record('设置', '取消授权邮箱变更，未保存')
+                    msg.set('未保存 · 请返回修改授权邮箱名单。')
+                    return False
+            if zip_key and clear_key:
+                raise ValueError('请勿同时填写新口令和勾选清除')
+            credential(c["account"], v["password"].get())
+            if zip_key or clear_key:
+                credential('zip/default/' + c['account'], None if clear_key else zip_key)
+                record('设置', '邮件默认口令已清除' if clear_key else '邮件默认口令已更新', 'INFO')
             registry_old = old.get('autostart', '否')
             new_autostart = c.get('autostart', '否')
             registry_changed = False
@@ -2112,6 +2257,7 @@ def gui():
         saved()
         refresh_autostart_state()
         msg.set("已保存 · " + summary)
+        return True
 
     security_window = None
     def open_security():
@@ -2137,6 +2283,16 @@ def gui():
         sections.pack(fill='both', expand=True, pady=6)
         policy = ttk.LabelFrame(sections, text='① 安全策略（本机强制拦截，不可关闭）', padding=10)
         sections.add(policy, text='安全策略')
+        import outbound
+        outgoing = ttk.Frame(sections, padding=10)
+        sections.add(outgoing, text='外发检查（固定）')
+        ttk.Label(outgoing, text='固定外发双层检查 · 默认启用、不可关闭', font=(face, 11, 'bold')).pack(anchor='w', pady=(0, 10))
+        from tkinter.scrolledtext import ScrolledText
+        fixed_policy = ScrolledText(outgoing, width=76, height=14, wrap='char', font=normal)
+        fixed_policy.pack(fill='both', expand=True)
+        fixed_policy.insert('1.0', outbound.POLICY_TEXT)
+        fixed_policy.configure(state='disabled')
+        fixed_policy.policy_view = 'outbound'
         for code, label in guard.POLICY_LABELS:
             ttk.Label(policy, text=f'{code}  {label}', wraplength=660, justify='left').pack(anchor='w')
         ttk.Label(policy, text='附加屏蔽词：命中即拒绝，留空不额外拦截。每行一个，最多 200 行、每行 64 字，不用正则。').pack(anchor='w', pady=(8, 2))
@@ -2307,7 +2463,6 @@ def gui():
             nonlocal saved_key
             if readonly:
                 return
-            record('安全中心','请求保存')
             prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply','cross_mail')}
             v['cross_mail'].set(draft_cross.get())
             v['encrypt_reply'].set(draft_mode.get() if enabled.get() else '否')
@@ -2319,7 +2474,10 @@ def gui():
                     raise ValueError('邮箱已变更，请重新打开安全中心。')
                 new_key = draft_key.get().strip()
                 clear = clear_key.get()
-                save_settings('' if clear or new_key == saved_key else new_key, clear)
+                if not save_settings('' if clear or new_key == saved_key else new_key, clear):
+                    for k, value in prior.items(): v[k].set(value)
+                    status.config(text='未保存 · 已取消授权邮箱变更')
+                    return
                 saved_key = '' if clear else (new_key or saved_key)
                 draft_key.set(saved_key)
                 if clear:
@@ -2365,6 +2523,8 @@ def gui():
 
     def start_worker():
         nonlocal child, launched, failure
+        if not notice_accepted and not starting_auto:
+            return
         with lock() as free:
             if not free:
                 raise ValueError("后台已运行")
@@ -2385,9 +2545,12 @@ def gui():
         sync()
 
     def action(cmd):
+        if not notice_accepted and not starting_auto:
+            return
         if storage_action:
             return
-        record('面板','执行 · '+cmd)
+        if cmd != '保存':
+            record('面板','执行 · '+cmd)
         if private or closing_app:
             return
         try:
@@ -2516,11 +2679,27 @@ def gui():
     root.bind('<Control-Shift-R>',confirm_retry)
     from tkinter.scrolledtext import ScrolledText
 
+    def show_notice():
+        nonlocal notice_window
+        if notice_accepted or notice_window is not None:
+            return
+        def accept():
+            nonlocal notice_accepted, notice_window
+            notice_accepted = True
+            notice_window = None
+            record('面板', '已阅读安全使用须知')
+        def leave():
+            accept()
+            request_exit()  # Explicit exit retains normal stop-background semantics.
+        notice_window = safety_notice(root, accept, leave)
+
     def restore():
         if not closing_app: record('面板','恢复窗口')
         root.deiconify()
         root.lift()
         root.focus_force()
+        if not closing_app:
+            show_notice()
 
     def finish():
         nonlocal closing_app
@@ -2543,6 +2722,8 @@ def gui():
             root.after(500,finish)
 
     def request_exit():
+        if not notice_accepted and notice_window is not None:
+            return
         record('面板','请求退出并停止后台')
         if storage_action:
             msg.set('正在'+storage_action+'，请完成后再退出。')
@@ -2550,6 +2731,8 @@ def gui():
             finish()
 
     def hide():
+        if not notice_accepted:
+            return
         record('面板','隐藏到托盘' if tray.available else '托盘不可用，询问是否退出')
         if help_win is not None and help_win.winfo_exists():
             help_win.destroy()
@@ -2794,25 +2977,31 @@ def gui():
     bind_window_icon(root,icon)
     auto_launch = sys.argv[1:] == ['--autostart']
     def autostart_session():
+        nonlocal starting_auto
         record('面板','登录后自动启动')
         try:
             if not cfg.exists() or not defaults.get('account') or not defaults.get('allow'):
                 raise ValueError('尚未保存可用设置')
-            action('启动')
+            starting_auto = True
+            try:
+                action('启动')
+            finally:
+                starting_auto = False
         except Exception as exc:
             record('面板','登录后自动启动失败 · ' + p.reason(exc), 'WARN')
             msg.set('自动启动未完成 · 请核对设置后手动启动')
-            root.deiconify()
+            restore()
             return
         if child is not None and tray.available:
             root.withdraw()
             record('面板','登录后自动启动 · 后台运行并最小化到托盘')
         else:
-            root.deiconify()
+            restore()
     if auto_launch:
         root.after(150, autostart_session)
     else:
         root.deiconify()
+        show_notice()
     console_thread = Thread(target=console_worker, name='console-server', daemon=False)
     console_thread.start()
     try:

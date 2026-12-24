@@ -21,6 +21,7 @@ from pathlib import Path
 
 import guard
 import sealed
+import outbound
 
 ADDRESS = r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
 REPLY_MODES = {"否": 0, "是": 1, "仅附件": 2}  # Preserve legacy envelope values.
@@ -115,6 +116,7 @@ def prompt(question, files=(), guard_text=None):
         "- 本轮要原件时，优先直接选最符合的工程目录内办公文档，简述选择依据并用下述附件标记引用真实路径。默认一份，明确要多份时按指定范围选。只标记最终选定的文件，不把备选项列为附件。",
         "- 若无法区分候选，只说明日期、用途或版本差异并问一个关键问题，不附猜测的文件。只查找、摘要、比较或禁止发送时不要附原件。",
         "- 如需随回复发送附件，在最终回答末尾单独写 `[[附件: 绝对路径 | 显示文件名]]`，每行一个；飞笺会作为附件发送并从正文移除该行。",
+        "\n" + outbound.AGENT_PROMPT,
         "\n【本轮任务】",
         str(question),
     ]
@@ -879,6 +881,7 @@ def _initialize_db(db, emit):
     UPDATE progress_notices SET outcome='未知' WHERE outcome='发送中';
     CREATE TABLE IF NOT EXISTS delivery_times(job INTEGER, attempt INTEGER, started REAL, finished REAL,
         kind TEXT, outcome TEXT, PRIMARY KEY(job,attempt));
+    CREATE TABLE IF NOT EXISTS outbound_blocks(job INTEGER PRIMARY KEY, source TEXT, position INTEGER, word TEXT, reason TEXT);
     CREATE TABLE IF NOT EXISTS exceptions(job INTEGER PRIMARY KEY, code TEXT, elapsed INTEGER, minutes INTEGER);
     BEGIN IMMEDIATE;
     CREATE TEMP TABLE recovering AS SELECT rowid AS id,state,delivery FROM jobs WHERE state='处理中' OR delivery='发送中';
@@ -1636,7 +1639,8 @@ def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, throug
 
 def _timed_send(db, j, send, message, emit):
     # Measure SMTP only. Manual retry resets jobs.attempt but not the historical sequence.
-    kind = 'business' if j['state'] == '已有答复' and j['sid'] else 'notice'
+    kind = 'business' if j['state'] == '已有答复' and j['sid'] and not db.execute(
+        'SELECT 1 FROM outbound_blocks WHERE job=?', (j['rowid'],)).fetchone() else 'notice'
     outcome = '未知'
     started = time.time()
     try:
@@ -1765,6 +1769,15 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
                 if channel:
                     channel.available(generation)
                 result, specs = split_reply_attachments(result)
+                # Stop further result preparation as soon as a business-body or
+                # agent self-check block is known. Keep execution/result facts.
+                hit = outbound.check(result)
+                if hit:
+                    with db:
+                        db.execute('INSERT OR IGNORE INTO outbound_blocks VALUES(?,?,?,?,?)',
+                                   (j['rowid'], hit['source'], hit['position'], hit['word'], hit['reason']))
+                    specs = []
+                    emit('外发检查', f"#{j['rowid']} 外发安全拦截 · 后续处理已暂停 · 规则 OUTBOUND-45", 'WARN')
                 attach_issues = []
                 attached = False
                 if specs:
@@ -1836,7 +1849,18 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
         # Never take plaintext from jobs.result, even on manual redelivery.
         j = dict(j, subject='飞笺任务处理提示', result=scheduler.notice(*failure))
         encrypted = 0
-    outgoing, note = ([], '') if failure else _delivery_files(db, j['rowid'], mail_bytes(c), emit)
+    blocked = db.execute('SELECT 1 FROM outbound_blocks WHERE job=?', (j['rowid'],)).fetchone()
+    outgoing, note = ([], '') if failure or blocked else _delivery_files(db, j['rowid'], mail_bytes(c), emit)
+    hit = None if failure or blocked else outbound.check(str(j['result'] or '') + '\n' + note, outgoing)
+    if hit:
+        with db:
+            db.execute('INSERT OR IGNORE INTO outbound_blocks VALUES(?,?,?,?,?)',
+                       (j['rowid'], hit['source'], hit['position'], hit['word'], hit['reason']))
+        emit('外发检查', f"#{j['rowid']} 外发安全拦截 · 后续处理已暂停 · 规则 OUTBOUND-45 · 仅投递固定提示", 'WARN')
+        blocked = True
+    if blocked:
+        j = dict(j, subject='飞笺任务处理提示', result=outbound.NOTICE)
+        outgoing, note, encrypted = [], '', 0
     try:
         emit("SMTP", f"#{j['rowid']} 开始投递 · 第 {j['attempt'] + 1} 次", "INFO")
         try:

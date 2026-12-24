@@ -16,6 +16,7 @@ from test_post import C
 
 class Relink(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(desk, 'safety_notice', side_effect=lambda root, proceed, leave: proceed()))
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.profile = self.base / 'profile'
         self.target = self.base / 'existing'

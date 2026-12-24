@@ -658,7 +658,7 @@ class KeyViewer:
                         access('查看默认 ZIP 口令 · '+('读取成功' if key else '未设置或不可用'),'INFO')
                         return self.respond((key or '未设置或不可用').encode('utf8'))
                     # Whitelist the visible fields. Never send the settings object or credentials.
-                    policy = dict(rules=guard.POLICY_LABELS, words=config.get('guard_words',''),
+                    policy = dict(outbound=post.outbound.POLICY_TEXT, rules=guard.POLICY_LABELS, words=config.get('guard_words',''),
                                   prompt=post.guard_template(config), rate=post.rate_limit(config),
                                   cross=config.get('cross_mail')=='是', ticket=key_ticket,
                                   scope={'否':'不加密','仅附件':'仅附件加密','是':'附件和正文均加密'}[config.get('encrypt_reply','否')])
@@ -1077,6 +1077,8 @@ def _stats(db, now=None):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exceptions'").fetchone():
         exceptions = {job: dict(code=code or '') for job, code in db.execute('SELECT job,code FROM exceptions')}
     warnings = _attachment_warnings(db)
+    blocks = set(r[0] for r in db.execute('SELECT job FROM outbound_blocks')) if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_blocks'").fetchone() else set()
     prepared = []
     for r in rows:
         start = _parse_stamp(r['stamp'])
@@ -1084,6 +1086,8 @@ def _stats(db, now=None):
         reply_ok = (disp in ('已建任务', '安全拦截') and r['delivery'] == 'SMTP已接收') or (
             disp in ('限流', '只读查询') and r['reply'] == 'SMTP已接收')
         execution, kind = _outcome(dict(r, exception=exceptions.get(r['job'])))
+        if r['job'] in blocks:
+            kind = '处理提示'
         outcomes['tasks'] += disp == '已建任务'
         outcomes['success'] += execution == '执行成功'
         if kind == '业务回信':
@@ -1096,6 +1100,8 @@ def _stats(db, now=None):
                   if r['job'] is not None else
                   (_issue_categories(disp, None, None, 0, r['reply']) if disp in ('限流', '只读查询') else []))
         job = r['job']
+        if job in blocks:
+            errors.append('外发安全拦截')
         if job in warnings:
             errors.append('附件未发送')
         sends = [(t['attempt'],local_time(t['started']),local_time(t['finished']),
@@ -1287,6 +1293,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
             'SELECT intake,status,note FROM resolutions')} if 'resolutions' in tables else {}
 
         recoveries = _recovery_links(db, tables)
+        outbound_blocks = {r['job']: r for r in rows('SELECT * FROM outbound_blocks')} if 'outbound_blocks' in tables else {}
 
         def describe(item, job, iid=None):
             if iid:
@@ -1302,6 +1309,14 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
             if exc and exc['code'].startswith('timeout'):
                 item['status'] = '执行超时 · ' + item['status']
             item['execution'], item['reply_kind'] = _outcome(item)
+            if job in outbound_blocks:
+                item['outbound'] = outbound_blocks[job]
+                item['reply_kind'] = '外发拦截提示'
+                phase = item.get('delivery') or '待投递'
+                item['status'] = '外发安全拦截／后续处理已暂停 · 提示' + phase
+                item['tone'] = 'blocked'
+                item['categories'] = list(dict.fromkeys(item.get('categories', []) + ['外发安全拦截']))
+                item['retryable'] = False
 
         if viewer and not live:
             payload['viewer'] = viewer.info
@@ -1326,6 +1341,8 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
         warnings = _attachment_warnings(db)
         rejected = 'OR j.rowid IN (SELECT job FROM attachment_issues)' if warnings else ''
+        if outbound_blocks:
+            rejected += ' OR j.rowid IN (SELECT job FROM outbound_blocks)'
         if not round_id:
             issues = []
             if has_jobs:

@@ -277,13 +277,17 @@ def _trim_copy(stage):
         identity = 'SELECT rowid AS id, account, owner, mid, rid, sid FROM jobs'
         db.execute('CREATE TEMP TABLE identities AS ' + identity)
         db.execute('CREATE TEMP TABLE positions AS SELECT * FROM cursor')
+        preserve_block = (' AND NOT EXISTS (SELECT 1 FROM outbound_blocks WHERE job=j.rowid)'
+                          if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_blocks'").fetchone()
+                          else '')
         with db:
-            db.execute("""CREATE TEMP TABLE finished AS SELECT j.rowid AS id FROM jobs j
+            db.execute(f"""CREATE TEMP TABLE finished AS SELECT j.rowid AS id FROM jobs j
                 JOIN archive a ON a.job=j.rowid
                 WHERE j.state='已有答复' AND j.delivery='SMTP已接收'
                 AND j.question IS NULL AND j.result IS NULL
                 AND NOT EXISTS (SELECT 1 FROM claims WHERE job=j.rowid)
                 AND NOT EXISTS (SELECT 1 FROM attachment_issues WHERE job=j.rowid)
+                {preserve_block}
                 AND NOT EXISTS (SELECT 1 FROM exceptions WHERE job=j.rowid)
                 AND NOT EXISTS (SELECT 1 FROM envelopes WHERE job=j.rowid AND waiting=1)""")
             db.execute("UPDATE archive SET question=?,answer=? WHERE job IN (SELECT id FROM finished)",

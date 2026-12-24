@@ -411,6 +411,7 @@ function recoveryInfo(parent,i){
 }
 function failureBrief(i){
   const x=i.exception,rows=i.diagnostics||[];
+  if(i.outbound)return '外发安全拦截：后续处理已暂停，整封业务结果未发送，仅发送固定提示。';
   if(i.disposition==='安全拦截')return '命中安全策略 '+(i.code||'')+'，请核对下方规则和命中片段。';
   if(i.recovery?.next_job)return '原追问未执行，原记录保留。后续进度以新任务为准。';
   if(i.delivery==='投递未知')return '投递结果未知，可能已经发出。请核对 SMTP 记录，不自动重发。';
@@ -427,6 +428,7 @@ function failureBrief(i){
 }
 function guidance(i){
   if(i.recovery?.next_job)return `请查看新任务 #${i.recovery.next_job}，无需再次提交。`;
+  if(i.outbound)return '请在本机核对外发限制；不得忽略并发送，不要重复提交，已执行操作不会自动撤销。';
   if(i.disposition==='安全拦截')return '请核对安全规则；不得绕过拦截。';
   if(i.state==='等待口令')return i.waiting?'由原发件人回复补口令提示，不重新执行。':'已响应或已失效，请核对后续流水。';
   const notes=(i.categories||[]).map(c=>ISSUE_NOTES[c]).filter(Boolean);
@@ -437,7 +439,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.7.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.8.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -449,6 +451,15 @@ function diagnostic(i){
   return [...result,'建议：'+guidance(i)].join('\n');
 }
 function outcome(parent,i){
+  if(i.outbound){
+    const b=i.outbound, box=el(parent,'div','','incident');
+    el(box,'b','外发安全拦截／后续处理已暂停');
+    const source={body:'正文',filename:`第 ${b.position} 个附件的文件名`,text:`第 ${b.position} 个附件的文本内容`,agent:'智能体自查（软约束；非本机命中）'}[b.source]||'检查未完成';
+    el(box,'p','命中来源：'+source);
+    if(b.word)el(box,'p','固定命中词：'+b.word);
+    if(b.reason==='unreadable')el(box,'p','文本无法可靠完整检查；未宣称检查通过。');
+    el(box,'p','业务结果与所有附件均未发送；已执行操作不会自动撤销。提示邮件投递：'+(i.delivery||'待投递')+'（不代表收件人已读）。');
+  }
   metaGrid(parent,[['收件',i.disposition],['任务执行',i.execution],['回信类型',i.reply_kind],['投递（非已读）',i.delivery||i.reply]]);
   recoveryInfo(parent,i);
   if(!intakeBad(i)&&!['安全拦截','限流'].includes(i.disposition)&&i.state!=='等待口令')return;
@@ -468,7 +479,7 @@ function outcome(parent,i){
     const b=el(buttons,'button',status===mark(i)?'保存备注':label,'btn small');
     b.onclick=()=>submit('resolution',{intake:i.id,status,note:note.value});
   }
-  if(i.disposition==='已建任务'&&i.delivery==='投递失败'&&i.result_ready&&(i.state!=='等待口令'||i.waiting)&&['已有答复','未提交','处理失败','等待口令'].includes(i.state)){
+  if(!i.outbound&&i.disposition==='已建任务'&&i.delivery==='投递失败'&&i.result_ready&&(i.state!=='等待口令'||i.waiting)&&['已有答复','未提交','处理失败','等待口令'].includes(i.state)){
     const b=el(actions,'button','重发已有结果','btn small recover');
     b.onclick=()=>{
       if(confirm(`确认重发任务 #${i.job} 已保留的${i.reply_kind||'答复'}？请核对原发件人、主题和投递记录。不会重新调用模型。`))
@@ -690,6 +701,7 @@ async function renderSecurity(){
     const rules=card('安全策略 · 强制启用',data.rules.map(([id,text])=>id+'　'+text).join('\n'));
     el(rules,'h4','附加屏蔽词');el(rules,'div',data.words||'未设置','policy-body');
     card('提示词防护',data.prompt||'未启用提示词，强制拦截仍然有效。');
+    card('固定外发检查（只读，不可关闭）',data.outbound||'外发规则无法读取，不代表已关闭。');
     card('发件人限流',`每个发件地址最近 60 秒最多 ${data.rate} 封。超限不执行，同一窗口只提醒一次。`);
     const crypto=card('邮件加密 · 普通回信：'+data.scope,'加密来信或本次指定口令时，默认保护正文和附件。执行异常只发固定明文说明，不含业务结果或附件。默认 ZIP 口令仅在本机显示 30 秒，请勿共享屏幕。');
     const btn=el(crypto,'button','查看默认口令','btn small ghost'),key=el(crypto,'code','','key-text');
