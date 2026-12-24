@@ -27,7 +27,7 @@ class Migration(unittest.TestCase):
             db.execute('INSERT INTO legacy VALUES(42)')
 
     def test_cleanup_rechecks_worker_lock_and_selected_directory(self):
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         db = current / 'queue.db'
         original = db.read_bytes()
         handle = desk.lock_open(current)
@@ -47,7 +47,7 @@ class Migration(unittest.TestCase):
     def test_trim_copy(self):
         import post
         from test_post import mail
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         with closing(post.open_db(current/'queue.db')) as db, db:
             post.enqueue(db, mail(), C)
             post.step(db, C, lambda: 'sid', lambda *_: 'ok', lambda _: None)
@@ -59,7 +59,7 @@ class Migration(unittest.TestCase):
             self.assertTrue(audit.capacity(current))
             desk.cleanup_data(current)
             self.assertFalse(audit.capacity(current))
-        self.assertEqual(desk.startup_home(), current)
+        self.assertEqual(desk.startup_home(setup='import'), current)
         before, = (current/'.codepost/generations').glob('*/before.db')
         with closing(sqlite3.connect(before)) as db:
             self.assertEqual(db.execute('select length(answer) from archive where job=1').fetchone()[0],700000)
@@ -74,17 +74,17 @@ class Migration(unittest.TestCase):
             self.assertEqual(seen,['sid'])
 
     def test_no_switch_when_trim_insufficient(self):
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         original = (current/'queue.db').read_bytes()
         with patch.object(audit, 'DB_LIMIT', 1), self.assertRaises(ValueError):
             desk.cleanup_data(current)
-        self.assertEqual(desk.startup_home(), current)
+        self.assertEqual(desk.startup_home(setup='import'), current)
         self.assertEqual((current/'queue.db').read_bytes(), original)
 
     def test_missing_reply_attachment_keeps_evidence(self):
         import post
         from test_post import mail
-        current=desk.startup_home()
+        current=desk.startup_home(setup='import')
         with closing(post.open_db(current/'queue.db')) as db, db:
             for i in (1,2):
                 post.enqueue(db,mail(str(i)),C)
@@ -104,7 +104,7 @@ class Migration(unittest.TestCase):
             db.execute('DROP TABLE claims')
             db.execute('DROP TABLE exceptions')
             db.execute('ALTER TABLE intake DROP COLUMN email_text')
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         with closing(sqlite3.connect(current/'queue.db')) as db:
             self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE name='claims'").fetchone())
             self.assertIn('email_text', [r[1] for r in db.execute('PRAGMA table_info(intake)')])
@@ -121,7 +121,7 @@ class Migration(unittest.TestCase):
         blob.write_bytes(b'x' * 3000000)
         audit.append_log(self.old, 'old log')
         with patch.object(Path, 'read_bytes', side_effect=AssertionError('whole file')):
-            active = desk.startup_home()
+            active = desk.startup_home(setup='import')
         self.assertEqual(active, self.profile / 'data')
         with closing(sqlite3.connect(active / 'queue.db')) as db:
             self.assertEqual(db.execute('select * from legacy').fetchall(), [(42,)])
@@ -130,45 +130,45 @@ class Migration(unittest.TestCase):
         self.assertNotIn('data_dir', desk.load(self.old / 'settings.json'))
         self.assertEqual(desk.load(desk.profile_path())['data_dir'], str(active))
         blob.write_bytes(b'changed')
-        self.assertEqual(desk.startup_home(), active)
+        self.assertEqual(desk.startup_home(setup='import'), active)
         self.assertEqual((active / blob.relative_to(self.old)).stat().st_size, 3000000)
 
     def test_workspace_is_not_data_storage(self):
         import post
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         for directory in (active,active/'files',active.parent):
             with self.assertRaises(ValueError):
                 post.validate(dict(C,workspace=str(directory),data_dir=str(active)))
 
     def test_move_only_switches_profile_after_verified_copy(self):
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         dest = self.base / 'new'
         dest.mkdir()
         with patch.object(desk, 'save_profile', side_effect=PermissionError):
             with self.assertRaises(PermissionError):
                 desk.move_data(current, dest)
-        self.assertEqual(desk.startup_home(), current)
+        self.assertEqual(desk.startup_home(setup='import'), current)
         self.assertFalse(any(dest.iterdir()))
         self.assertEqual(desk.move_data(current, dest), dest)
-        self.assertEqual(desk.startup_home(), dest)
+        self.assertEqual(desk.startup_home(setup='import'), dest)
         self.assertEqual(desk.load(dest / 'settings.json')['data_dir'], str(dest))
         self.assertEqual(desk.load(current / 'settings.json')['data_dir'], str(current))
         with self.assertRaises(ValueError):
             desk.move_data(current, self.base)
 
     def test_missing_selected_data_never_replays_old_queue(self):
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         active.rename(self.base / 'offline')
         with self.assertRaises(ValueError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         self.assertFalse(active.exists())
         active.mkdir()
         with self.assertRaises(ValueError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         self.assertFalse((active / 'queue.db').exists())
 
     def test_reject_bad_target_before_copy(self):
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         for path in [self.program / 'x', current / 'nested', self.base / 'absent',
                      Path('relative'), Path(r'\\server\share')]:
             if path.name in ('x', 'nested'):
@@ -177,34 +177,34 @@ class Migration(unittest.TestCase):
                 desk.move_data(current, path)
         with patch('storage.tempfile.NamedTemporaryFile', side_effect=PermissionError):
             with self.assertRaises(PermissionError):
-                desk.startup_home()
+                desk.startup_home(setup='import')
 
     def test_no_config_upgrade_once(self):
         (self.old / 'settings.json').unlink()
-        self.assertEqual(desk.startup_home(), desk.startup_home())
+        self.assertEqual(desk.startup_home(setup='import'), desk.startup_home(setup='import'))
 
     def test_fresh_install_pins_profile_even_before_account_setup(self):
         import shutil
         shutil.rmtree(self.old)
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         self.assertTrue((active / 'queue.db').exists())
         self.assertFalse(self.old.exists())
         self.assertEqual(json.loads(desk.profile_path().read_text())['data_dir'], str(active))
         dest = self.base / 'custom'
         dest.mkdir()
         desk.move_data(active, dest)
-        self.assertEqual(desk.startup_home(), dest)
+        self.assertEqual(desk.startup_home(setup='import'), dest)
 
     def test_corruption_or_busy_worker_never_publishes_target(self):
         handle = desk.lock_open(self.old)
         try:
             with self.assertRaises(ValueError):
-                desk.startup_home()
+                desk.startup_home(setup='import')
         finally:
             desk.lock_close(handle)
         (self.old / 'queue.db').write_bytes(b'not sqlite')
         with self.assertRaises(sqlite3.DatabaseError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         self.assertFalse(desk.profile_path().exists())
         self.assertFalse(any((self.profile / 'data').iterdir()))
 
@@ -212,7 +212,7 @@ class Migration(unittest.TestCase):
     def test_picker_confirms_before_switching_and_retargets_save(self):
         import tkinter as tk
         from unittest.mock import Mock
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         dest = self.base / 'custom'
         dest.mkdir()
         def walk(w):
@@ -226,7 +226,7 @@ class Migration(unittest.TestCase):
             self.assertEqual(desk.home, current)
             labels['迁移数据'].invoke()
             self.assertEqual(desk.home, dest)
-            self.assertEqual(desk.startup_home(), dest)
+            self.assertEqual(desk.startup_home(setup='import'), dest)
             self.assertFalse((dest / 'console').exists())
             labels['保存设置'].invoke()
             self.assertEqual(desk.load(dest / 'settings.json')['data_dir'], str(dest))
@@ -235,8 +235,11 @@ class Migration(unittest.TestCase):
              patch.object(tk.Tk, 'mainloop', inspect), patch.object(desk, 'credential', return_value=''), \
              patch('tkinter.filedialog.askdirectory', return_value=str(dest)), \
              patch('tkinter.messagebox.askyesno', side_effect=[False, True]), \
+             patch('tkinter.messagebox.showinfo') as info, \
              patch('tkinter.messagebox.showwarning') as warning, patch('tkinter.messagebox.showerror') as error:
             desk.gui()
+            self.assertIn(str(current), info.call_args.args[1])
+            self.assertIn('desktop.lock', info.call_args.args[1])
             warning.assert_not_called()
             error.assert_not_called()
 
@@ -247,7 +250,7 @@ class Migration(unittest.TestCase):
         from unittest.mock import Mock
         from test_post import mail
         import post
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         original = desk.profile_path().read_bytes()
         with closing(post.open_db(current/'queue.db')) as db, db:
             post.enqueue(db, mail(), C)
@@ -272,7 +275,7 @@ class Migration(unittest.TestCase):
             picker.assert_not_called()
             self.assertEqual(entry.get(), str(current))
             self.assertEqual(desk.profile_path().read_bytes(), original)
-            self.assertEqual(desk.startup_home(), current)
+            self.assertEqual(desk.startup_home(setup='import'), current)
             before, = (current/'.codepost/generations').glob('*/before.db')
             self.assertLess((current/'queue.db').stat().st_size, before.stat().st_size)
         with (patch.object(desk,'home',current),patch('tray.Tray',return_value=Mock(secondary=False,events=[])),
@@ -284,13 +287,13 @@ class Migration(unittest.TestCase):
             error.assert_not_called()
 
     def test_settings_reject_invalid_directory_without_overwriting_profile(self):
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         with self.assertRaises(ValueError):
             desk.save_profile(dict(C, data_dir=str(self.program)))
-        self.assertEqual(desk.startup_home(), active)
+        self.assertEqual(desk.startup_home(setup='import'), active)
 
     def test_worker_cannot_start_on_stale_snapshot_after_switch(self):
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         target = self.base / 'next'
         target.mkdir()
         desk.move_data(active, target)
@@ -303,11 +306,11 @@ class Migration(unittest.TestCase):
             db.execute('create table attachments(stored, size, sha256)')
             db.execute('insert into attachments values(?,?,?)', ('a', 3, '0' * 64))
         with self.assertRaises(ValueError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         (self.old / 'attachments').mkdir()
         (self.old / 'attachments' / 'a').write_bytes(b'abc')
         with self.assertRaises(ValueError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         self.assertFalse(desk.profile_path().exists())
 
     def test_wal_snapshot_keeps_committed_rows(self):
@@ -315,12 +318,12 @@ class Migration(unittest.TestCase):
             db.execute('pragma journal_mode=wal')
             db.execute('insert into legacy values(43)')
             db.commit()
-            active = desk.startup_home()
+            active = desk.startup_home(setup='import')
             with closing(sqlite3.connect(active / 'queue.db')) as copy:
                 self.assertEqual(copy.execute('select * from legacy order by id').fetchall(), [(42,), (43,)])
 
     def test_refuse_overlapping_log_destination(self):
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         audit.append_log(active, 'existing')
         nested = audit.log_path(active).parent / 'dest'
         nested.mkdir()
@@ -329,7 +332,7 @@ class Migration(unittest.TestCase):
         self.assertFalse(any(nested.iterdir()))
 
     def test_lost_profile_cannot_reactivate_legacy_during_move(self):
-        active = desk.startup_home()
+        active = desk.startup_home(setup='import')
         dest = self.base / 'new'
         dest.mkdir()
         desk.move_data(active, dest)
@@ -341,7 +344,7 @@ class Migration(unittest.TestCase):
         self.assertFalse(desk.profile_path().exists())
 
     def test_data_leaf_ignores_unrelated_siblings_and_skips_snapshots(self):
-        source = desk.startup_home()
+        source = desk.startup_home(setup='import')
         target = self.base / 'other' / 'data'
         target.mkdir(parents=True)
         for root in (source.parent, target.parent, source):
@@ -371,14 +374,14 @@ class Migration(unittest.TestCase):
         (self.program / 'console/records.html').write_text('private')
         (self.old / 'log').mkdir()
         (self.old / 'log/CodePost.log').write_text('internal')
-        current = desk.startup_home()
+        current = desk.startup_home(setup='import')
         self.assertEqual({p.name: p.read_text() for p in (current / 'log').iterdir()},
                          {'CodePost.log': 'internal', 'CodePost.task.log.2': 'CodePost.task.log.2'})
         self.assertFalse((current / 'console').exists())
         self.assertEqual((logs / 'CodePost.log').read_text(), 'CodePost.log')
 
     def test_no_switch_if_target_has_internal_logs(self):
-        source = desk.startup_home()
+        source = desk.startup_home(setup='import')
         other = self.base / 'other' / 'data'
         other.mkdir(parents=True)
         audit.append_log(other, 'another app')
@@ -390,5 +393,5 @@ class Migration(unittest.TestCase):
         self.profile.mkdir()
         desk.profile_path().write_text('{"data_dir": ""}')
         with self.assertRaises(ValueError):
-            desk.startup_home()
+            desk.startup_home(setup='import')
         self.assertFalse((self.profile / 'data' / 'queue.db').exists())

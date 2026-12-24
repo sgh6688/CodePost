@@ -106,6 +106,9 @@ def checked(path, *, source=None, create=False):
     path = Path(path)
     if not path.is_absolute() or str(path).startswith(('\\\\', '//')):
         raise ValueError('请选择本机绝对路径，不支持网络目录')
+    for parent in (path, *path.parents):
+        if os.path.lexists(parent):
+            _safe(parent, directory=True)
     path = path.resolve()
     program = audit.ROOT.resolve()
     if path == program or program in path.parents or path in program.parents:
@@ -235,6 +238,34 @@ def _copy_data(source, target, trace, upgrade):
     with closing(post.open_db(target / 'queue.db')) as db:
         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise ValueError('升级后的数据库完整性校验失败')
+
+
+def safe_directory(path):
+    if not path.is_absolute():
+        raise ValueError('请选择本机绝对路径，不支持网络目录')
+    for parent in reversed((path, *path.parents)):
+        if not _safe(parent, directory=True):
+            raise ValueError('数据目录不可用，请恢复原目录后重试')
+
+
+def validate_existing(root, *, attachments=True):
+    """Read-only validation: an arbitrary/empty SQLite file is not a queue."""
+    path = root / 'queue.db'
+    if not _check_files(path) or not path.stat().st_size:
+        raise ValueError('所选目录缺少有效的 CodePost 数据库')
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        expected = {
+            'jobs': {'account', 'owner', 'mid', 'parent', 'subject', 'question', 'sid',
+                     'result', 'state', 'delivery', 'rid'},
+            'cursor': {'box', 'uid'},
+            'archive': {'job', 'question', 'answer'},
+        }
+        if (db.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or
+                any(not columns <= {r[1] for r in db.execute('PRAGMA table_info(' + table + ')')}
+                    for table, columns in expected.items())):
+            raise ValueError('所选目录不是有效的 CodePost 数据库')
+        if attachments:
+            _verify_attachments(db, root / 'attachments')
 
 
 def _trim_copy(stage):

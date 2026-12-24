@@ -5,6 +5,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from time import time as wall_clock
 from contextlib import contextmanager, ExitStack
@@ -19,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.7.0'
+VERSION = '2.7.1'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -213,6 +214,8 @@ def save(path, c):
 
 def load(path):
     c=json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(c, dict):
+        raise ValueError('配置格式无效')
     c.setdefault('concurrency','3')
     c.setdefault('timeout_minutes','60')
     c.setdefault('progress_notice','关闭')
@@ -225,7 +228,7 @@ def load(path):
     return p.validate(c)
 
 
-def startup_home():
+def startup_home(*, setup=None):
     shared = profile_path()
     shared.parent.mkdir(parents=True, exist_ok=True)
     if shared.exists():
@@ -248,10 +251,120 @@ def startup_home():
                         storage.recover_cleanup(active)
             if not (active / 'queue.db').is_file():
                 raise ValueError('当前目录缺少 queue.db，请恢复数据后重试；不会自动启用旧副本')
+            storage.validate_existing(active, attachments=False)
+            if 'account' in config:
+                load(shared)
             return active
+    if shared.exists() or setup not in ('new', 'import'):
+        raise ValueError('启动配置缺失或无效，请选择现有数据目录；首次使用可新建数据')
     target = storage.checked(shared.parent / 'data', create=True)
-    old = audit.ROOT / 'data'
-    return move_data(old, target, upgrade=True)
+    # Import is a separate, explicit choice; new setup never replays an old queue.
+    if setup == 'import':
+        return move_data(audit.ROOT / 'data', target, upgrade=True)
+    with tempfile.TemporaryDirectory(dir=shared.parent) as empty:
+        return move_data(Path(empty), target, upgrade=True)
+
+
+def relink_data(target):
+    """Reconnect an existing directory; never copy, initialize or rewrite it."""
+    target = Path(target)
+    storage.safe_directory(target)
+    target = storage.checked(target)
+    shared = profile_path()
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    storage.safe_directory(shared.parent)
+    if target == shared.parent.resolve():
+        raise ValueError('请选择独立于启动配置的数据目录')
+    handle = lock_open(target)
+    if handle is None:
+        raise ValueError('数据目录正被占用，请稍后重试')
+    try:
+        state = storage.cleanup_state(target)
+        if state and state['phase'] in ('staging', 'swapping'):
+            raise ValueError('所选目录有未完成的主库清理，请恢复后重试')
+        storage.validate_existing(target)
+        if not storage._safe(target / 'settings.json'):
+            raise ValueError('所选数据目录缺少 settings.json，请恢复配置后重试')
+        c = dict(load(target / 'settings.json'), data_dir=str(target))
+        p.validate(c)
+        # Keep prior startup evidence, including malformed JSON. Unique files
+        # avoid overwriting an interrupted settings.new or a previous recovery.
+        if storage._safe(shared):
+            with tempfile.NamedTemporaryFile(dir=shared.parent, prefix='settings.relink-',
+                                             suffix='.bak', delete=False) as backup:
+                backup.write(shared.read_bytes())
+        payload = {k: c[k] for k in fields if k in c}
+        with tempfile.NamedTemporaryFile('w', encoding='utf8', dir=shared.parent,
+                                         prefix='settings.relink-', delete=False) as out:
+            temp = Path(out.name)
+            try:
+                json.dump(payload, out, ensure_ascii=False, indent=2)
+                out.flush()
+                os.fsync(out.fileno())
+            except BaseException:
+                temp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temp, shared)
+        finally:
+            temp.unlink(missing_ok=True)
+        return target
+    finally:
+        lock_close(handle)
+
+
+def migration_notice(source, target):
+    source, target, profile = Path(source).resolve(), Path(target).resolve(), profile_folder().resolve()
+    retained = f'请保留启动配置目录：\n{profile}\n其中 settings.json 保存数据位置；desktop.lock 用于防止重复打开，关闭后删除也会在下次启动重建。不要删除整个启动配置目录。'
+    protected = (profile, target)
+    overlap = any(source == x or source in x.parents or x in source.parents for x in protected)
+    # The usual profile/data leaf is deletable; its parent profile is not.
+    if profile in source.parents and not (source == target or source in target.parents or target in source.parents):
+        overlap = False
+    advice = '此旧目录与启动配置或当前数据目录重叠，不能整目录删除；请只核对清理旧数据文件。' if overlap else '确认新位置的历史记录和附件正常后，可以删除上述旧数据目录。'
+    return f'迁移完成，当前数据目录：\n{target}\n\n原数据目录（原件保留）：\n{source}\n{advice}\n\n{retained}'
+
+
+def startup_dialog(root):
+    """Explicit setup/reconnect choices. Cancellation never creates a queue."""
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    result = None
+    win = tk.Toplevel(root)
+    win.title('选择数据目录')
+    win.transient(root)
+    ttk.Label(win, text='启动配置缺失或原数据目录不可用。\n已有数据请选择现有目录；不会自动导入旧副本。', padding=16).pack()
+
+    def attempt(action):
+        nonlocal result
+        try:
+            value = action()
+        except Exception:
+            messagebox.showerror('数据目录不可用',
+                '未切换数据目录。请核对本机路径、数据库、附件和有效的 settings.json，关闭占用该目录的飞笺后重试。原数据未覆盖。', parent=win)
+            return
+        if value is not None:
+            result = value
+            win.destroy()
+
+    def existing():
+        folder = filedialog.askdirectory(title='选择现有数据目录（含 queue.db 和 settings.json）', parent=win, mustexist=True)
+        return relink_data(Path(folder)) if folder else None
+
+    ttk.Button(win, text='选择现有数据目录', command=lambda: attempt(existing)).pack(padx=16, pady=6, fill='x')
+    if not profile_path().exists():
+        ttk.Button(win, text='首次使用：新建数据', command=lambda: attempt(lambda: startup_home(setup='new'))).pack(padx=16, pady=6, fill='x')
+        if (audit.ROOT / 'data').is_dir():
+            def legacy():
+                source = audit.ROOT / 'data'
+                active = startup_home(setup='import')
+                messagebox.showinfo('迁移完成', migration_notice(source, active), parent=win)
+                return active
+            ttk.Button(win, text='从程序旁旧 data 目录导入', command=lambda: attempt(legacy)).pack(padx=16, pady=6, fill='x')
+    ttk.Button(win, text='取消启动', command=win.destroy).pack(padx=16, pady=12)
+    win.grab_set()
+    root.wait_window(win)
+    return result
 
 
 def cleanup_data(root):
@@ -313,7 +426,9 @@ def move_data(source, target, *, upgrade=False):
 
 
 def lock_open(folder=None, name="worker.lock"):
-    f = ((folder or home) / name).open("a+b")
+    path = (folder or home) / name
+    storage._safe(path)
+    f = path.open("a+b")
     try:
         f.seek(0)
         if os.name == "nt":
@@ -675,7 +790,16 @@ def gui():
         if desktop_lock is None:
             raise ValueError('请先关闭其他飞笺窗口')
         if home is _initial_home:
-            home = startup_home()
+            try:
+                home = startup_home()
+            except Exception:
+                selected = startup_dialog(root)
+                if selected is None:
+                    lock_close(desktop_lock)
+                    tray.close()
+                    root.destroy()
+                    return
+                home = selected
     except Exception as exc:
         messagebox.showerror('数据目录不可用', f'未启动，未切换到其他数据库。请核对原目录、磁盘空间和访问权限。\n{exc}', parent=root)
         if desktop_lock:
@@ -1420,7 +1544,8 @@ def gui():
                 except Exception as exc:
                     storage.event(home, action, '读取配置', 'ERROR', error=exc)
                     raise
-                home = move_data(home, Path(folder))
+                source = home
+                home = move_data(source, Path(folder))
                 cfg, stop, status = home / 'settings.json', home / 'stop', home / 'status.txt'
                 location.set(str(home))
                 defaults['data_dir'] = str(home)
@@ -1444,6 +1569,7 @@ def gui():
                 msg.set(f'主库 {previous_size/1048576:.2f} → {size/1048576:.2f} MiB')
             else:
                 msg.set('已切换到新位置，原目录保留。请重新打开控制台查看。')
+                messagebox.showinfo('迁移完成', migration_notice(source, home), parent=root)
                 if old:
                     audit.settings(home, old, dict(old, data_dir=str(home)), False, False)
         finally:

@@ -20,6 +20,7 @@ class StoragePage(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, CODEPOST_PROFILE_DIR=str(profile)))
         self.enterContext(patch.object(desk, 'home', source))
         self.enterContext(patch.object(desk, 'credential', return_value='test'))
+        self.enterContext(patch('tkinter.messagebox.showinfo'))
         self.enterContext(patch('tray.Tray', return_value=Mock(events=[], secondary=False), create=True))
         cfg = dict(C, workspace=str(base / 'work'), data_dir=str(source), progress_notice='5分钟')
         desk.save_profile(cfg)

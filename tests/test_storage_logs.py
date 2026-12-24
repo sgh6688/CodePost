@@ -14,7 +14,7 @@ class StorageLogs(unittest.TestCase):
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, CODEPOST_PROFILE_DIR=str(base / 'profile')))
         self.enterContext(patch.object(audit, 'ROOT', base / 'program'))
-        self.source = desk.startup_home()
+        self.source = desk.startup_home(setup='new')
         self.dest = base / 'private-target'
         self.dest.mkdir()
         self.real_event = audit.storage_event

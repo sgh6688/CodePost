@@ -132,9 +132,10 @@ class Logs(unittest.TestCase):
             audit.storage_event(self.home,'迁移数据','复制校验','ERROR',error=ValueError('副本无效'))
             audit.append_log(self.home,'2026-12-23 23:59:59.100  ERROR 数据存储 | 迁移数据 · 复制校验 · SECRET\n')
             lines = [audit.log_line(r) for r in audit.export_logs(self.home, params)]
+            permission = next(line for line in lines if 'PermissionError' in line)
             for label in ('迁移数据','复制校验','PermissionError','errno=13','20480','4096'):
-                self.assertIn(label,lines[0])
-            self.assertIn('副本无效',lines[1])
+                self.assertIn(label,permission)
+            self.assertTrue(any('副本无效' in line for line in lines))
             self.assertEqual(len(lines),3)
             self.assertNotIn('SECRET',str(lines))
             self.assertNotIn('SECRET',str(list(audit.storage_records(self.home))))
