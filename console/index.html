@@ -49,8 +49,9 @@
   <div id="logTools" class="filter-row" hidden>
     <label class="filter-field"><span>任务编号</span><input id="logJob" placeholder="全部任务" size="14" maxlength="19"></label>
     <label class="filter-field"><span>日志级别</span><select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></label>
+    <label class="filter-field"><span>导出范围</span><select id="exportKind"><option value="">全部日志（任务+系统）</option><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
     <button id="exportLogs" class="btn">导出所选日志</button>
-    <span class="note">按当前类别和筛选条件导出全部匹配的留存日志（脱敏 TXT），不限于页面最近 250 条。</span>
+    <span class="note">按所选范围与筛选条件导出全部匹配的留存日志（含操作明细的 TXT），不限于页面最近 250 条。</span>
     <span class="note" id="exportStatus" role="status"></span>
   </div>
 </section>

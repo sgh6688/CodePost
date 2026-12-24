@@ -27,20 +27,22 @@ class Logs(unittest.TestCase):
             self.assertNotIn(text, task)
         self.assertNotIn('心跳', audit.log_path(self.home, 'task').read_text(encoding='utf8'))
         self.assertNotIn('已接收', audit.log_path(self.home, 'system').read_text(encoding='utf8'))
-    def test_safe_export(self):
-        audit.log(self.home, '收件', '#7 已接收 · 流水 #3 · UID 25 · 发件人 SECRET · 主题 #123')
-        audit.log(self.home, '投递', '#7 回复失败 · 是否回复：否 · 原因：TimeoutError · errno=60 · SECRET', 'ERROR')
-        audit.log(self.home, '设置', {'password': ['SECRET'], 'token': {'error': 'SECRET'}})
-        audit.log(self.home, 'SECRET', 'SECRET #5678 · SECRETError · token=SECRET', 'SECRET')
-        audit.log(self.home, '后台', RuntimeError('SECRET'), 'WARN')
+    def test_export_keeps_detail(self):
+        # 2.8.3: export keeps the same troubleshooting detail as the local panel.
+        audit.log(self.home, '收件', '#7 已接收 · 流水 #3 · UID 25 · 发件人=a@example.org · 主题=[OC] 文档')
+        audit.log(self.home, '投递', '#7 回复失败 · 是否回复：否 · 原因：TimeoutError · errno=60', 'ERROR')
+        audit.log(self.home, '设置', '保存成功 · 变更明细：数据目录「D:\\old」→「D:\\new」')
         rows = audit.export_logs(self.home, {})
         self.assertEqual({'task', 'system'}, {e['kind'] for e in rows})
-        for forbidden in ('SECRET', '123', '5678'):
-            self.assertNotIn(forbidden, json.dumps([{k:v for k,v in r.items() if k!='time'} for r in rows]))
         item, = [e for e in rows if e['stage']=='收件']
         self.assertEqual((7, 3, 25), (item['job'], item['intake'], item['context']['uid']))
+        self.assertIn('主题=[OC] 文档', audit.log_line(item))
+        self.assertIn('发件人=a@example.org', item['detail'])
         err, = [e for e in rows if e['stage']=='投递']
         self.assertEqual(('回复失败', 'TimeoutError', 60), (err['outcome'], err['error_type'], err['context']['errno']))
+        self.assertIn('errno=60', audit.log_line(err))
+        cfg, = [e for e in rows if e['stage']=='设置']
+        self.assertIn('数据目录「D:\\old」→「D:\\new」', cfg['detail'])
     def test_real_storage_export_and_paths(self):
         import os
         import post
@@ -101,9 +103,9 @@ class Logs(unittest.TestCase):
             self.assertIn(label,audit.log_line(item))
 
     def test_selected_logs(self):
-        audit.log(self.home, 'IMAP', '轮询完成 · SECRET')
-        audit.log(self.home, '队列', '#7 入队 · SECRET')
-        audit.log(self.home, 'OpenCode', '#7 处理异常 · TimeoutError · errno=60 · SECRET', 'ERROR')
+        audit.log(self.home, 'IMAP', '轮询完成 · 明细')
+        audit.log(self.home, '队列', '#7 入队 · 明细')
+        audit.log(self.home, 'OpenCode', '#7 处理异常 · TimeoutError · errno=60 · 明细', 'ERROR')
         audit.log(self.home, 'OpenCode', '#78 处理异常', 'ERROR')
         audit.log(self.home, 'OpenCode', '#7 开始处理')
         params = dict(kind='task', q='  oPenCode · #7 ', job='#7', bad=True)
@@ -112,11 +114,15 @@ class Logs(unittest.TestCase):
         self.assertIn('OpenCode',line)
         self.assertIn('#7',line)
         self.assertIn('errno=60',line)
-        self.assertNotIn('SECRET',line)
+        self.assertIn('明细',line)
         self.assertNotIn('\n',line)
         for extra in [dict(level='INFO'), dict(kind='system'), dict(q='impossible')]:
             self.assertEqual(audit.export_logs(self.home, params | extra), [])
-        for data in [dict(kind=''),dict(kind=[]),dict(bad='false'),dict(q=7)]:
+        # Empty kind exports both logs, including task rows.
+        both = audit.export_logs(self.home, dict(kind='', q='明细'))
+        self.assertEqual({r['kind'] for r in both}, {'task', 'system'})
+        self.assertEqual(len(both), 3)
+        for data in [dict(kind=[]),dict(bad='false'),dict(q=7)]:
             with self.assertRaises(ValueError):
                 audit.export_logs(self.home, data)
 
@@ -165,7 +171,7 @@ class Logs(unittest.TestCase):
         from playwright.sync_api import sync_playwright
         with closing(post.open_db(self.home / 'queue.db')):
             pass
-        audit.log(self.home, '队列', '#7 入队 · SECRET')
+        audit.log(self.home, '队列', '#7 入队 · 明细')
         audit.log(self.home, 'IMAP', '轮询完成')
         audit.storage_event(self.home,'清理主库','检查当前目录','ERROR',error=PermissionError(13,'SECRET'))
         with audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
@@ -179,6 +185,7 @@ class Logs(unittest.TestCase):
             self.assertIn('轮询完成', page.inner_text('#logs'))
             self.assertNotIn('入队', page.inner_text('#logs'))
             self.assertEqual(page.inner_text('#exportLogs'),'导出所选日志')
+            self.assertEqual(page.input_value('#exportKind'), '')
             page.fill('#q','no-match')
             downloads=[]
             page.on('download',downloads.append)
@@ -189,6 +196,7 @@ class Logs(unittest.TestCase):
             with page.expect_download() as download:
                 page.click('#exportLogs')
             self.assertIn('轮询完成',download.value.path().read_text(encoding='utf-8-sig'))
+            self.assertEqual(download.value.suggested_filename, 'CodePost-logs.txt')
             page.select_option('#logKind','task')
             page.fill('#q','队列 · #7')
             page.fill('#logJob','7')
@@ -199,7 +207,7 @@ class Logs(unittest.TestCase):
             line, = download.value.path().read_text(encoding='utf-8-sig').splitlines()
             self.assertIn('#7',line)
             self.assertIn('入队',line)
-            self.assertNotIn('SECRET',line)
+            self.assertIn('明细',line)
             self.assertNotIn('轮询完成',line)
             page.click('#bad')
             page.click('#exportLogs')

@@ -111,6 +111,9 @@ class IntakeDetail(unittest.TestCase):
         self.assertIn("发件人=a@example.org", text)
         self.assertIn("主题=[OC] 会议", text)
         self.assertNotIn("SECRET", text)
+        # 2.8.3: export keeps the same detail as the local panel, still without
+        # anything the writer sanitized (legacy SECRET line becomes 警告).
         exported = str(audit.export_logs(self.tmp, {}))
-        self.assertNotIn("example.org", exported)
-        self.assertNotIn("[OC]", exported)
+        self.assertIn("发件人=a@example.org", exported)
+        self.assertIn("主题=[OC] 会议", exported)
+        self.assertNotIn("SECRET", exported)

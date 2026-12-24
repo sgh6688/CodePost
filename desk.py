@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.8.2'
+VERSION = '2.8.3'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -2432,9 +2432,28 @@ def gui():
             row.pack(anchor='w', padx=18, pady=3)
             choice = ttk.Radiobutton(row, text=label, variable=draft_mode, value=value)
             choice.pack(side='left')
+            # Defence in depth: the switch-off state must reject clicks even if a
+            # platform theme keeps the radio interactive.
+            choice.bind('<Button-1>', lambda e: None if enabled.get() else 'break')
             options.append(choice)
             ttk.Label(row, text=desc, foreground='#426079', wraplength=395).pack(side='left', padx=8)
         update_modes()
+        enabled.trace_add('write', lambda *_: update_modes())
+        # While the switch is off, a radio must not change the draft mode even
+        # when triggered programmatically; restore the previous choice.
+        last_mode, flipping = [draft_mode.get()], [False]
+        def mode_trace(*_):
+            if flipping[0]:
+                return
+            if enabled.get():
+                last_mode[0] = draft_mode.get()
+            elif draft_mode.get() != last_mode[0]:
+                flipping[0] = True
+                try:
+                    draft_mode.set(last_mode[0])
+                finally:
+                    flipping[0] = False
+        draft_mode.trace_add('write', mode_trace)
         try:
             import pyzipper
             provider = '加密组件可用'
@@ -2469,7 +2488,11 @@ def gui():
             if not readonly:
                 observe_edit(widget, label)
         def note_choice(label,variable):
-            variable.trace_add('write',lambda *_:record('安全中心',f'{label} · 草稿：{variable.get()}'))
+            def note(*_):
+                if label == '加密范围' and not enabled.get():
+                    return
+                record('安全中心',f'{label} · 草稿：{variable.get()}')
+            variable.trace_add('write',note)
         for label, variable in [('清除已存口令',clear_key),('普通回信加密',enabled),('加密范围',draft_mode),('跨邮箱续接',draft_cross)]:
             note_choice(label,variable)
         def do_cancel():

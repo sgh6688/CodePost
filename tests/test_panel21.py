@@ -67,7 +67,7 @@ class Panel21(unittest.TestCase):
         detail.get_by_text('复制异常原因', exact=True).click()
         self.expect(detail).to_contain_text('已复制')
         copied = p.evaluate('navigator.clipboard.readText()')
-        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.8.2'):
+        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.8.3'):
             self.assertIn(text, copied)
         for text in ('私有主题', '@', '正文内容', 'token', 'hidden'):
             self.assertNotIn(text, copied)
@@ -83,6 +83,8 @@ class Panel21(unittest.TestCase):
         p = self.page
         p.goto(self.viewer.url + '#failed')
         self.expect(p.locator('#sync')).to_contain_text('实时')
+        self.assertNotIn('数据时间', p.inner_text('#sync'))
+        self.assertNotIn('数据时间', p.inner_text('header'))
         detail = p.locator('#detail')
         self.assertIn('标记已处理', detail.inner_text())
         self.assertNotIn('重发已有结果', detail.inner_text())

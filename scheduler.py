@@ -234,7 +234,7 @@ def _progress(db, c, send, emit, stop):
     thresholds = {'5分钟': (5,), '5和30分钟': (5, 30)}.get(c.get('progress_notice'), ())
     if not thresholds:
         return False
-    active = """SELECT x.job,x.started,x.minutes,j.account,j.owner,j.subject
+    active = """SELECT x.job,x.started,x.minutes,j.account,j.owner,j.subject,j.mid,j.question
         FROM claims x JOIN jobs j ON j.rowid=x.job WHERE x.phase='model' AND x.cancelled=0
         AND j.state='处理中' AND j.account=?"""
     for row in db.execute(active, (c['account'],)).fetchall():

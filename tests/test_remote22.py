@@ -145,7 +145,7 @@ class Remote(unittest.TestCase):
         api.ask.side_effect = ask
         def send(m):
             self.sent.append(m)
-            if '进度' in m['Subject']:
+            if m['Auto-Submitted'] == 'auto-generated':
                 notified.set()
                 unblock.wait(10)
                 raise post.NotSent()
@@ -159,9 +159,16 @@ class Remote(unittest.TestCase):
                 self.db.execute('UPDATE claims SET started=?', (time.time()-301,))
             self.assertTrue(notified.wait(4))
             message = self.sent[0]
-            self.assertRegex(message.get_content(), '#1.*处理中.*30[1-5] 秒.*60 分钟')
-            self.assertNotRegex(message.get_content(), 'private|文档|sid|@|飞笺')
-            self.assertNotIn('References', message)
+            content = message.get_content()
+            self.assertIn('仍在处理中（#1）', content)
+            self.assertRegex(content, '30[1-5] 秒.*60 分钟')
+            # Threaded under the original task mail and carrying context.
+            self.assertEqual(message['Subject'], 'Re: [OC] 文档')
+            self.assertEqual(message['In-Reply-To'], '<task@example.org>')
+            self.assertEqual(message['References'], '<task@example.org>')
+            self.assertIn('原邮件主题：[OC] 文档', content)
+            self.assertIn('任务内容：private', content)
+            self.assertNotIn('sid', content)
             self.assertFalse(post.resolve_parent(self.db, cfg, A, message['Message-ID'], '[OC]')[0])
             release.set()
             self.assertTrue(final.wait(5))

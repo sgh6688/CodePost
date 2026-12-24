@@ -110,7 +110,7 @@ class Console:
             os.startfile(path.resolve())
             return {'ok':True}
         if action == 'export':
-            if data.get('kind') not in ('task','system'):
+            if data.get('kind') not in ('', 'task','system'):
                 raise ValueError('Invalid log category')
             return ''.join(audit.log_line(row) + '\r\n' for row in audit.export_logs(folder, data))
         if action == 'cancel':

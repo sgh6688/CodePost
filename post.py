@@ -2138,18 +2138,28 @@ def inbox(c, pw, mark=lambda step: None):
 
 
 class ProgressMessage(EmailMessage):
-    """Check again after potentially slow SMTP login, immediately before submission."""
+    """Progress reminder threaded under the original task mail with context."""
     def __init__(self, row, elapsed, still_due):
         super().__init__(policy=policy.SMTP)
         self.still_due = still_due
+        subject = str(row['subject'])
         self['From'], self['To'] = row['account'], row['owner']
         self['Message-ID'] = make_msgid(domain=row['account'].split('@')[1])
         self['Date'] = formatdate()
         self['Auto-Submitted'] = 'auto-generated'
         self['X-Auto-Response-Suppress'] = 'All'
-        self['Subject'] = '飞笺任务进度'
-        self.set_content(f"任务 #{row['job']} · 处理中 · 已耗时 {elapsed} 秒 · 上限 {row['minutes']} 分钟",
-                         cte='base64')
+        self['Subject'] = 'Re: ' + re.sub(r'^(Re: )+', '', subject, flags=re.I)
+        if row['mid']:
+            self['In-Reply-To'] = self['References'] = row['mid']
+        task = brief(row['question'], 120) if row['question'] else ''
+        minutes = max(1, elapsed // 60)
+        lines = [f"你提交的任务仍在处理中（#{row['job']}）。", '',
+                 f"原邮件主题：{brief(subject, 80)}"]
+        if task:
+            lines.append(f"任务内容：{task}")
+        lines += [f"已耗时：{elapsed} 秒（约 {minutes} 分钟）；执行上限：{row['minutes']} 分钟。", '',
+                  '这是自动进度提醒，无需回复。任务完成或失败时，飞笺会另发邮件告知结果。']
+        self.set_content('\n'.join(lines), cte='base64')
 
 
 def smtp(c, pw, msg=None, mark=lambda step: None):

@@ -390,7 +390,7 @@ def export_logs(folder, data):
         raise ValueError('Invalid filters')
     start, end, job, level = (data.get(k, '') for k in ('start', 'end', 'job', 'level'))
     selected, query, bad = data.get('kind'), data.get('q', ''), data.get('bad', False)
-    if ('kind' in data and selected not in ('task', 'system')) or not isinstance(query, str) or type(bad) is not bool:
+    if ('kind' in data and selected not in ('', 'task', 'system')) or not isinstance(query, str) or type(bad) is not bool:
         raise ValueError('Invalid selection')
     query = query.strip().lower()
     for day in (start, end):
@@ -428,12 +428,21 @@ def export_logs(folder, data):
                         continue
                     if job and not re.match(rf'^(?:任务 )?#{job}(?: |$)', detail or ''):
                         continue
-                    rows.append(diagnostic_row(kind, *record))
+                    row = diagnostic_row(kind, *record)
+                    # Keep the same line the local log panel shows; the detail
+                    # was already sanitized when written (bodies, replies and
+                    # credentials never reach the log tables).
+                    row['detail'] = str(detail)[:1024]
+                    rows.append(row)
     return sorted(rows, key=lambda row: row['time'])
 
 
 def log_line(row):
-    """One line per sanitized diagnostic. Never fall back to the original log."""
+    """One line per exported record, keeping the panel's troubleshooting detail."""
+    detail = row.get('detail')
+    if isinstance(detail, str) and detail.strip():
+        detail = re.sub(r'[\r\n]+', ' ', detail).strip()
+        return f"{row['time']}  {str(row['level']):<5} {row['stage']} | {detail}"
     parts = [row['time'], row['level'], row['stage']]
     for key, prefix in (('job', '#'), ('intake', '流水#')):
         if key in row:

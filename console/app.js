@@ -439,7 +439,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.8.2 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.8.3 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -732,7 +732,7 @@ async function consoleRequest(action,data={}){
   return action==='export'?response.text():response.json();
 }
 
-let complete=false,lastStamp='',revision='',receivedCount=0,requestId=0,factsTimer;
+let complete=false,revision='',receivedCount=0,requestId=0,factsTimer;
 function repaint(){
   if(!['home','flow','tasks','stats'].includes(mode))return;
   const y=scrollY,list=$('list'),top=list.scrollTop,active=document.activeElement;
@@ -765,12 +765,12 @@ async function refreshFacts(){
     const changed=next!==revision||!live;
     if(complete&&changed){const ids=new Set(intakes.map(i=>i.id));receivedCount+=data.intakes.filter(i=>!ids.has(i.id)).length}
     ({intakes,jobs,events=[],intake_events:ievents=[],issues=[],stats,health={}}=data);
-    extraOwners=[];lastStamp=data.stamp||new Date().toLocaleString();live=complete=true;revision=next;
+    extraOwners=[];live=complete=true;revision=next;
     if(changed){bindFilters();if(!searchActive())repaint();drawQueue()}
-    $('sync').textContent='实时 · 数据时间 '+lastStamp+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
+    $('sync').textContent='实时'+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
   }catch{
     if(id!==requestId)return;
-    live=false;$('sync').textContent=paged?'历史数据分页查看 · 数据时间 '+lastStamp+' · 刷新页面获取最新数据':'连接中断 · 数据时间 '+lastStamp+' · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。';
+    live=false;$('sync').textContent=paged?'历史数据分页查看 · 刷新页面获取最新数据':'连接中断 · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。';
     if(!searchActive())repaint();
     // Oversize facts fall back to one snapshot page. Fetch only the missing
     // selector data, without replacing an active search or its focused row.
@@ -1062,8 +1062,8 @@ $('bad').onclick=()=>{auditAction('bad');bad=!bad;rememberFilter();render()};
 for(const id of ['logKind','logLevel','logJob'])$(id).onchange=()=>{auditAction(id);render()};
 $('logJob').oninput=render;
 $('exportLogs').onclick=async()=>{
-  const data={kind:$('logKind').value,q:$('q').value.trim(),bad,start:$('start').value,end:$('end').value,job:$('logJob').value.trim(),level:$('logLevel').value};
-  const status=$('exportStatus'),label=data.kind==='system'?'系统日志':'任务日志';
+  const data={kind:$('exportKind').value,q:$('q').value.trim(),bad,start:$('start').value,end:$('end').value,job:$('logJob').value.trim(),level:$('logLevel').value};
+  const status=$('exportStatus'),label=data.kind==='system'?'系统日志':data.kind==='task'?'任务日志':'全部日志（任务+系统）';
   if(data.start&&data.end&&data.start>data.end){status.textContent='结束日期不能早于开始日期';return}
   if(data.job&&!/^#?[1-9][0-9]{0,17}$/.test(data.job)){status.textContent='请输入有效的任务编号';return}
   $('exportLogs').disabled=true;status.textContent=`正在整理${label}…`;auditAction('exportLogs');
@@ -1071,7 +1071,7 @@ $('exportLogs').onclick=async()=>{
     const text=await consoleRequest('export',data);
     if(!text){auditAction('exportEmpty');status.textContent=`${label}无匹配记录，请调整筛选条件。`;return}
     const a=document.createElement('a'),url=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));
-    a.href=url;a.download=`CodePost-${data.kind}.txt`;a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    a.href=url;a.download=data.kind?`CodePost-${data.kind}.txt`:'CodePost-logs.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
     auditAction('exportReady');status.textContent=`已请求下载 ${text.split('\n').length-1} 条${label}（TXT）`;
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
@@ -1091,8 +1091,6 @@ async function start(){
      location.protocol!=='http:'||location.host!==`127.0.0.1:${data.viewer?.port}`)throw Error();
   DATA=data;
   ({stats,ops,changes,stamp,older,newer,intakes,jobs,events=[],intake_events:ievents=[],issues=[],health={}}=DATA);
-  lastStamp=stamp;
-  $('stamp').textContent='数据时间 '+stamp;
   bindAudit();shield();bindInbox();bindFilters();
   $('startup').hidden=true;document.body.classList.remove('loading');
   render();if(mode!=='home')auditAction(mode);
