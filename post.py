@@ -96,6 +96,16 @@ def brief(text, limit=300):
     return value if len(value) <= limit else value[:limit - 1] + "…"
 
 
+def _detail(text):
+    # Mark application-composed troubleshooting detail for the local log.
+    import audit
+    return audit.Detail(text)
+
+
+def _who(sender, subject, limit=80):
+    return f"发件人={sender} · 主题={brief(subject, limit)}"
+
+
 def _metadata(value):
     # Keep ordinary paths readable; escape line breaks, bidi controls and section markers.
     return ''.join(ch if ch.isprintable() and ch not in '【】' else json.dumps(ch)[1:-1]
@@ -212,7 +222,17 @@ def _message_id(m):
 
 def admit(m, c, emit=lambda *args: None):
     def reject(reason):
-        emit("收件", "未回复 · 忽略：" + reason, "INFO")
+        detail = "未回复 · 忽略：" + reason
+        try:
+            sender = (m["From"].addresses[0].addr_spec
+                      if len(m.get_all("From", [])) == 1 and len(m["From"].addresses) == 1 else "")
+        except Exception:
+            sender = ""
+        if sender and sender in c.get("allow", ()):
+            detail += " · " + _who(sender, str(m.get("Subject", "")))
+            emit("收件", _detail(detail), "INFO")
+        else:
+            emit("收件", detail, "INFO")
 
     validate(c)
     if any(len(m.get_all(k, [])) != 1 for k in ("From", "Subject")):
@@ -1031,6 +1051,19 @@ def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
 CROSS_OFF = '当前未开启跨邮箱续接，本次任务未执行。请用发起任务的邮箱回复飞笺原答复，或新建带主题标记的邮件并说明上下文。'
 CROSS_INVALID = '无法确认跨邮箱续接权限，本次任务未执行。请直接回复飞笺答复，或新建带主题标记的邮件并说明上下文。'
 
+ANTI_LOOP_TEXT = (
+    '已收到你的邮件，但本次任务未执行。\n\n'
+    '在单邮箱模式下，飞笺只把“回复飞笺最近一次答复”视为同一会话的追问；'
+    '回复较早的原信或系统提醒不会重复执行，避免循环。\n\n'
+    '请直接回复飞笺最近一次答复，或新建一封带主题标记的邮件并写明任务要求（附件请重新附上）。'
+)
+KEY_CONFLICT_TEXT = (
+    '已收到你的邮件，但本次任务未执行。\n\n'
+    '该邮件的引用同时指向多个补件提示，飞笺无法判断应接续哪一个；'
+    '为保护内容，正文没有读取或保存。\n\n'
+    '请直接回复最新一封提示邮件，或新建一封带主题标记的邮件并写明任务要求。'
+)
+
 
 def session_owner(db, account, sid):
     # Ownership belongs to the first turn, not the last participant.
@@ -1190,8 +1223,9 @@ def _reply_reference(db, account, sender, m, subject, emit):
     if direct or chains or reply:
         status = '格式异常' if invalid else '冲突' if conflict else '缺失' if not candidates else '有效'
         agreement = '未知' if not parents or not tails else '是' if parents == tails else '否'
-        emit('收件', f'引用摘要 · In-Reply-To={len(direct)} · References={len(chains)} · '
-             f'候选数={len(candidates)} · 末项一致={agreement} · {status}', 'INFO')
+        emit('收件', _detail(f"引用摘要 · {_who(sender, subject)} · In-Reply-To={len(direct)} · "
+                             f"References={len(chains)} · 候选数={len(candidates)} · "
+                             f"末项一致={agreement} · {status}"), 'INFO')
     return parent, candidates
 
 
@@ -1228,6 +1262,44 @@ def _own_fresh_target(db, account, sender, candidates):
     return known
 
 
+def _self_reference(db, account, token):
+    """Describe a self-mail reference that is not our outgoing answer."""
+    row = db.execute('SELECT rowid FROM jobs WHERE account=? AND mid=? LIMIT 1',
+                     (account, token)).fetchone()
+    if row:
+        return f'引用的是本机任务 #{row[0]} 收到的原信'
+    row = db.execute('SELECT id FROM intake WHERE account=? AND rid=? LIMIT 1',
+                     (account, token)).fetchone()
+    if row:
+        return f'引用的是本机系统提醒（流水 #{row[0]}）'
+    if db.execute('SELECT 1 FROM progress_notices WHERE rid=? LIMIT 1', (token,)).fetchone():
+        return '引用的是本机进度提醒'
+    return ''
+
+
+def _blocked_notice(db, c, iid, owner, subject, mid, rid, text, send_notice, emit, label):
+    """Send one fixed handling notice for a mail admitted but not processed."""
+    status = '未发送'
+    if send_notice is not None:
+        emit('投递', f'流水 #{iid} · {label}处理提示开始发送', 'INFO')
+        try:
+            send_notice(reply({'account': c['account'], 'owner': owner, 'subject': subject,
+                               'mid': mid, 'rid': rid, 'result': text}))
+        except NotSent as exc:
+            emit('投递', f'流水 #{iid} · {label}处理提示未发送 · {reason(exc)}', 'ERROR')
+        except Exception as exc:
+            status = '未知'
+            emit('投递', f'流水 #{iid} · {label}处理提示提交状态未知 · {reason(exc)}', 'WARN')
+        else:
+            status = 'SMTP已接收'
+    with db:
+        db.execute('UPDATE intake SET reply=?,replied=? WHERE id=?', (status, stamp_now(), iid))
+    intake_note(db, iid, '处理提示', status)
+    emit('投递', f"流水 #{iid} · {label}处理提示{status} · 是否回复："
+                 f"{'是' if status == 'SMTP已接收' else '否' if status == '未发送' else '不确定'}",
+         'INFO' if status == 'SMTP已接收' else 'WARN')
+
+
 def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
     from diagnostics import is_diagnostic
     if is_diagnostic(m):
@@ -1236,27 +1308,29 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     a = admit(m, c, emit)
     if not a:
         return
+    subject = str(m["Subject"])
+    who = _who(a, subject)
     mid = _message_id(m)
     if db.execute(
         """SELECT 1 FROM jobs WHERE account=?1 AND rid=?2
            UNION ALL SELECT 1 FROM intake WHERE account=?1 AND rid=?2
            UNION ALL SELECT 1 FROM progress_notices WHERE rid=?2 LIMIT 1""", (c['account'], mid)
     ).fetchone():
-        emit('收件', '未回复 · 忽略本机已生成的回复', 'INFO')
+        emit('收件', _detail('未回复 · 忽略本机已生成的回复 · ' + who), 'INFO')
         return
-    subject = str(m["Subject"])
     parent, candidates = _reply_reference(db, c['account'], a, m, subject, emit)
+    blocked_note = None
     if mentions_key_prompt(db, c['account'], candidates - {parent}):
-        emit('收件', '未回复 · 口令回复引用冲突，已忽略正文', 'WARN')
-        return
+        blocked_note = ('引用提示冲突', '引用同时指向多个补件提示，正文未读取、未保存，未执行',
+                        'KEY1', KEY_CONFLICT_TEXT)
     if db.execute(
         'SELECT 1 FROM jobs WHERE account=? AND owner=? AND mid=?',
         (c["account"], a, mid),
     ).fetchone():
-        emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
+        emit("收件", _detail("未回复 · 忽略重复 Message-ID · " + who), "INFO")
         return
     raw = None
-    if not problem:
+    if not problem and not blocked_note:
         try:
             raw = body(m)
         except (ValueError, LookupError):
@@ -1264,18 +1338,28 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     malformed = parent == '?' and ('In-Reply-To' in m or 'References' in m)
     detach = (malformed and raw and raw.strip().splitlines()[0].strip() == '新建会话'
               and _own_fresh_target(db, c['account'], a, candidates))
-    if a == c['account'] and parent and not detach:
-        # Self-mail must reply to our outgoing ID, never to the original request.
+    detached_note = ''
+    if a == c['account'] and parent and parent != '?' and not detach and not blocked_note:
+        # Single mailbox: only a reply to our outgoing ID continues a session.
         if not db.execute('SELECT 1 FROM jobs WHERE account=? AND rid=?', (a, parent)).fetchone():
-            emit('收件','未回复 · 单邮箱防回环：请回复系统答复或新建邮件','WARN')
-            return
+            target = _self_reference(db, a, parent)
+            if target:
+                blocked_note = ('单邮箱防回环', target + '；只有回复飞笺最近答复才续接',
+                                'LOOP1', ANTI_LOOP_TEXT)
+            else:
+                # Forwarding keeps the original thread headers; when no local
+                # record matches, this is an ordinary new task, not a loop.
+                parent = ''
+                detached_note = '引用未匹配本机任何邮件（可能是转发保留原线程头），按新任务处理'
     q, supplied, mode = sealed.controls(raw)
     email_text = sealed.redact_controls(raw) if raw is not None else None
+    if blocked_note and blocked_note[2] == 'KEY1':
+        q, supplied, mode, email_text = None, None, None, None
     pending = db.execute(
         "SELECT j.rowid AS id,j.owner,j.question,j.parent,e.encrypted,e.consumed FROM jobs j "
         "JOIN envelopes e ON e.job=j.rowid WHERE j.account=? AND j.rid=? AND e.waiting=1",
         (c['account'], parent),
-    ).fetchone() if parent else None
+    ).fetchone() if parent and not blocked_note else None
     if pending:
         if pending['owner'] != a:
             problem = '补口令不允许跨邮箱续接，请用原发件邮箱回复最新的口令提示。'
@@ -1297,16 +1381,31 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 a,
                 mid,
                 subject,
-                (q or "")[:2000] if not problem else None,
+                (q or "")[:2000] if not problem and not blocked_note else None,
                 email_text,
             ),
         )
         iid = cur.lastrowid
     if not cur.rowcount:
-        emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
+        emit("收件", _detail("未回复 · 忽略重复 Message-ID · " + who), "INFO")
         return
     meta["intake"] = iid
     intake_note(db, iid, "已收件", brief(subject, 100))
+    if detached_note:
+        intake_note(db, iid, "会话", detached_note)
+        emit('收件', _detail(f'流水 #{iid} · {who} · {detached_note}'), 'INFO')
+    if blocked_note:
+        kind, why, code, notice_text = blocked_note
+        rid = make_msgid(domain=c["account"].split("@")[1])
+        with db:
+            db.execute(
+                "UPDATE intake SET disposition='已忽略',code=?,detail=?,rid=? WHERE id=?",
+                (code, f'{kind}：{why}', rid, iid),
+            )
+        intake_note(db, iid, '未处理', f'{kind}：{why}')
+        emit('收件', _detail(f'流水 #{iid} · {who} · 未回复 · {kind}：{why} · 将发送处理提示'), 'WARN')
+        _blocked_notice(db, c, iid, a, subject, mid, rid, notice_text, send_notice, emit, kind)
+        return
 
     since = stamp_now(timedelta(seconds=60))
     count = db.execute(
@@ -1325,7 +1424,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
                 (f"窗口 {count}/{limit}", rid, iid),
             )
         intake_note(db, iid, "限流", f"窗口 {count}/{limit}")
-        emit("收件", f"限流 · 窗口 {count}/{limit}", "WARN")
+        emit("收件", _detail(f"流水 #{iid} · {who} · 限流 · 窗口 {count}/{limit} · 将发送限流提醒"), "WARN")
         # Reserve the window before either a slow SMTP call or async dispatch.
         with db:
             reserved = db.execute("""UPDATE intake SET reply='提醒发送中',replied=? WHERE id=?
@@ -1363,7 +1462,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         # forbidden references from unknown ones or fall through to a model job.
         if refusal or (parent and not (psid or blocked_parent)):
             finish_intake(db, iid, '已忽略', detail='只读查询引用不可用')
-            emit('收件', f'流水 #{iid} 只读查询引用不可用，已忽略', 'WARN')
+            emit('收件', _detail(f'流水 #{iid} · {who} · 只读查询引用不可用，已忽略'), 'WARN')
             return
         import scheduler
         queued = scheduler.defer_rate() or send_notice is None
@@ -1391,16 +1490,16 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             db.execute("INSERT INTO claims(job,phase) VALUES(?,'intake')", (jid,))
             meta['reserved'] = jid
     if not cur.rowcount:
-        emit("收件", "未回复 · 忽略重复 Message-ID", "INFO")
+        emit("收件", _detail("未回复 · 忽略重复 Message-ID · " + who), "INFO")
         return
-    emit("收件", f"#{jid} 已接收 · 流水 #{iid} · UID {meta.get('uid', '—')}", "INFO")
+    emit("收件", _detail(f"#{jid} 已接收 · 流水 #{iid} · UID {meta.get('uid', '—')} · {who}"), "INFO")
     if problem:
         if refusal:
             with db:
                 db.execute("UPDATE jobs SET state='未提交',delivery='待投递',question=NULL WHERE rowid=?", (jid,))
         finish_intake(db, iid, "已建任务", job=jid)
         intake_note(db, iid, "入队", f"任务 #{jid} · 失败说明")
-        emit("解析", f"#{jid} 未处理 · 将发送处理提示", "WARN")
+        emit("解析", _detail(f"#{jid} 未处理 · 将发送处理提示 · {who}"), "WARN")
         return
     if pending:
         # Competing manual and automatic replies can both have read consumed=0.
@@ -1425,7 +1524,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             )
         finish_intake(db, iid, "安全拦截", hit.code, hit.snippet, jid)
         intake_note(db, iid, "安全拦截", f"规则 {hit.code} · {guard.CATEGORIES.get(hit.category, hit.category)}")
-        emit("收件", f"#{jid} 安全拦截 · 规则 {hit.code}", "WARN")
+        emit("收件", _detail(f"#{jid} 安全拦截 · 规则 {hit.code} · {who}"), "WARN")
         return True
 
     if (fresh and blocked(fresh.string)) or blocked(q):

@@ -21,6 +21,15 @@ LOG_TABLES = {'task': 'task_ops', 'system': 'ops'}
 TASK_AREAS = {'收件', '邮件', '任务', '附件', '恢复', '限流', '加密', '会话', '解析', '队列', '投递', '重投', '模型', '安全拦截'}
 
 
+class Detail(str):
+    """Business detail composed by CodePost itself for local logs.
+
+    Only the application composes these strings (sender, subject, rule, paths);
+    mail bodies, replies, credentials and raw exceptions never go through it.
+    """
+
+
+
 def log_kind(area, detail):
     # Self-checks share protocol names with job events, but never a job prefix.
     if area == 'OpenCode' and re.match(r'^#[0-9]+ 运行中 · 已耗时 ', detail):
@@ -1544,12 +1553,32 @@ def settings(folder, old, new, mail_pw, api_pw):
     ]
     if changed:
         brief.append("变更字段：" + ", ".join(changed))
-    if old.get('cross_mail', '否') != new.get('cross_mail', '否'):
-        brief.append('跨邮箱续接：' + ('开启' if new.get('cross_mail') == '是' else '关闭'))
-    if old.get('autostart', '否') != new.get('autostart', '否'):
-        brief.append('开机自启动：' + ('开启' if new.get('autostart') == '是' else '关闭'))
-    if old.get('encrypt_reply','否') != new.get('encrypt_reply','否'):
-        brief.append('普通来信回信：' + {'是':'附件和正文均加密','否':'不加密','仅附件':'仅附件加密'}[new.get('encrypt_reply','否')])
+    labels = {
+        'account': '邮箱账号', 'login': '登录账号', 'imap': '收信服务器', 'imap_mode': '收信加密',
+        'imap_port': '收信端口', 'poll_seconds': '轮询间隔秒', 'smtp': '发信服务器',
+        'smtp_mode': '发信加密', 'smtp_port': '发信端口', 'workspace': '工程目录',
+        'opencode_path': 'OpenCode 程序路径', 'key': '主题标记', 'mail_limit_mb': '附件上限MB',
+        'rate_limit_pm': '发件人限流', 'encrypt_reply': '普通来信回信', 'cross_mail': '跨邮箱续接',
+        'concurrency': '并发上限', 'timeout_minutes': '执行时限分钟', 'data_dir': '数据目录',
+        'progress_notice': '进度提醒', 'autostart': '开机自启动',
+    }
+    wording = {
+        'encrypt_reply': {'是': '附件和正文均加密', '否': '不加密', '仅附件': '仅附件加密'},
+        'cross_mail': {'是': '开启', '否': '关闭'},
+        'autostart': {'是': '开启', '否': '关闭'},
+    }
+
+    def _shown(key, value):
+        if key in wording:
+            return wording[key].get(value, str(value))
+        from post import brief as _brief
+        text = str(value) if value not in (None, "") else "（未设置）"
+        return _brief(text, 200)
+
+    details = [f"{labels.get(k, k)}「{_shown(k, old.get(k))}」→「{_shown(k, new.get(k))}」"
+               for k in changed if k not in ('guard_words', 'guard_prompt')]
+    if details:
+        brief.append("变更明细：" + "；".join(details))
     if mail_pw:
         brief.append("邮箱密码已更新")
     if api_pw:
@@ -1558,11 +1587,14 @@ def settings(folder, old, new, mail_pw, api_pw):
         def _words(value):
             return [x.strip() for x in str(value or "").splitlines() if x.strip()]
         before_w, after_w = _words(old.get("guard_words", "")), _words(new.get("guard_words", ""))
-        brief.append(f"附加屏蔽词 {len(after_w)} 条（新增 {len(set(after_w) - set(before_w))}，移除 {len(set(before_w) - set(after_w))}）")
+        added_w, removed_w = sorted(set(after_w) - set(before_w)), sorted(set(before_w) - set(after_w))
+        brief.append(f"附加屏蔽词 {len(after_w)} 条（新增 {len(added_w)}，移除 {len(removed_w)}）")
+        if added_w:
+            brief.append("新增屏蔽词：" + "、".join(_shown('', w) for w in added_w))
+        if removed_w:
+            brief.append("移除屏蔽词：" + "、".join(_shown('', w) for w in removed_w))
     if old.get("guard_prompt") != new.get("guard_prompt"):
         brief.append(f"安全提示词模板已更新（{len(str(new.get('guard_prompt') or ''))} 字）")
-    if old.get("rate_limit_pm") != new.get("rate_limit_pm"):
-        brief.append(f"发件人限流 {old.get('rate_limit_pm', 6)}→{new.get('rate_limit_pm', 6)} 封/分钟")
     text = " · ".join(brief)
     info = f"{getpass.getuser()} · {new['account']} · {text}"
     if after - before:

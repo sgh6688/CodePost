@@ -40,7 +40,10 @@ class References(unittest.TestCase):
         self.assertEqual([sid for sid, _ in self.calls], ['s0', 's0'])
         summary = [line for line in self.logs if 'In-Reply-To' in line and 'References' in line]
         self.assertTrue(summary)
-        self.assertNotIn('@', ''.join(summary))
+        joined = ''.join(summary)
+        # Sender/subject detail is allowed (2.8.2); raw message identifiers are not.
+        self.assertNotIn('mail.example.org', joined)
+        self.assertNotIn('<', joined)
         self.send(mail('3', subject='Re: [OC] QQ', References=''))
         self.send(mail('4', subject='Re: [OC] QQ'))
         self.assertEqual(len(self.calls), 2)

@@ -777,7 +777,11 @@ class Tests(unittest.TestCase):
         db = p.open_db(":memory:")
         received = []
         p.enqueue(db, mail(text="question"), C, lambda *a: received.append(a))
-        self.assertTrue(any("已接收" in x[1] and "主题" not in x[1] for x in received))
+        # 2.8.2: admitted mail logs carry sender and subject for troubleshooting,
+        # never the mail body.
+        self.assertTrue(any("已接收" in x[1] and "主题=[OC] 文档" in x[1] for x in received))
+        self.assertTrue(any(f"发件人={A}" in x[1] for x in received))
+        self.assertNotIn("question", "\n".join(x[1] for x in received))
         logs = []
         sent = []
         p.step(db, C, lambda: "ses_out", lambda *_: "回复内容ABC", sent.append, lambda *a: logs.append(a))
@@ -785,7 +789,7 @@ class Tests(unittest.TestCase):
         self.assertIn("收到回答", joined)
         self.assertIn("回复 7 字", joined)
         self.assertNotIn("回复内容ABC", joined)
-        self.assertNotIn(A, joined + str(received))
+        self.assertNotIn("question", joined)
         self.assertIn("回复成功", joined)
         self.assertIn("是否回复：是", joined)
         self.assertIn("全文见控制台", joined)
@@ -815,8 +819,11 @@ class Tests(unittest.TestCase):
         ]:
             p.enqueue(db, m, C, lambda *args: events.append(args))
         self.assertEqual(len(set(events)), 3)
-        self.assertNotIn("private", str(events))
+        # Authorized sender's subject is kept for local troubleshooting; an
+        # unauthorized sender's address and subject are never logged.
+        self.assertTrue(any("主题=private" in str(e) for e in events))
         self.assertNotIn("stranger", str(events))
+        self.assertEqual(sum("不在白名单" in str(e) for e in events), 1)
         db.close()
 
     def test_settings_audit(self):

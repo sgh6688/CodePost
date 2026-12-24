@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.8.1'
+VERSION = '2.8.2'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -178,9 +178,11 @@ def record(area, text, level="INFO"):
         level = 'WARN'
     # Legacy producers can still supply pre-2.1 previews and exception text.
     # Rebuild a metadata-only event, rather than removing a matched value.
-    if (not isinstance(text, str) or re.search(
+    # CodePost-composed business detail (sender, subject, rule, config paths) is
+    # explicitly marked with audit.Detail and kept for local troubleshooting.
+    if (not isinstance(text, str) or (not isinstance(text, audit.Detail) and re.search(
             r'[\r\n@]|回复详情|回答摘要|(?:主题|正文|发件人|收件人|口令|密码|附件路径)(?:[:：]| (?!·))|'
-            r'cwd=|(?:token|password|secret)\s*[:=]|(?:Error|Exception)[:(]|[A-Z]:[\\/]', text, re.I)):
+            r'cwd=|(?:token|password|secret)\s*[:=]|(?:Error|Exception)[:(]|[A-Z]:[\\/]', text, re.I))):
         text = diagnostic_summary(area, text, level)
     try:
         audit.log(home, area, text, level)
