@@ -13,6 +13,10 @@ from test_post import A, B, C, mail
 
 class Remote(unittest.TestCase):
     def setUp(self):
+        import gc
+        # Release stale Tk objects on the main thread before worker-thread tests
+        # run; otherwise gc may finalize a Tcl interpreter in the pool thread.
+        gc.collect()
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = self.enterContext(closing(post.open_db(self.home / 'queue.db')))
         self.sent = []

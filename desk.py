@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.8.3'
+VERSION = '2.8.4'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -336,7 +336,10 @@ def startup_dialog(root):
     if root.state() not in ('withdrawn', 'iconic'):
         win.transient(root)
     win.title('选择数据目录')
-    ttk.Label(win, text='启动配置缺失或原数据目录不可用。\n已有数据请选择现有目录；不会自动导入旧副本。', padding=16).pack()
+    ttk.Label(win, text='欢迎使用 CodePost 飞笺。\n\n'
+                        '• 第一次使用：点「首次使用：新建数据」，稍后按提示填写邮箱和配置。\n'
+                        '• 已有历史数据：点「选择现有数据目录」，选择包含 queue.db 和 settings.json 的原数据目录。\n\n'
+                        '程序不会自动导入旧副本，也不会覆盖已有数据。', padding=16, justify='left').pack()
 
     def attempt(action):
         nonlocal result
@@ -757,15 +760,33 @@ def open_console(viewer):
     os.startfile(viewer.url)
 
 
-STARTUP_NOTICE = '''CodePost 飞笺是 OpenCode 等智能体的邮件交互通道。邮件指令可能触发本机文件访问、代码修改和结果回传，请仅在可信环境中使用。
+STARTUP_NOTICE_LEAD = ('CodePost 飞笺是 OpenCode 等智能体的邮件交互通道。'
+                       '邮件指令可能触发本机文件访问、代码修改和结果回传，请仅在可信环境中使用。')
+STARTUP_NOTICE_POINTS = (
+    '不通过本通道处理、传输国家秘密、工作秘密、商业秘密，以及其他未经授权对外提供的资料。',
+    '不提交危险命令、破坏性操作、实际资金操作或其他违法违规任务。',
+    '不传输账号密码、私钥、访问令牌等身份凭据，不向智能体开放与任务无关的敏感目录。',
+    '仅授权可信邮箱，并确认使用者具备相应资料的访问、处理和外发权限。',
+)
+STARTUP_NOTICE_FOOT = ('安全提示与关键词检查不能替代保密审查；'
+                       '未命中关键词不代表内容可以外发，加密发送也不改变资料的保密要求。')
+STARTUP_NOTICE = (STARTUP_NOTICE_LEAD + '\n\n请遵守法律法规、所在单位的安全保密要求及本项目使用约定：\n'
+                  + '\n'.join('• ' + item for item in STARTUP_NOTICE_POINTS)
+                  + '\n\n' + STARTUP_NOTICE_FOOT)
 
-请遵守法律法规、所在单位的安全保密要求及本项目使用约定：
-- 不通过本通道处理、传输国家秘密、工作秘密、商业秘密，以及其他未经授权对外提供的资料。
-- 不提交危险命令、破坏性操作、实际资金操作或其他违法违规任务。
-- 不传输账号密码、私钥、访问令牌等身份凭据，不向智能体开放与任务无关的敏感目录。
-- 仅授权可信邮箱，并确认使用者具备相应资料的访问、处理和外发权限。
 
-安全提示与关键词检查不能替代保密审查；未命中关键词不代表内容可以外发，加密发送也不改变资料的保密要求。'''
+def write_notice(text, blocks):
+    """Lay out a notice with readable paragraphs and hanging-indent bullets."""
+    text.tag_configure('body', spacing3=8)
+    text.tag_configure('item', lmargin1=6, lmargin2=24, spacing3=6)
+    text.tag_configure('foot', spacing1=10)
+    for kind, value in blocks:
+        if kind == 'bullet':
+            text.insert('end', '•   ' + value + '\n', 'item')
+        elif kind == 'foot':
+            text.insert('end', value, 'foot')
+        else:
+            text.insert('end', value + '\n\n', 'body')
 
 
 def safety_notice(root, on_continue, on_exit):
@@ -781,8 +802,11 @@ def safety_notice(root, on_continue, on_exit):
     frame = ttk.Frame(win, padding=20)
     frame.pack(fill='both', expand=True)
     ttk.Label(frame, text='安全使用须知', font=('', 15, 'bold')).pack(anchor='w', pady=(0, 12))
-    text = ScrolledText(frame, width=70, height=18, wrap='char', padx=8, pady=8)
-    text.insert('1.0', STARTUP_NOTICE)
+    text = ScrolledText(frame, width=72, height=18, wrap='char', padx=16, pady=14,
+                        relief='flat', borderwidth=0)
+    write_notice(text, [('body', STARTUP_NOTICE_LEAD), ('body', '请遵守法律法规、所在单位的安全保密要求及本项目使用约定：'),
+                        *[('bullet', point) for point in STARTUP_NOTICE_POINTS],
+                        ('foot', STARTUP_NOTICE_FOOT)])
     text.configure(state='disabled')
     text.pack(fill='both', expand=True)
     foot = ttk.Frame(frame)
@@ -834,15 +858,17 @@ def safety_notice(root, on_continue, on_exit):
     return win
 
 
-AUTHORIZATION_NOTICE = '''授权邮箱可以通过邮件向本机智能体提交任务，并接收任务答复及获准回传的附件。
-
-请确认：
-- 新增或保留的邮箱属于可信使用者，并已核对地址，避免误授权。
-- 使用者具备相关资料的访问、处理和外发权限。
-- 邮箱白名单与邮件主题标记不能单独证明发件人身份，仍需依赖可信邮件系统的身份认证。
-- 不得利用本通道传输涉密资料、未经授权的商业资料或身份凭据。
-
-授权邮箱不等于授予无限制的本机访问权限，也不代表所有资料均可外发。'''
+AUTHORIZATION_LEAD = '授权邮箱可以通过邮件向本机智能体提交任务，并接收任务答复及获准回传的附件。'
+AUTHORIZATION_POINTS = (
+    '新增或保留的邮箱属于可信使用者，并已核对地址，避免误授权。',
+    '使用者具备相关资料的访问、处理和外发权限。',
+    '邮箱白名单与邮件主题标记不能单独证明发件人身份，仍需依赖可信邮件系统的身份认证。',
+    '不得利用本通道传输涉密资料、未经授权的商业资料或身份凭据。',
+)
+AUTHORIZATION_FOOT = '授权邮箱不等于授予无限制的本机访问权限，也不代表所有资料均可外发。'
+AUTHORIZATION_NOTICE = (AUTHORIZATION_LEAD + '\n\n请确认：\n'
+                        + '\n'.join('• ' + item for item in AUTHORIZATION_POINTS)
+                        + '\n\n' + AUTHORIZATION_FOOT)
 
 
 def confirm_authorization_change(root, added, removed, private):
@@ -856,9 +882,12 @@ def confirm_authorization_change(root, added, removed, private):
     frame = ttk.Frame(win, padding=20)
     frame.pack(fill='both', expand=True)
     ttk.Label(frame, text='确认授权邮箱变更', font=('', 15, 'bold')).pack(anchor='w')
-    text = ScrolledText(frame, width=70, height=20, wrap='char', padx=8, pady=8)
+    text = ScrolledText(frame, width=72, height=20, wrap='char', padx=16, pady=14,
+                        relief='flat', borderwidth=0)
     text.pack(fill='both', expand=True, pady=12)
-    text.insert('end', AUTHORIZATION_NOTICE)
+    write_notice(text, [('body', AUTHORIZATION_LEAD), ('body', '请确认：'),
+                        *[('bullet', point) for point in AUTHORIZATION_POINTS],
+                        ('foot', AUTHORIZATION_FOOT)])
     for title, addresses in (('新增', added), ('移除', removed)):
         values = (f'已隐藏（{len(addresses)} 个邮箱）' if private and addresses else '\n'.join(addresses)) or '无'
         text.insert('end', '\n\n' + title + '：\n' + values)

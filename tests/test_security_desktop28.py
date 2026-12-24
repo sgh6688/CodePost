@@ -30,6 +30,9 @@ class ReadingNotice(unittest.TestCase):
         text = next(w for w in walk(win) if isinstance(w, tk.Text))
         for phrase in ('国家秘密、工作秘密、商业秘密', '实际资金操作', '私钥、访问令牌', '安全提示与关键词检查不能替代保密审查'):
             self.assertIn(phrase, text.get('1.0', 'end'))
+        rendered = text.get('1.0', 'end')
+        self.assertIn('•   ', rendered)
+        self.assertNotIn('\n- ', rendered)
         buttons = [w for w in walk(win) if w.winfo_class() == 'TButton']
         self.assertTrue(all(w.instate(['disabled']) for w in buttons))
         self.assertIn('10', buttons[0].cget('text'))

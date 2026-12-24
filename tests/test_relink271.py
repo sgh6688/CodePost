@@ -167,6 +167,10 @@ class Relink(unittest.TestCase):
             self.assertEqual(dialog.transient(), '')
             buttons = {w.cget('text'): w for w in dialog.winfo_children() if isinstance(w, ttk.Button)}
             self.assertIn('首次使用：新建数据', buttons)
+            labels = '\n'.join(str(w.cget('text')) for w in dialog.winfo_children() if 'text' in w.keys())
+            self.assertIn('欢迎使用 CodePost 飞笺', labels)
+            self.assertIn('第一次使用', labels)
+            self.assertNotIn('不可用', labels)
             buttons['取消启动'].invoke()
         root.after(100, choose)
         self.assertIsNone(desk.startup_dialog(root))
