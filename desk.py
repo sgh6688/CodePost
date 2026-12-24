@@ -945,6 +945,9 @@ def gui():
                     return
                 home = selected
     except Exception as exc:
+        # A startup error must be visible even when the main window has not
+        # been shown yet (for example, another instance still holds the lock).
+        root.deiconify()
         messagebox.showerror('数据目录不可用', f'未启动，未切换到其他数据库。请核对原目录、磁盘空间和访问权限。\n{exc}', parent=root)
         if desktop_lock:
             lock_close(desktop_lock)
