@@ -1214,6 +1214,7 @@ def gui():
     def toggle_privacy(event=None):
         nonlocal private, previous_grab
         if not notice_accepted:
+            show_notice()
             return 'break'
         private = not private
         if private:
@@ -2524,6 +2525,7 @@ def gui():
     def start_worker():
         nonlocal child, launched, failure
         if not notice_accepted and not starting_auto:
+            show_notice()
             return
         with lock() as free:
             if not free:
@@ -2546,6 +2548,7 @@ def gui():
 
     def action(cmd):
         if not notice_accepted and not starting_auto:
+            show_notice()
             return
         if storage_action:
             return
@@ -2645,6 +2648,9 @@ def gui():
         from tkinter import simpledialog
         if private or closing_app or busy or storage_action or root.grab_current() is not None:
             return
+        if not notice_accepted:
+            show_notice()
+            return
         record('重投','打开重投确认')
         n = simpledialog.askinteger('确认重投', '请输入控制台「异常件」中可重投任务的任务编号（不含 #）',
                                     parent=root, minvalue=1, maxvalue=9223372036854775807)
@@ -2655,9 +2661,15 @@ def gui():
             config = load(cfg)
             uri = (home/'queue.db').resolve().as_uri()+'?mode=rw'
             with closing(sqlite3.connect(uri, uri=True, timeout=.5)) as db:
+                blocked = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_blocks'").fetchone()
+                           and db.execute('SELECT 1 FROM outbound_blocks WHERE job=?', (n,)).fetchone())
+                if blocked:
+                    raise ValueError('已触发外发安全拦截，不能重投原业务结果')
                 sql = """SELECT j.owner,j.subject,a.received,j.mid FROM jobs j
                          LEFT JOIN archive a ON a.job=j.rowid WHERE j.rowid=? AND j.account=?
                          AND j.delivery='投递失败' AND j.result IS NOT NULL"""
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_blocks'").fetchone():
+                    sql += ' AND NOT EXISTS (SELECT 1 FROM outbound_blocks WHERE job=j.rowid)'
                 args = (n,config['account'])
                 row = db.execute(sql,args).fetchone()
                 if not row or row[0] not in config['allow'] or config['key'] not in (row[1] or ''):
@@ -2675,7 +2687,7 @@ def gui():
             msg.set('已排队，后台运行时重新投递原答复。')
         except (OSError,sqlite3.Error,ValueError,OverflowError) as exc:
             record('重投',f'#{n} 未重投 · 核对编号、授权、状态与数据库 · '+p.reason(exc),'ERROR')
-            messagebox.showerror('未重投','请核对任务编号、授权、投递状态与数据库。',parent=root)
+            messagebox.showerror('未重投','请核对任务编号、授权、投递状态与数据库；已触发外发安全拦截的任务不能重投业务结果。',parent=root)
     root.bind('<Control-Shift-R>',confirm_retry)
     from tkinter.scrolledtext import ScrolledText
 
@@ -2693,12 +2705,12 @@ def gui():
             request_exit()  # Explicit exit retains normal stop-background semantics.
         notice_window = safety_notice(root, accept, leave)
 
-    def restore():
+    def restore(reading=True):
         if not closing_app: record('面板','恢复窗口')
         root.deiconify()
         root.lift()
         root.focus_force()
-        if not closing_app:
+        if not closing_app and reading:
             show_notice()
 
     def finish():
@@ -2732,6 +2744,7 @@ def gui():
 
     def hide():
         if not notice_accepted:
+            show_notice()
             return
         record('面板','隐藏到托盘' if tray.available else '托盘不可用，询问是否退出')
         if help_win is not None and help_win.winfo_exists():
@@ -2990,13 +3003,15 @@ def gui():
         except Exception as exc:
             record('面板','登录后自动启动失败 · ' + p.reason(exc), 'WARN')
             msg.set('自动启动未完成 · 请核对设置后手动启动')
-            restore()
+            restore(reading=False)
             return
         if child is not None and tray.available:
             root.withdraw()
             record('面板','登录后自动启动 · 后台运行并最小化到托盘')
         else:
-            restore()
+            # Login launch itself must never wait for a reading dialog. The
+            # window is visible without a tray; the notice opens on first use.
+            restore(reading=False)
     if auto_launch:
         root.after(150, autostart_session)
     else:

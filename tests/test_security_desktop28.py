@@ -75,7 +75,7 @@ class ReadingNotice(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('CODEPOST_GUI_TEST'), 'requires graphical desktop')
 class StartupIntegration(unittest.TestCase):
-    def run_gui(self, inspect, *, auto=False):
+    def run_gui(self, inspect, *, auto=False, tray_available=True):
         import tkinter as tk
         import sys
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,7 +84,7 @@ class StartupIntegration(unittest.TestCase):
             settings = dict(C, login='', encrypt_reply='否', cross_mail='否', workspace=str(Path(tmp) / 'work'))
             settings.pop('api_port')
             desk.save(folder / 'settings.json', settings)
-            tray = Mock(events=[], available=True, secondary=False)
+            tray = Mock(events=[], available=tray_available, secondary=False)
             child = Mock(pid=12345)
             child.poll.return_value = None
             with patch.dict(os.environ, {'CODEPOST_PROFILE_DIR': str(Path(tmp) / 'profile')}), \
@@ -135,6 +135,43 @@ class StartupIntegration(unittest.TestCase):
             notice.assert_called_once(); popen.assert_called_once()
             self.assertFalse((folder / 'stop').exists())
         self.run_gui(inspect, auto=True)
+
+    def test_autostart_without_tray_does_not_show_blocking_notice_at_login(self):
+        def inspect(root, notice, popen, folder, tray):
+            notice.assert_not_called()
+            deadline = time.monotonic() + 1
+            while not popen.called and time.monotonic() < deadline:
+                root.update(); time.sleep(.01)
+            self.assertTrue(popen.called)
+            self.assertNotEqual(root.state(), 'withdrawn')
+            self.assertFalse((folder / 'stop').exists())
+            privacy = next(w for w in walk(root) if w.winfo_class() == 'TButton' and w.cget('text') == '隐私模式')
+            privacy.invoke(); root.update()
+            notice.assert_called_once()
+            self.assertFalse((folder / 'stop').exists())
+        self.run_gui(inspect, auto=True, tray_available=False)
+
+    def test_desktop_retry_rejects_blocked_business_result(self):
+        import sqlite3
+        import post
+        from contextlib import closing
+        from test_post import mail
+        def inspect(root, notice, popen, folder, tray):
+            notice.call_args.args[1]()
+            with closing(post.open_db(folder / 'queue.db')) as db, db:
+                post.enqueue(db, mail('blocked-retry'), desk.load(folder / 'settings.json'))
+                db.execute("UPDATE jobs SET state='已有答复', result='原始业务结果', delivery='投递失败'")
+                db.execute("INSERT INTO outbound_blocks VALUES(1,'body',0,'秘密','keyword')")
+            root.focus_force(); root.update()
+            with patch('tkinter.simpledialog.askinteger', return_value=1), \
+                 patch('tkinter.messagebox.showerror') as error:
+                root.event_generate('<Control-Shift-R>'); root.update()
+            error.assert_called_once()
+            self.assertIn('外发安全拦截', error.call_args.args[1])
+            with closing(sqlite3.connect(folder / 'queue.db')) as db:
+                self.assertEqual(db.execute('SELECT delivery, state, result FROM jobs').fetchone(),
+                                 ('投递失败', '已有答复', '原始业务结果'))
+        self.run_gui(inspect)
 
     def test_fixed_outbound_policy_is_readonly_even_when_other_security_fields_are_editable(self):
         import tkinter as tk
