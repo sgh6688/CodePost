@@ -50,11 +50,11 @@ class Documentation(unittest.TestCase):
                     headings = re.findall(r'^#+ (.+)$', read(target), re.M)
                     anchors = [re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings]
                     self.assertIn(unquote(url.fragment), anchors, path.name)
-        self.assertIn('v2.8.0', read(ROOT / 'README.md'))
+        self.assertIn('v2.8.1', read(ROOT / 'README.md'))
         self.assertIn('## [2.8.0] - 2026-12-24', read(ROOT / 'CHANGELOG.md'))
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
-            self.assertIn('**产品版本：2.8.0**', read(DOCS / (name + '.md')), name)
-        self.assertIn('CodePost-2.8.0.zip', read(DOCS / '使用手册.md'))
+            self.assertIn('**产品版本：2.8.1**', read(DOCS / (name + '.md')), name)
+        self.assertIn('CodePost-2.8.1.zip', read(DOCS / '使用手册.md'))
         for name in ('README.md', '使用手册.md', '技术设计说明.md'):
             path = ROOT / name if name == 'README.md' else DOCS / name
             self.assertNotIn('2.0.0', read(path), name)
@@ -67,8 +67,8 @@ class Documentation(unittest.TestCase):
         design = read(DOCS / '技术设计说明.md')
         for term in ('R109', 'A169', '.codepost', 'before.db', 'staging', 'swapping', 'os.replace'):
             self.assertTrue(term in design, term)
-        self.assertIn('| 2.8.0 | 当前版本 |', read(ROOT / 'SECURITY.md'))
-        self.assertIn('CodePost-2.8.0.zip', design)
+        self.assertIn('| 2.8.1 | 当前版本 |', read(ROOT / 'SECURITY.md'))
+        self.assertIn('CodePost-2.8.1.zip', design)
 
     def test_relink_recovery_contract(self):
         for name in ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'):
@@ -104,7 +104,7 @@ class Documentation(unittest.TestCase):
                      ('使用手册', '技术设计说明', '需求规格说明', '验证与验收记录'))]:
             text = read(path)
             self.assertNotIn('未发布源码', text)
-            for term in ('2.8.0', 'console/'):
+            for term in ('2.8.1', 'console/'):
                 self.assertTrue(term in text, (path.name, term))
         design = read(DOCS / '技术设计说明.md')
         for term in ('R113', 'A173', '/<ticket>/index.html', 'GET view?page=N',
@@ -122,7 +122,7 @@ class Documentation(unittest.TestCase):
         self.assertNotIn('## 未发布', changelog.split('\n## [', 1)[0])
         versions = [tuple(map(int, v.split('.'))) for v in
                     re.findall(r'^## \[(\d+\.\d+\.\d+)\]', changelog, re.M)]
-        self.assertEqual(versions[0], (2, 8, 0))
+        self.assertEqual(versions[0], (2, 8, 1))
         self.assertEqual(versions, sorted(set(versions), reverse=True))
         entries = changelog.split('\n## [')[1:]
         self.assertTrue(entries)

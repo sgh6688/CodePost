@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.8.0'
+VERSION = '2.8.1'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -331,8 +331,9 @@ def startup_dialog(root):
     from tkinter import ttk, filedialog, messagebox
     result = None
     win = tk.Toplevel(root)
+    if root.state() not in ('withdrawn', 'iconic'):
+        win.transient(root)
     win.title('选择数据目录')
-    win.transient(root)
     ttk.Label(win, text='启动配置缺失或原数据目录不可用。\n已有数据请选择现有目录；不会自动导入旧副本。', padding=16).pack()
 
     def attempt(action):
@@ -362,7 +363,16 @@ def startup_dialog(root):
                 return active
             ttk.Button(win, text='从程序旁旧 data 目录导入', command=lambda: attempt(legacy)).pack(padx=16, pady=6, fill='x')
     ttk.Button(win, text='取消启动', command=win.destroy).pack(padx=16, pady=12)
+    win.update_idletasks()
+    width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    win.geometry(f'{width}x{height}+{max(0, (sw-width)//2)}+{max(0, (sh-height)//2-20)}')
+    win.deiconify()
+    win.lift()
+    win.focus_force()
+    win.wait_visibility()
     win.grab_set()
+    win.focus_set()
     root.wait_window(win)
     return result
 
@@ -872,6 +882,7 @@ def confirm_authorization_change(root, added, removed, private):
     y = max(0, root.winfo_rooty() + (root.winfo_height()-height)//2)
     win.geometry(f'{width}x{height}+{x}+{y}')
     win.deiconify()
+    win.wait_visibility()
     win.grab_set()
     win.focus_set()
     root.wait_window(win)

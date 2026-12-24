@@ -154,6 +154,24 @@ class Relink(unittest.TestCase):
             self.assertEqual(desk.startup_dialog(root), self.target)
         self.assertEqual(desk.startup_home(), self.target)
 
+    @unittest.skipUnless(os.getenv('CODEPOST_GUI_TEST'), 'requires Tk')
+    def test_startup_dialog_visible_with_hidden_root(self):
+        import tkinter as tk
+        from tkinter import ttk
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        def choose():
+            dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+            self.assertTrue(dialog.winfo_viewable())
+            self.assertEqual(dialog.transient(), '')
+            buttons = {w.cget('text'): w for w in dialog.winfo_children() if isinstance(w, ttk.Button)}
+            self.assertIn('首次使用：新建数据', buttons)
+            buttons['取消启动'].invoke()
+        root.after(100, choose)
+        self.assertIsNone(desk.startup_dialog(root))
+        self.assertFalse(desk.profile_path().exists())
+
     def test_relink_pending_cleanup_requires_recovery_without_changes(self):
         meta = self.target / '.codepost'
         meta.mkdir()
