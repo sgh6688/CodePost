@@ -177,7 +177,9 @@ def autostart_action(state_value, command, keep, own_launcher):
     other = launcher_version(target)
     other_key = version_key(other)
     older = not other_key or other_key < version_key(VERSION)
-    return ('ask', {'dir': str(target_path.parent), 'other': other, 'older': older, 'pair': pair})
+    newer = bool(other_key) and other_key > version_key(VERSION)
+    return ('ask', {'dir': str(target_path.parent), 'other': other, 'older': older,
+                    'newer': newer, 'pair': pair})
 
 
 def profile_folder():
@@ -992,8 +994,8 @@ def confirm_authorization_change(root, added, removed, private):
     return accepted
 
 
-def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version, own_dir):
-    """询问是否把开机自启动改到当前副本；返回 True 表示改到当前版本。"""
+def confirm_autostart_copy(root, *, older, newer=False, other_version, other_dir, own_version, own_dir):
+    """说明开机自启动与当前副本的差异；返回 True 表示改到当前版本。"""
     import tkinter as tk
     from tkinter import ttk
     win = tk.Toplevel(root)
@@ -1002,9 +1004,18 @@ def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version
     win.title('开机自启动')
     frame = ttk.Frame(win, padding=20)
     frame.pack(fill='both', expand=True)
-    ttk.Label(frame, text='开机自启动指向旧版本' if older else '这次打开的不是开机自启动的版本',
-              font=('', 15, 'bold')).pack(anchor='w')
+    if older:
+        heading = '开机自启动指向旧版本'
+    elif newer:
+        heading = '这次打开的是旧版本'
+    else:
+        heading = '这次打开的不是开机自启动的版本'
+    ttk.Label(frame, text=heading, font=('', 15, 'bold')).pack(anchor='w')
     other = f'版本 {other_version}' if other_version else '另一份飞笺'
+    if newer:
+        tail = f'请关闭这份，从版本 {other_version} 的程序入口重新打开。'
+    else:
+        tail = '要把开机自启动改为当前版本吗？' if older else '如要改用当前这一份，可点「改到当前版本」。'
     lines = [
         f'开机自启动打开的是：{other}',
         other_dir,
@@ -1012,7 +1023,7 @@ def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version
         f'这次打开的是：版本 {own_version}',
         own_dir,
         '',
-        '要把开机自启动改为当前版本吗？' if older else '如要改用当前这一份，可点「改到当前版本」。',
+        tail,
     ]
     ttk.Label(frame, text='\n'.join(lines), wraplength=520, justify='left').pack(anchor='w', pady=(12, 16))
     result = False
@@ -1029,6 +1040,8 @@ def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version
     if older:
         ttk.Button(foot, text='改到当前版本', command=lambda: dismiss(True)).pack(side='right')
         ttk.Button(foot, text='保持原样', command=dismiss).pack(side='right', padx=(0, 8))
+    elif newer:
+        ttk.Button(foot, text='知道了', command=dismiss).pack(side='right')
     else:
         ttk.Button(foot, text='知道了', command=dismiss).pack(side='right')
         ttk.Button(foot, text='改到当前版本', command=lambda: dismiss(True)).pack(side='right', padx=(0, 8))
@@ -1773,7 +1786,7 @@ def gui():
             record('面板', '开机自启动已修正为当前版本')
             msg.set('已把开机自启动修正为当前版本。')
             return
-        if confirm_autostart_copy(root, older=info['older'], other_version=info['other'],
+        if confirm_autostart_copy(root, older=info['older'], newer=info['newer'], other_version=info['other'],
                                   other_dir=info['dir'], own_version=VERSION, own_dir=str(own.parent)):
             try:
                 set_autostart(True)
@@ -1785,6 +1798,9 @@ def gui():
             record('面板', '开机自启动已改为当前版本')
             msg.set('开机自启动已改为当前版本。')
         else:
+            if info['newer']:
+                record('面板', '开机自启动指向更新版本 · 已提示从新版本打开')
+                return
             if defaults.get('autostart_keep') != info['pair']:
                 remember_autostart_keep(info['pair'])
             record('面板', '保留原来的开机自启动')

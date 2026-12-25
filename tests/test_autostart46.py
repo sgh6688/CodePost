@@ -68,11 +68,11 @@ class EntryModel(unittest.TestCase):
         self.assertEqual(desk.autostart_action('stale', self.command(gone), '', self.own)[0], 'fix')
         self.assertEqual(desk.autostart_action('stale', self.command(self.own), '', self.own)[0], 'skip')
         action, info = desk.autostart_action('stale', command, '', self.own)
-        self.assertEqual((action, info['older'], info['other'], info['dir']),
-                         ('ask', True, '2.8.0', str(self.old.parent)))
+        self.assertEqual((action, info['older'], info['newer'], info['other'], info['dir']),
+                         ('ask', True, False, '2.8.0', str(self.old.parent)))
         newer = make_copy(self.tmp / 'newer', '9.9.9')
         action, info = desk.autostart_action('stale', self.command(newer), '', self.own)
-        self.assertEqual((action, info['older']), ('ask', False))
+        self.assertEqual((action, info['older'], info['newer']), ('ask', False, True))
         pair = f'{self.old.resolve()}|{self.own.resolve()}'
         self.assertEqual(desk.autostart_action('stale', command, pair, self.own)[0], 'skip')
         unknown = make_copy(self.tmp / 'unknown', desk_source=False)
@@ -86,8 +86,10 @@ class CopyDialog(unittest.TestCase):
         import tkinter as tk
         root = tk.Tk()
         self.addCleanup(root.destroy)
-        for older, heading, back in ((True, '开机自启动指向旧版本', '保持原样'),
-                                     (False, '这次打开的不是开机自启动的版本', '知道了')):
+        for older, newer, heading, back, count in (
+                (True, False, '开机自启动指向旧版本', '保持原样', 2),
+                (False, True, '这次打开的是旧版本', '知道了', 1),
+                (False, False, '这次打开的不是开机自启动的版本', '知道了', 2)):
             def inspect():
                 win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
                 text = '\n'.join(str(w.cget('text')) for w in walk(win) if w.winfo_class() == 'TLabel')
@@ -95,13 +97,19 @@ class CopyDialog(unittest.TestCase):
                 self.assertIn('开机自启动打开的是：版本 2.8.0', text)
                 self.assertIn('D:\\old', text)
                 self.assertIn('这次打开的是：版本 ' + desk.VERSION, text)
+                if newer:
+                    self.assertIn('请关闭这份，从版本 2.8.0 的程序入口重新打开。', text)
                 for term in ('注册表', 'HKCU', 'Run', '键值', 'autostart'):
                     self.assertNotIn(term, text)
+                buttons = [w for w in walk(win) if w.winfo_class() == 'TButton']
+                self.assertEqual(len(buttons), count)
+                if newer:
+                    self.assertNotIn('改到当前版本', [b.cget('text') for b in buttons])
                 next(w for w in walk(win) if w.winfo_class() == 'TButton' and w.cget('text') == back).invoke()
             root.after(50, inspect)
-            self.assertFalse(desk.confirm_autostart_copy(root, older=older, other_version='2.8.0',
-                                                         other_dir='D:\\old', own_version=desk.VERSION,
-                                                         own_dir='D:\\new'))
+            self.assertFalse(desk.confirm_autostart_copy(root, older=older, newer=newer,
+                                                         other_version='2.8.0', other_dir='D:\\old',
+                                                         own_version=desk.VERSION, own_dir='D:\\new'))
         def switch():
             win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
             next(w for w in walk(win) if w.winfo_class() == 'TButton' and w.cget('text') == '改到当前版本').invoke()
@@ -170,6 +178,20 @@ class ManualLaunchReview(unittest.TestCase):
     @staticmethod
     def command(launcher):
         return subprocess.list2cmdline(['pythonw.exe', str(launcher), '--autostart'])
+
+    def test_newer_entry_suggests_restarting_from_new_version(self):
+        new = make_copy(Path(self.enterContext(tempfile.TemporaryDirectory())) / 'new', '9.9.9')
+        def inspect(root, folder):
+            with patch.object(desk, 'set_autostart') as registry, \
+                 patch.object(desk, 'confirm_autostart_copy', return_value=False) as dialog:
+                self.wait(root, lambda: dialog.called)
+                dialog.assert_called_once()
+                self.assertTrue(dialog.call_args.kwargs['newer'])
+                self.assertFalse(dialog.call_args.kwargs['older'])
+                registry.assert_not_called()
+            self.assertIn('已提示从新版本打开', desk.log_text(folder, 'system'))
+            self.assertEqual(desk.load(folder / 'settings.json')['autostart_keep'], '')
+        self.run_gui(inspect, command=self.command(new))
 
     def test_keep_choice_is_remembered_and_skips_next_time(self):
         old = make_copy(Path(self.enterContext(tempfile.TemporaryDirectory())) / 'old', '2.8.0')
