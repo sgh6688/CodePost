@@ -1002,17 +1002,17 @@ def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version
     win.title('开机自启动')
     frame = ttk.Frame(win, padding=20)
     frame.pack(fill='both', expand=True)
-    ttk.Label(frame, text='开机自启动指向旧版本' if older else '这次打开的可能是旧版本',
+    ttk.Label(frame, text='开机自启动指向旧版本' if older else '这次打开的不是开机自启动的版本',
               font=('', 15, 'bold')).pack(anchor='w')
     other = f'版本 {other_version}' if other_version else '另一份飞笺'
     lines = [
-        f'登录后会打开{other}：',
+        f'开机自启动打开的是：{other}',
         other_dir,
         '',
-        f'当前打开的是版本 {own_version}：',
+        f'这次打开的是：版本 {own_version}',
         own_dir,
         '',
-        '要把开机自启动改为当前版本吗？' if older else '如要改用当前版本，可点「改到当前版本」。',
+        '要把开机自启动改为当前版本吗？' if older else '如要改用当前这一份，可点「改到当前版本」。',
     ]
     ttk.Label(frame, text='\n'.join(lines), wraplength=520, justify='left').pack(anchor='w', pady=(12, 16))
     result = False

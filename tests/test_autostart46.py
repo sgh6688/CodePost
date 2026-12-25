@@ -87,14 +87,14 @@ class CopyDialog(unittest.TestCase):
         root = tk.Tk()
         self.addCleanup(root.destroy)
         for older, heading, back in ((True, '开机自启动指向旧版本', '保持原样'),
-                                     (False, '这次打开的可能是旧版本', '知道了')):
+                                     (False, '这次打开的不是开机自启动的版本', '知道了')):
             def inspect():
                 win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
                 text = '\n'.join(str(w.cget('text')) for w in walk(win) if w.winfo_class() == 'TLabel')
                 self.assertIn(heading, text)
-                self.assertIn('登录后会打开版本 2.8.0：', text)
+                self.assertIn('开机自启动打开的是：版本 2.8.0', text)
                 self.assertIn('D:\\old', text)
-                self.assertIn('当前打开的是版本 ' + desk.VERSION + '：', text)
+                self.assertIn('这次打开的是：版本 ' + desk.VERSION, text)
                 for term in ('注册表', 'HKCU', 'Run', '键值', 'autostart'):
                     self.assertNotIn(term, text)
                 next(w for w in walk(win) if w.winfo_class() == 'TButton' and w.cget('text') == back).invoke()
