@@ -67,7 +67,7 @@ class Panel21(unittest.TestCase):
         detail.get_by_text('复制异常原因', exact=True).click()
         self.expect(detail).to_contain_text('已复制')
         copied = p.evaluate('navigator.clipboard.readText()')
-        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.9.0'):
+        for text in ('执行超时', '60 秒', '1 分钟', 'TimeoutError', 'errno=60', 'SMTP已接收', '2.10.0'):
             self.assertIn(text, copied)
         for text in ('私有主题', '@', '正文内容', 'token', 'hidden'):
             self.assertNotIn(text, copied)

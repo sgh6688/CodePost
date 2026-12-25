@@ -182,6 +182,7 @@ class Logs(unittest.TestCase):
             self.assertIn('入队', page.inner_text('#logs'))
             self.assertNotIn('轮询完成', page.inner_text('#logs'))
             page.select_option('#logKind','system')
+            page.wait_for_selector('#logs:has-text("轮询完成")', timeout=10000)
             self.assertIn('轮询完成', page.inner_text('#logs'))
             self.assertNotIn('入队', page.inner_text('#logs'))
             self.assertEqual(page.inner_text('#exportLogs'),'导出所选日志')
@@ -217,6 +218,7 @@ class Logs(unittest.TestCase):
             page.select_option('#logKind','system')
             page.fill('#q','清理主库')
             page.select_option('#logLevel','ERROR')
+            page.wait_for_selector('#logs:has-text("检查当前目录")', timeout=10000)
             self.assertIn('检查当前目录',page.inner_text('#logs'))
             day=page.inner_text('#logs .log-time')[:10]
             page.fill('#start',day)

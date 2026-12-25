@@ -1,6 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id);
 let DATA,stats,ops,changes,stamp,older,newer;
+let diagPage=1,diagView={filters:'',key:'',page:1,data:null},diagSeq=0;
 let sessionExpired=false;
 let intakes=[],jobs=[],events=[],ievents=[],issues=[];
 const TABS=['home','flow','tasks','stats','diag','config','security'];
@@ -439,7 +440,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.9.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 2.10.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -612,6 +613,29 @@ function renderTaskDetail(parent,j,group){
 }
 function matches(s,q){return String(s??'').toLowerCase().includes(q)}
 const dateOk=t=>(!$('start').value||t&&String(t).slice(0,10)>=$('start').value)&&(!$('end').value||t&&String(t).slice(0,10)<=$('end').value);
+function diagParams(){return {kind:$('logKind').value,level:$('logLevel').value,job:$('logJob').value.trim(),q:$('q').value.trim(),start:$('start').value,end:$('end').value,bad,category:$('diagCat').value}}
+function diagKey(p,page){return JSON.stringify(p)+'#'+page}
+function diagDefault(p){return !p.level&&!p.job&&!p.q&&!p.start&&!p.end&&!p.bad&&p.category==='default'}
+async function loadDiag(page){
+  const p=diagParams(),filters=JSON.stringify(p),seq=++diagSeq,logs=$('logs');
+  logs.replaceChildren();el(logs,'div','正在读取日志…','empty');
+  try{
+    const data=await consoleRequest('diag',{...p,page});
+    if(seq!==diagSeq)return;
+    diagView={filters,key:filters+'#'+page,page,data};
+    drawDiag();
+  }catch{
+    if(seq!==diagSeq)return;
+    diagView={filters,key:'',page,data:null};
+    logs.replaceChildren();el(logs,'div','日志读取失败，请重试或从飞笺重新打开控制台。','empty');
+    renderScope();
+  }
+}
+function drawDiag(){
+  const d=diagView.data;if(!d)return;
+  renderLogs(d.items,e=>`${e.area} · ${e.detail}`,true);
+  renderScope();
+}
 function renderScope(){
   const s=$('scope');s.replaceChildren();
   const n = mode==='flow'?intakes.length:mode==='tasks'?jobs.length:0;
@@ -619,7 +643,7 @@ function renderScope(){
   if(mode==='flow')text=`本页 ${n} 条收件流水`;
   else if(mode==='tasks')text=roundFilter()?'跨页检索 · 每批最多 30 轮':`本页 ${n} 条任务记录（按会话归并）`;
   else if(mode==='home')text='收件流水按信查看，异常是流水筛选；会话任务按轮次阅读。';
-  else if(mode==='diag')text='最近 250 条运行与诊断记录（只读）';
+  else if(mode==='diag'){const p=diagParams(),key=diagKey(p,diagPage),d=diagView.key===key?diagView.data:null;text=d?`共 ${d.total} 条 · 第 ${d.page} / ${d.pages} 页 · 每页 ${d.size} 条（按时间倒序，只读）`:'运行与诊断记录（只读）'}
   else if(mode==='security')text='只读 · 读取本机已保存的设置，不含未保存的草稿。停止后台后可在飞笺面板修改。';
   else if(mode==='config')text='最近 100 条配置变更（只读）';
   else text='统计基于完整数据，可切换时间范围';
@@ -629,6 +653,13 @@ function renderScope(){
   if(mode==='diag'&&logUrl){
     if(!DATA.log_urls[selected])el(s,'span','暂无任务文件 · 系统日志：');
     const link=el(s,'a','打开日志文件','pager-link');link.onclick=e=>{auditAction('log');if(location.protocol==='http:'){e.preventDefault();consoleRequest('log',{kind:DATA.log_urls[selected]?selected:'system'}).catch(()=>alert('日志打开失败，请核对文件。'))}};link.href=logUrl;link.target='_blank';link.rel='noopener';
+  }
+  if(mode==='diag'){
+    const p=diagParams(),key=diagKey(p,diagPage),d=diagView.key===key?diagView.data:null;
+    if(d){
+      const go=(page,label)=>{const b=el(s,'button',label,'pager-link');b.disabled=page===d.page;b.onclick=()=>{auditAction(page<d.page?'newer':'older');diagPage=page;render()}};
+      go(1,'« 最新');go(d.page-1,'← 较新');go(d.page+1,'更早 →');go(d.pages,'最早 »');
+    }
   }
   if(complete||roundFilter()||mode!=='tasks'&&mode!=='flow')return;
   for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+'#'+(mode==='flow'&&bad?'failed':mode)}
@@ -656,11 +687,11 @@ function activeTab(){
   document.title='CodePost 飞笺 · '+TITLES[mode];
   $('nav').parentElement.hidden=false;
 }
-function renderLogs(list,prefixFn){
+function renderLogs(list,prefixFn,skip=false){
   const logs=$('logs');logs.replaceChildren();const q=$('q').value.trim().toLowerCase();
   let count=0;
   for(const e of list){
-    const msg=prefixFn(e);if(!dateOk(e.stamp)||(bad&&e.level==='INFO')||(q&&!matches(msg,q)))continue;
+    const msg=prefixFn(e);if(!skip&&(!dateOk(e.stamp)||(bad&&e.level==='INFO')||(q&&!matches(msg,q))))continue;
     count++;
     const row=el(logs,'div','','log-row');
     el(row,'time',e.stamp||'—','log-time');
@@ -992,9 +1023,15 @@ function render(restoreId){
   if(mode==='stats'){repaintStats();return}
   if(mode==='home'){renderHome();return}
   if(mode==='diag'){
-    const job=$('logJob').value.trim().replace(/^#/,''),level=$('logLevel').value;
-    const list=ops[$('logKind').value].filter(e=>(!level||e.level===level)&&(!job||/^(?:任务 )?#([0-9]+)(?: |$)/.exec(e.detail)?.[1]===job));
-    renderLogs(list,e=>`${e.area} · ${e.detail}`);return
+    const p=diagParams(),filters=JSON.stringify(p);
+    if(diagView.filters!==filters)diagPage=1;
+    const key=filters+'#'+diagPage;
+    if(diagView.key!==key){
+      const seed=DATA.diag?.[p.kind];
+      if(diagPage===1&&seed&&diagDefault(p))diagView={filters,key,page:1,data:seed};
+      else{loadDiag(diagPage);return}
+    }
+    drawDiag();return
   }
   if(mode==='config'){renderLogs(changes,e=>e.detail);return}
   const list=$('list'),view=$('detail');list.replaceChildren();
@@ -1059,7 +1096,7 @@ $('q').addEventListener('input',()=>{clearTimeout(searchPending);searchPending=s
 $('q').addEventListener('change',recordSearch);
 window.addEventListener('pagehide',recordSearch);
 $('bad').onclick=()=>{auditAction('bad');bad=!bad;rememberFilter();render()};
-for(const id of ['logKind','logLevel','logJob'])$(id).onchange=()=>{auditAction(id);render()};
+for(const id of ['logKind','logLevel','logJob','diagCat'])$(id).onchange=()=>{auditAction(id);render()};
 $('logJob').oninput=render;
 $('exportLogs').onclick=async()=>{
   const data={kind:$('exportKind').value,q:$('q').value.trim(),bad,start:$('start').value,end:$('end').value,job:$('logJob').value.trim(),level:$('logLevel').value};
@@ -1076,7 +1113,7 @@ $('exportLogs').onclick=async()=>{
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
 };
-$('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
+$('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';$('diagCat').value='default';diagPage=1;for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
 async function start(){
   const value=new URLSearchParams(location.search).get('page');
   const page=/^[1-9][0-9]{0,8}$/.test(value)?Number(value):1;

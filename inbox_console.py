@@ -69,6 +69,8 @@ class Console:
                     return self.recover(db, iid, data)
             finally:
                 self.lock.release()
+        if action == 'diag':
+            return audit.diag_page(folder, data)
         if action in ('resolution', 'recover'):
             import scheduler
             iid = data.get('intake')

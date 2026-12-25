@@ -836,7 +836,8 @@ class Tests(unittest.TestCase):
             self.assertFalse((f / "console").exists())
             log = (f / "log/CodePost.log").read_text(encoding="utf8")
             self.assertIn(B, str(changes))
-            self.assertNotIn(B, log)
+            # 2.10.0: the running log also lists removed/added authorized addresses.
+            self.assertIn("移除授权：" + B, log)
             self.assertIn("移除", str(changes))
             self.assertIn("邮箱密码已更新", log)
 

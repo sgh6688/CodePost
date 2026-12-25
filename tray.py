@@ -120,7 +120,7 @@ class Tray:
         if not self.icon:
             self.close()
             return
-        self.data = Info(c.sizeof(Info),self.hwnd,1,7,0x8001,self.icon,'CodePost 飞笺 | 左键打开，右键退出')
+        self.data = Info(c.sizeof(Info),self.hwnd,1,7,0x8001,self.icon,'CodePost 飞笺 | 左键打开，右键菜单')
         @c.WINFUNCTYPE(S,P,w.UINT,U,S)
         def dispatch(hwnd,msg,wp,lp):
             if msg == 0x8001:

@@ -38,7 +38,7 @@
   </div>
   <div class="filter-row">
     <label id="f-favorite" hidden><input type="checkbox" id="favorites"> 仅收藏</label>
-    <label class="filter-field" id="f-kind" hidden><span>日志类别</span><select id="logKind"><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
+    <label class="filter-field" id="f-kind" hidden><span>日志范围</span><select id="logKind"><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
     <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option><option>只读查询</option></select></label>
     <label class="filter-field" id="f-resolution" hidden><span>处理标记</span><select id="resolution"><option value="">全部标记</option><option value="open">待处理</option><option value="resolved">已处理</option><option value="deferred">暂不处理</option></select></label>
     <label class="filter-field" id="f-issue" hidden><span>异常分类</span><select id="issueKind"><option value="">全部分类</option></select></label>
@@ -48,10 +48,11 @@
   </div>
   <div id="logTools" class="filter-row" hidden>
     <label class="filter-field"><span>任务编号</span><input id="logJob" placeholder="全部任务" size="14" maxlength="19"></label>
+    <label class="filter-field"><span>日志类别</span><select id="diagCat"><option value="default">默认（不含界面操作）</option><option value="all">全部类别</option><option value="task">任务与邮件</option><option value="config">配置变更</option><option value="ops">运行检查</option><option value="ui">界面操作</option></select></label>
     <label class="filter-field"><span>日志级别</span><select id="logLevel"><option value="">全部级别</option><option>INFO</option><option>WARN</option><option>ERROR</option></select></label>
     <label class="filter-field"><span>导出范围</span><select id="exportKind"><option value="">全部日志（任务+系统）</option><option value="task">任务日志</option><option value="system">系统日志</option></select></label>
     <button id="exportLogs" class="btn">导出所选日志</button>
-    <span class="note">按所选范围与筛选条件导出全部匹配的留存日志（含操作明细的 TXT），不限于页面最近 250 条。</span>
+    <span class="note">按所选范围与筛选条件导出全部匹配的留存日志（含操作明细的 TXT），不限于当前页。</span>
     <span class="note" id="exportStatus" role="status"></span>
   </div>
 </section>

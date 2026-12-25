@@ -128,6 +128,21 @@ def log(folder, area, detail, level="INFO", *, event_id=None):
 
 LOG_STAGES = TASK_AREAS | {'IMAP', 'SMTP', 'OpenCode', '后台', '设置', '控制台', '安全中心',
                            '帮助', '面板', '自检', '诊断', '心跳', '回环', '快照', '通信', '系统', '数据存储'}
+# Console "运行与诊断": category filter and fixed page size.
+DIAG_PAGE = 100
+DIAG_CONFIG_AREAS = {'设置', '安全中心', '数据存储'}
+DIAG_UI_AREAS = {'面板', '控制台', '帮助', '快照'}
+DIAG_CATEGORIES = ('default', 'all', 'task', 'config', 'ops', 'ui')
+
+
+def diag_category(area):
+    if area in TASK_AREAS:
+        return 'task'
+    if area in DIAG_CONFIG_AREAS:
+        return 'config'
+    if area in DIAG_UI_AREAS:
+        return 'ui'
+    return 'ops'
 LOG_LEVELS = {'INFO', 'WARN', 'ERROR'}
 OUTCOMES = ('执行超时', '手动终止', '服务曾中断', '模型报告错误', '服务通信或结果处理异常', '前序会话状态异常', '会话创建失败',
             '运行中', '已接收', '安全拦截', '入队', '取出任务', '创建会话', '续接会话', '已定位会话',
@@ -1253,6 +1268,75 @@ def labels(db):
             db.execute('SELECT account,sid,title,pinned,favorite FROM session_labels')}
 
 
+def diag_page(folder, data):
+    """One page of running/diagnostic records, filtered and ordered newest first."""
+    from datetime import date
+    if not isinstance(data, dict):
+        raise ValueError('Invalid diag selection')
+    kind = data.get('kind', 'task')
+    page = data.get('page', 1)
+    if kind not in LOG_TABLES or type(page) is not int or not 1 <= page <= 999999999:
+        raise ValueError('Invalid diag selection')
+    q, level, job = (data.get(k, '') for k in ('q', 'level', 'job'))
+    start, end = data.get('start', ''), data.get('end', '')
+    bad, category = data.get('bad', False), data.get('category', 'default')
+    if (not all(isinstance(x, str) and len(x) <= 512 for x in (q, level, job, start, end))
+            or level not in ('', *LOG_LEVELS) or type(bad) is not bool or category not in DIAG_CATEGORIES):
+        raise ValueError('Invalid diag selection')
+    for day in (start, end):
+        if day and date.fromisoformat(day).isoformat() != day:
+            raise ValueError('Invalid date')
+    if start and end and start > end:
+        raise ValueError('Invalid interval')
+    if job != '' and not re.fullmatch(r'#?[1-9][0-9]{0,17}', str(job)):
+        raise ValueError('Invalid job')
+    rows = []
+    with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db:
+        table = LOG_TABLES[kind]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            rows = [dict(id=i, stamp=s, area=a, detail=d, level=l) for i, s, a, d, l in db.execute(
+                f'SELECT id,stamp,area,substr(detail,1,512),level FROM {table} ORDER BY id DESC')]
+    if kind == 'system':
+        rows += [dict(id=0, stamp=t, area=a, detail=d, level=l)
+                 for t, a, d, l in storage_records(folder)]
+    rows.sort(key=lambda r: (r.get('stamp') or '', r.get('id') or 0), reverse=True)
+    query = q.strip().lower()
+    job_number = str(job).lstrip('#')
+    selected = []
+    for row in rows:
+        stamp, detail = row.get('stamp') or '', row.get('detail') or ''
+        area = row.get('area') or ''
+        row_level = row.get('level') or ''
+        if level and row_level != level:
+            continue
+        if bad and row_level == 'INFO':
+            continue
+        row_category = diag_category(area)
+        if category == 'default':
+            if row_category == 'ui':
+                continue
+        elif category != 'all' and row_category != category:
+            continue
+        if start and stamp[:10] < start:
+            continue
+        if end and stamp[:10] > end:
+            continue
+        if job_number:
+            match = re.match(r'(?:任务 )?#([0-9]+)(?: |$)', detail)
+            if not match or match[1] != job_number:
+                continue
+        if query and query not in f'{area} · {detail}'.lower():
+            continue
+        selected.append(row)
+    total = len(selected)
+    pages = max(1, (total + DIAG_PAGE - 1) // DIAG_PAGE)
+    if page > pages:
+        raise ValueError('页码超出范围')
+    begin = (page - 1) * DIAG_PAGE
+    return dict(kind=kind, page=page, pages=pages, total=total, size=DIAG_PAGE,
+                items=selected[begin:begin + DIAG_PAGE])
+
+
 def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
     from datetime import datetime
 
@@ -1290,19 +1374,16 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
         files_root = folder / 'attachments'
         payload = dict(
             full=True, page_kind='records',
-            ops={kind: rows(f'SELECT id,stamp,area,level,substr(detail,1,512) detail FROM {table} ORDER BY id DESC LIMIT 250')
-                 if not live and table in tables else [] for kind, table in LOG_TABLES.items()},
+            ops={kind: [] for kind in LOG_TABLES},
+            diag={},
             changes=rows('SELECT id,stamp,substr(detail,1,2048) detail FROM changes ORDER BY id DESC LIMIT 100') if not live and 'changes' in tables else [],
             stamp=now.strftime('%Y-%m-%d %H:%M:%S'),
             stats=stats,
             issues=[],
         )
         if not live:
-            system = payload['ops']['system']
-            extra = [dict(stamp=t,area=a,detail=d,level=l) for t,a,d,l in storage_records(files_root.parent)]
-            system.extend(reversed(extra))
-            system.sort(key=lambda x:x['stamp'] or '', reverse=True)
-            del system[250:]
+            payload['diag'] = {kind: diag_page(folder, dict(kind=kind, page=1)) for kind in LOG_TABLES}
+            payload['ops'] = {kind: payload['diag'][kind]['items'] for kind in LOG_TABLES}
         payload['health'], diagnostics = _observations(db, tables)
         exceptions = {e['job']: e for e in rows('SELECT job,code,elapsed,minutes FROM exceptions')} if 'exceptions' in tables else {}
 
@@ -1597,19 +1678,21 @@ def settings(folder, old, new, mail_pw, api_pw):
             return [x.strip() for x in str(value or "").splitlines() if x.strip()]
         before_w, after_w = _words(old.get("guard_words", "")), _words(new.get("guard_words", ""))
         added_w, removed_w = sorted(set(after_w) - set(before_w)), sorted(set(before_w) - set(after_w))
+        def _word(value):
+            return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value))[:64]
         brief.append(f"附加屏蔽词 {len(after_w)} 条（新增 {len(added_w)}，移除 {len(removed_w)}）")
         if added_w:
-            brief.append("新增屏蔽词：" + "、".join(_shown('', w) for w in added_w))
+            brief.append("新增屏蔽词：" + "、".join(_word(w) for w in added_w))
         if removed_w:
-            brief.append("移除屏蔽词：" + "、".join(_shown('', w) for w in removed_w))
+            brief.append("移除屏蔽词：" + "、".join(_word(w) for w in removed_w))
     if old.get("guard_prompt") != new.get("guard_prompt"):
         brief.append(f"安全提示词模板已更新（{len(str(new.get('guard_prompt') or ''))} 字）")
+    if after - before:
+        brief.append("新增授权：" + ", ".join(sorted(after - before)))
+    if before - after:
+        brief.append("移除授权：" + ", ".join(sorted(before - after)))
     text = " · ".join(brief)
     info = f"{getpass.getuser()} · {new['account']} · {text}"
-    if after - before:
-        info += " · 新增：" + ", ".join(sorted(after - before))
-    if before - after:
-        info += " · 移除：" + ", ".join(sorted(before - after))
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:
         init(db)
         db.execute(

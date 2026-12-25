@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.9.0'
+VERSION = '2.10.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -537,6 +537,12 @@ def lock_open(folder=None, name="worker.lock"):
 def lock_close(f):
     try:
         f.seek(0)
+        f.truncate(0)
+        f.flush()
+    except OSError:
+        pass
+    try:
+        f.seek(0)
         if os.name == "nt":
             import msvcrt
 
@@ -549,6 +555,52 @@ def lock_close(f):
         pass
     finally:
         f.close()
+
+
+def lock_note(handle, **info):
+    """Record the running panel in a held lock file; the OS lock keeps byte 0."""
+    record_data = dict(version=VERSION, dir=str(Path(__file__).resolve().parent),
+                       pid=os.getpid(), started=time.strftime('%Y-%m-%d %H:%M:%S'))
+    record_data.update(info)
+    payload = json.dumps(record_data, ensure_ascii=False).encode('utf8')
+    handle.seek(0)
+    handle.truncate(0)
+    handle.write(b'\n')
+    handle.write(payload)
+    handle.flush()
+
+
+def lock_info(path):
+    """Read a lock note; empty, legacy or damaged content means unknown."""
+    try:
+        with Path(path).open('rb') as stream:
+            stream.seek(1)
+            info = json.loads(stream.read(8192).decode('utf8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    if not isinstance(info.get('version'), str) or not isinstance(info.get('dir'), str):
+        return None
+    return info
+
+
+def instance_notice(info):
+    """(title, body) for another running panel, using only versions and folders."""
+    version = info.get('version') if isinstance(info, dict) else ''
+    folder = info.get('dir') if isinstance(info, dict) else ''
+    other = version_key(version) if isinstance(version, str) else ()
+    if not other or not isinstance(folder, str) or not folder:
+        return ('飞笺已在运行',
+                '已有一个飞笺在运行，版本未知（可能是较旧的版本）。请先在托盘里退出它，再打开这一份。')
+    if other < version_key(VERSION):
+        return ('已有旧版本正在运行',
+                f'已有版本 {version} 正在运行：{folder}。请先退出旧版本，再打开这一份（{VERSION}）。')
+    if other == version_key(VERSION):
+        return ('飞笺已在运行',
+                f'版本 {version} 已在运行（{folder}）。请先在托盘里退出它，再重新打开。')
+    return ('已有更新的版本正在运行',
+            f'正在运行的是版本 {version}：{folder}。建议直接使用那一份，或者先退出它再打开这一份（{VERSION}）。')
 
 
 _worker_entry = __name__ == '__main__' and sys.argv[1:] == ['worker']
@@ -680,7 +732,10 @@ def worker(preflight=False):
                 def observe(area, text, level):
                     area = area if area in ('IMAP', 'SMTP', 'OpenCode') else '自检'
                     safe = diagnostic_summary(area, text, level)
-                    record(area, safe, level)
+                    # Steps come from CodePost's own check code; keep them
+                    # readable instead of replacing every step with 「记录」.
+                    # Failures still pass through the safe summary (no raw detail).
+                    record(area, audit.Detail(safe if level == 'ERROR' else text), level)
                     if level == 'ERROR':
                         errors.append(area + ' · ' + safe)
                     if level == 'INFO' and text.startswith('通过'):
@@ -1087,17 +1142,8 @@ def gui():
     root.report_callback_exception = callback_failure
 
     def observe_edit(widget, label):
-        # Record a field edit, never its value or individual keystrokes.
-        def changed(event):
-            if not getattr(widget,'editing',False):
-                widget.editing = True
-                record('面板', '编辑 · ' + label)
-        for event in ('<<Paste>>','<<Cut>>','<<Clear>>','<<Undo>>','<<Redo>>','<BackSpace>','<Delete>'):
-            widget.bind(event, changed, add='+')
-        widget.bind('<KeyPress>', lambda e: changed(e) if e.char and e.char.isprintable() else None, add='+')
-        widget.bind('<FocusOut>', lambda e: setattr(widget,'editing',False), add='+')
-        widget.bind('<<ComboboxSelected>>',lambda e:record('面板','选择 · '+label), add='+')
-    root.bind_all('<<Copy>>',lambda e:record('面板','复制所选内容'),add='+')
+        # Field edits and selections stay in the UI; they are not audit events.
+        return
     tray = Tray(icon)
     if tray.secondary:
         root.destroy()
@@ -1107,7 +1153,13 @@ def gui():
         profile_folder().mkdir(parents=True, exist_ok=True)
         desktop_lock = lock_open(profile_folder(), 'desktop.lock')
         if desktop_lock is None:
-            raise ValueError('请先关闭其他飞笺窗口')
+            title, body = instance_notice(lock_info(profile_folder() / 'desktop.lock'))
+            root.deiconify()
+            messagebox.showinfo(title, body, parent=root)
+            tray.close()
+            root.destroy()
+            return
+        lock_note(desktop_lock)
         if home is _initial_home:
             try:
                 home = startup_home()
@@ -1129,7 +1181,6 @@ def gui():
         tray.close()
         root.destroy()
         return
-    record('面板', '打开飞笺')
     face = 'Microsoft YaHei' if os.name=='nt' else 'PingFang SC'
     normal = (face,10 if os.name=='nt' else 11)
     small = (face,9 if os.name=='nt' else 10)
@@ -1547,8 +1598,6 @@ def gui():
         win.geometry(f'{width}x{height}+{max(0,x)}+{max(0,y)}')
         win.deiconify()
         win.focus_set()
-        record('面板','查看往期版本更新日志')
-        win.bind('<Destroy>',lambda e: record('面板','关闭往期版本更新日志') if e.widget is win else None)
     header_tools = ttk.Frame(header)
     header_tools.pack(side='right')
     for key,label,cmd in [('控制台','控制台','管理平台'),('安全中心','安全中心','安全中心'),('诊断中心','诊断中心','诊断中心')]:
@@ -1600,10 +1649,6 @@ def gui():
         for key,button in nav_buttons.items():
             button.configure(style='NavActive.TButton' if str(page_frames[key]) == current else 'Nav.TButton')
     def tab_change_nav(event=None):
-        if event is not None:
-            tab = event.widget
-            if tab.select():
-                record('面板','切换页签 · '+tab.tab(tab.select(),'text'))
         sync_nav()
     root.bind_all('<<NotebookTabChanged>>',tab_change_nav,add='+')
     bar = ttk.Frame(base)
@@ -1747,7 +1792,7 @@ def gui():
             autostart_state.set('仅当前 Windows 用户，无需管理员权限 · 默认关闭，勾选并保存后生效')
     auto_check = ttk.Checkbutton(auto_box, text='登录 Windows 后自动启动飞笺', variable=v['autostart'],
                                  onvalue='是', offvalue='否',
-                                 command=lambda: (record('面板','选择 · 开机自启动'), refresh_autostart_state()))
+                                 command=refresh_autostart_state)
     auto_check.pack(anchor='w')
     ttk.Label(auto_box, text='默认不勾选。勾选并保存后生效；登录后最小化到托盘，并开始后台收发。', foreground=MUTED, font=small).pack(anchor='w', padx=24, pady=(4,0))
     ttk.Label(auto_box, textvariable=autostart_state, foreground='#526d82', wraplength=620, justify='left').pack(anchor='w', padx=24, pady=(3,0))
@@ -1780,13 +1825,15 @@ def gui():
         if action == 'skip':
             return
         if action == 'fix':
+            old_entry = autostart_value() or '未设置'
             try:
                 set_autostart(True)
             except (OSError, ImportError, ValueError):
                 record('面板', '开机自启动未能自动更新 · 请核对当前用户权限', 'WARN')
                 return
             refresh_autostart_state()
-            record('面板', '开机自启动已修正为当前版本')
+            record('面板', audit.Detail(
+                f'开机自启动已修正为当前版本 · 入口「{old_entry}」→「{own.parent}」'))
             msg.set('已把开机自启动修正为当前版本。')
             return
         if confirm_autostart_copy(root, older=info['older'], newer=info['newer'], other_version=info['other'],
@@ -1798,7 +1845,9 @@ def gui():
                 return
             remember_autostart_keep('')
             refresh_autostart_state()
-            record('面板', '开机自启动已改为当前版本')
+            previous_dir = info['dir']
+            record('面板', audit.Detail(
+                f'开机自启动已改为当前版本 · 入口「{previous_dir}」→「{own.parent}」'))
             msg.set('开机自启动已改为当前版本。')
         else:
             if info['newer']:
@@ -2119,11 +2168,16 @@ def gui():
             now = time.monotonic()
             step_number += 1
             if level != 'INFO' or now < detail_until:
-                safe_text = diagnostic_summary(area, text, level)
+                if level == 'INFO' and area in ('IMAP', 'SMTP', 'OpenCode', '回环', '设置', '全链路'):
+                    # Controlled step names and results (no addresses or mail bodies).
+                    safe_text, marked = text, True
+                else:
+                    safe_text, marked = diagnostic_summary(area, text, level), False
                 if now < detail_until:
                     safe_text += (f' · 步骤 {step_number} · 间隔 {round((now-previous)*1000)} ms'
                                   f' · 累计 {round((now-started)*1000)} ms · 目标数 {len(targets)}')
-                record(area, f'诊断 #{job_id} · {mode} · {safe_text}', level)
+                detail_text = f'诊断 #{job_id} · {mode} · {safe_text}'
+                record(area, audit.Detail(detail_text) if marked else detail_text, level)
             previous = now
             if level == 'ERROR':
                 errors.append(area + '：' + text)
@@ -2812,14 +2866,23 @@ def gui():
         failure = ""
         sync()
 
+    def open_console_request():
+        if private or closing_app:
+            record('设置', '打开控制台 · 隐私模式或正在退出，未打开')
+            return
+        record('设置', '打开控制台')
+        console_button.state(['disabled'])
+        msg.set('正在打开本机控制台…')
+        console_requests.put('open')
+
     def action(cmd):
         if not notice_accepted and not starting_auto:
             show_notice()
             return
         if storage_action:
             return
-        if cmd != '保存':
-            record('面板','执行 · '+cmd)
+        if cmd != '保存' and cmd in ('启动', '停止', '历史', '管理平台', '安全中心', '诊断中心'):
+            record('面板', '执行 · ' + cmd)
         if private or closing_app:
             return
         try:
@@ -2830,10 +2893,7 @@ def gui():
                 open_security()
                 return
             if cmd == '管理平台':
-                record('设置','打开控制台')
-                console_button.state(['disabled'])
-                msg.set('正在打开本机控制台…')
-                console_requests.put('open')
+                open_console_request()
                 return
             if cmd == "停止":
                 record("后台", "请求停止")
@@ -2973,7 +3033,6 @@ def gui():
         notice_window = safety_notice(root, accept, leave)
 
     def restore(reading=True):
-        if not closing_app: record('面板','恢复窗口')
         root.deiconify()
         root.lift()
         root.focus_force()
@@ -3025,6 +3084,7 @@ def gui():
     root.protocol('WM_DELETE_WINDOW',hide)
     menu = tk.Menu(root,tearoff=False,font=normal)
     menu.add_command(label='打开 CodePost 飞笺',command=restore)
+    menu.add_command(label='打开控制台',command=open_console_request)
     menu.add_separator()
     menu.add_command(label='退出（停止后台）',command=request_exit)
     def events():
@@ -3033,7 +3093,6 @@ def gui():
             if command == 'show':
                 restore()
             elif command == 'menu':
-                record('面板','打开托盘菜单')
                 x,y = root.winfo_pointerxy()
                 menu.tk_popup(x,y)
         root.after(150,events)
@@ -3061,7 +3120,6 @@ def gui():
     def switch_logs(event):
         nonlocal log_kind, last_log
         log_kind = 'system' if log_selector.current() else 'task'
-        record('面板','切换至' + log_selector.get())
         last_log = None
         update_log()
 
@@ -3069,7 +3127,6 @@ def gui():
 
     def clear_log():
         nonlocal last_log
-        record('面板','运行日志清屏 · 保留历史')
         last_log = cleared[log_kind] = log_text(home, log_kind)
         history.configure(state='normal')
         history.delete('1.0', 'end')
