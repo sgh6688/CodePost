@@ -98,7 +98,7 @@ class CopyDialog(unittest.TestCase):
                 self.assertIn('D:\\old', text)
                 self.assertIn('这次打开的是：版本 ' + desk.VERSION, text)
                 if newer:
-                    self.assertIn('请关闭这个窗口，', text)
+                    self.assertIn('建议关闭窗口和当前程序，', text)
                     self.assertIn('双击 CodePost.pyw 重新打开。', text)
                 for term in ('注册表', 'HKCU', 'Run', '键值', 'autostart'):
                     self.assertNotIn(term, text)

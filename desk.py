@@ -1013,7 +1013,7 @@ def confirm_autostart_copy(root, *, older, newer=False, other_version, other_dir
     ttk.Label(frame, text=heading, font=('', 15, 'bold')).pack(anchor='w')
     other = f'版本 {other_version}' if other_version else '另一份飞笺'
     if newer:
-        tail = (f'这次打开的是旧版本 {own_version}。请关闭这个窗口，'
+        tail = (f'这次打开的是旧版本 {own_version}，建议关闭窗口和当前程序，'
                 f'然后到上面的 {other_version} 目录里双击 CodePost.pyw 重新打开。')
     elif older:
         tail = f'要把开机自启动改为打开当前这一份（{own_version}）吗？'
