@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.8.4'
+VERSION = '2.9.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -109,6 +109,77 @@ def set_autostart(enabled, *, platform=None, registry=None):
             raise
     return False
 
+
+def autostart_value(*, platform=None, registry=None):
+    """登录启动项里保存的命令；不存在、不可读或非 Windows 时返回空串。"""
+    if (os.name if platform is None else platform) != 'nt':
+        return ''
+    reg = registry or __import__('winreg')
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _ = reg.QueryValueEx(key, AUTOSTART_VALUE)
+    except OSError:
+        return ''
+    return value if isinstance(value, str) else ''
+
+
+def autostart_target(command):
+    """从启动命令里取程序入口（*.pyw）路径；无法识别时返回空串。"""
+    if not isinstance(command, str) or not command.strip():
+        return ''
+    import shlex
+    try:
+        parts = shlex.split(command, posix=False)
+    except ValueError:
+        return ''
+    for part in parts[1:]:
+        item = part.strip('"')
+        if item.lower().endswith('.pyw'):
+            return item
+    return ''
+
+
+def launcher_version(launcher):
+    """读取另一份程序入口旁 desk.py 的 VERSION；读不到返回空串。"""
+    try:
+        with open(Path(launcher).with_name('desk.py'), encoding='utf8', errors='replace') as handle:
+            head = handle.read(4096)
+    except OSError:
+        return ''
+    found = re.search(r"^VERSION\s*=\s*['\"]([0-9][0-9.]*)['\"]", head, re.M)
+    return found.group(1) if found else ''
+
+
+def version_key(text):
+    """把 x.y.z 转成可比较的元组；无法识别时返回空元组。"""
+    parts = str(text).split('.')
+    return tuple(int(x) for x in parts if x.isdigit()) if all(x.isdigit() for x in parts) else ()
+
+
+def autostart_platform():
+    return os.name == 'nt'
+
+
+def autostart_action(state_value, command, keep, own_launcher):
+    """按启动项现状决定动作：('skip', '')、('fix', '') 或 ('ask', 信息)。"""
+    if state_value in ('active', 'error'):
+        return ('skip', '')
+    own = Path(own_launcher).resolve()
+    target = autostart_target(command)
+    if not target or not Path(target).is_file():
+        return ('fix', '')
+    target_path = Path(target).resolve()
+    if target_path == own:
+        return ('skip', '')
+    pair = f'{target_path}|{own}'
+    if keep == pair:
+        return ('skip', '')
+    other = launcher_version(target)
+    other_key = version_key(other)
+    older = not other_key or other_key < version_key(VERSION)
+    return ('ask', {'dir': str(target_path.parent), 'other': other, 'older': older, 'pair': pair})
+
+
 def profile_folder():
     override = os.environ.get("CODEPOST_PROFILE_DIR")
     if override:
@@ -195,7 +266,7 @@ def record(area, text, level="INFO"):
             pass
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice autostart data_dir".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice autostart data_dir autostart_keep".split()
 
 
 NOTICE_MODES = ('关闭', '5分钟', '5和30分钟')
@@ -222,6 +293,7 @@ def load(path):
     c.setdefault('timeout_minutes','60')
     c.setdefault('progress_notice','关闭')
     c.setdefault('autostart','否')
+    c.setdefault('autostart_keep','')
     c.setdefault("poll_seconds",30)
     c.setdefault("mail_limit_mb",20)
     c.setdefault("guard_words","")
@@ -920,6 +992,62 @@ def confirm_authorization_change(root, added, removed, private):
     return accepted
 
 
+def confirm_autostart_copy(root, *, older, other_version, other_dir, own_version, own_dir):
+    """询问是否把开机自启动改到当前副本；返回 True 表示改到当前版本。"""
+    import tkinter as tk
+    from tkinter import ttk
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.transient(root)
+    win.title('开机自启动')
+    frame = ttk.Frame(win, padding=20)
+    frame.pack(fill='both', expand=True)
+    ttk.Label(frame, text='开机自启动指向旧版本' if older else '这次打开的可能是旧版本',
+              font=('', 15, 'bold')).pack(anchor='w')
+    other = f'版本 {other_version}' if other_version else '另一份飞笺'
+    lines = [
+        f'登录后会打开{other}：',
+        other_dir,
+        '',
+        f'当前打开的是版本 {own_version}：',
+        own_dir,
+        '',
+        '要把开机自启动改为当前版本吗？' if older else '如要改用当前版本，可点「改到当前版本」。',
+    ]
+    ttk.Label(frame, text='\n'.join(lines), wraplength=520, justify='left').pack(anchor='w', pady=(12, 16))
+    result = False
+    previous = root.grab_current()
+    def dismiss(value=False):
+        nonlocal result
+        result = value
+        win.grab_release()
+        win.destroy()
+        if previous and previous.winfo_exists():
+            previous.grab_set()
+    foot = ttk.Frame(frame)
+    foot.pack(fill='x')
+    if older:
+        ttk.Button(foot, text='改到当前版本', command=lambda: dismiss(True)).pack(side='right')
+        ttk.Button(foot, text='保持原样', command=dismiss).pack(side='right', padx=(0, 8))
+    else:
+        ttk.Button(foot, text='知道了', command=dismiss).pack(side='right')
+        ttk.Button(foot, text='改到当前版本', command=lambda: dismiss(True)).pack(side='right', padx=(0, 8))
+    win.protocol('WM_DELETE_WINDOW', dismiss)
+    win.bind('<Escape>', lambda e: dismiss())
+    win.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+    x = max(0, root.winfo_rootx() + (root.winfo_width() - width)//2)
+    y = max(0, root.winfo_rooty() + (root.winfo_height() - height)//2)
+    win.geometry(f'{width}x{height}+{min(x, max(0, sw-width-12))}+{min(y, max(0, sh-height-65))}')
+    win.deiconify()
+    win.wait_visibility()
+    win.grab_set()
+    win.focus_set()
+    root.wait_window(win)
+    return result
+
+
 def gui():
     global home
     import tkinter as tk
@@ -1133,6 +1261,7 @@ def gui():
     notice_accepted = False
     notice_window = None
     starting_auto = False
+    auto_launch = sys.argv[1:] == ['--autostart']
     child = None
     root.resizable(True, True)
     base = ttk.Frame(root, padding=12)
@@ -1611,6 +1740,55 @@ def gui():
     else:
         inputs.append((auto_check, 'normal'))
     refresh_autostart_state()
+
+    def remember_autostart_keep(value):
+        defaults['autostart_keep'] = value
+        if not cfg.exists():
+            return
+        c = dict(defaults, autostart_keep=value)
+        try:
+            save(cfg, c)
+            save_profile(c)
+        except (OSError, ValueError):
+            record('面板', '未记录开机自启动选择', 'WARN')
+
+    def autostart_review():
+        """手动打开时核对登录启动项：失效就直接修正，指向副本则询问。"""
+        if not autostart_platform() or auto_launch or closing_app:
+            return
+        if defaults.get('autostart') != '是':
+            return
+        own = Path(__file__).resolve().with_name('CodePost.pyw')
+        action, info = autostart_action(autostart_info()[0], autostart_value(),
+                                        defaults.get('autostart_keep', ''), own)
+        if action == 'skip':
+            return
+        if action == 'fix':
+            try:
+                set_autostart(True)
+            except (OSError, ImportError, ValueError):
+                record('面板', '开机自启动未能自动更新 · 请核对当前用户权限', 'WARN')
+                return
+            refresh_autostart_state()
+            record('面板', '开机自启动已修正为当前版本')
+            msg.set('已把开机自启动修正为当前版本。')
+            return
+        if confirm_autostart_copy(root, older=info['older'], other_version=info['other'],
+                                  other_dir=info['dir'], own_version=VERSION, own_dir=str(own.parent)):
+            try:
+                set_autostart(True)
+            except (OSError, ImportError, ValueError):
+                record('面板', '开机自启动未能更新 · 请核对当前用户权限', 'WARN')
+                return
+            remember_autostart_keep('')
+            refresh_autostart_state()
+            record('面板', '开机自启动已改为当前版本')
+            msg.set('开机自启动已改为当前版本。')
+        else:
+            if defaults.get('autostart_keep') != info['pair']:
+                remember_autostart_keep(info['pair'])
+            record('面板', '保留原来的开机自启动')
+
     notice_box = ttk.LabelFrame(general, text='提醒', padding=(12,8))
     notice_box.pack(fill='x')
     field(notice_box, 0, 0, 'progress_notice', '进度提醒')
@@ -1834,6 +2012,7 @@ def gui():
 
     def form():
         c = {k: x.get().strip() for k, x in v.items() if k in fields}
+        c['autostart_keep'] = defaults.get('autostart_keep', '')
         if 'data_dir' in defaults or home == profile_folder() / 'data':
             c['data_dir'] = str(home)
         c['opencode_path'] = c.get('opencode_path','').strip(chr(34))
@@ -2768,6 +2947,7 @@ def gui():
             notice_accepted = True
             notice_window = None
             record('面板', '已阅读安全使用须知')
+            root.after(150, autostart_review)
         def leave():
             accept()
             request_exit()  # Explicit exit retains normal stop-background semantics.
@@ -3056,7 +3236,6 @@ def gui():
     sync_nav()
     refresh()
     bind_window_icon(root,icon)
-    auto_launch = sys.argv[1:] == ['--autostart']
     def autostart_session():
         nonlocal starting_auto
         record('面板','登录后自动启动')
