@@ -69,7 +69,7 @@ class EntryModel(unittest.TestCase):
         self.assertEqual(desk.autostart_action('stale', self.command(self.own), '', self.own)[0], 'skip')
         action, info = desk.autostart_action('stale', command, '', self.own)
         self.assertEqual((action, info['older'], info['newer'], info['other'], info['dir']),
-                         ('ask', True, False, '2.8.0', str(self.old.parent)))
+                         ('ask', True, False, '2.8.0', str(self.old.parent.resolve())))
         newer = make_copy(self.tmp / 'newer', '9.9.9')
         action, info = desk.autostart_action('stale', self.command(newer), '', self.own)
         self.assertEqual((action, info['older'], info['newer']), ('ask', False, True))
@@ -171,7 +171,7 @@ class ManualLaunchReview(unittest.TestCase):
                 dialog.assert_called_once()
                 self.assertTrue(dialog.call_args.kwargs['older'])
                 self.assertEqual(dialog.call_args.kwargs['other_version'], '2.8.0')
-                self.assertEqual(dialog.call_args.kwargs['other_dir'], str(old.parent))
+                self.assertEqual(dialog.call_args.kwargs['other_dir'], str(old.parent.resolve()))
                 registry.assert_called_once_with(True)
             self.assertIn('开机自启动已改为当前版本', desk.log_text(folder, 'system'))
         self.run_gui(inspect, command=self.command(old))
