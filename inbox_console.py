@@ -227,7 +227,7 @@ class Console:
             return {'error': '补口令提示已响应或记录不完整，请核对最新流水。'}
         c = desk.load(self.folder / 'settings.json')
         post.validate(c)
-        if (row['account'] != c['account'] or row['owner'] not in c['allow'] or
+        if (row['account'] != c['account'] or row['owner'] != c['account'] or
                 c['key'] not in (row['subject'] or '')):
             return {'error': '当前账号、发件人授权或主题标记不匹配，未重投。'}
         if state == '已有答复' and row['sid'] and row['parent']:
@@ -341,9 +341,6 @@ class Console:
             return refuse('原引用涉及待补口令会话，不能从控制台重排。')
         if post.guard.check(q, post.guard_words(c)):
             return refuse('原信命中安全拦截规则，不能重新排队。')
-        if (row['owner'],) == (c['account'],) and not db.execute(
-                'SELECT 1 FROM jobs WHERE account=? AND rid=?', (c['account'], parent)).fetchone():
-            return refuse('单邮箱防回环检查未通过，未重新排队。')
         goal = None
         if anchor is not None:
             goal = db.execute('''SELECT rowid,rid,sid FROM jobs WHERE rowid=? AND account=?

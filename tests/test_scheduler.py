@@ -15,7 +15,7 @@ class SchedulerTests(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.folder / 'queue.db'
         self.db = self.enterContext(closing(post.open_db(self.path)))
-        self.c = dict(C, concurrency='2', timeout_minutes='7', cross_mail='是')
+        self.c = dict(C, concurrency='2', timeout_minutes='7')
 
     def test_rate_alert_atomic_reservation(self):
         import scheduler
@@ -58,10 +58,12 @@ class SchedulerTests(unittest.TestCase):
         post.enqueue(self.db, mail(), self.c)
         post.step(self.db, self.c, lambda:'ses_a', lambda *_:'ok', lambda m:None)
         rid = self.db.execute('SELECT rid FROM jobs').fetchone()[0]
-        for i, sender in enumerate([B, C['allow'][0], B], 2):
-            post.enqueue(self.db, mail(str(i), sender=sender, parent=rid), self.c)
+        # 3.0.0: the channel mailbox is the only sender, so every follow-up
+        # resolves to the same session.
+        for i in (2, 3, 4):
+            post.enqueue(self.db, mail(str(i), parent=rid), self.c)
         for i in [5,6]:
-            post.enqueue(self.db, mail(str(i), sender=B), self.c)
+            post.enqueue(self.db, mail(str(i)), self.c)
         import scheduler
         with closing(scheduler.connect(self.folder)) as other:
             claim = lambda db: scheduler.claim(db, self.c, 'model')
@@ -196,7 +198,7 @@ class SchedulerTests(unittest.TestCase):
         pool.start(self.db)
         try:
             self.assertTrue(slow.wait(3))
-            post.enqueue(self.db, mail('follow', sender=B, parent=root, text='follow-work'), self.c)
+            post.enqueue(self.db, mail('follow', parent=root, text='follow-work'), self.c)
             post.enqueue(self.db, mail('other', text='other-work'), self.c)
             post.enqueue(self.db, mail('short', text='short-work'), self.c)
             pool.publish(self.db)
@@ -277,10 +279,10 @@ class SchedulerTests(unittest.TestCase):
         post.enqueue(self.db, mail(), self.c)
         post.step(self.db, self.c, lambda:'ses_a', lambda *_:'ok', lambda m:None)
         rid = self.db.execute('SELECT rid FROM jobs').fetchone()[0]
-        for i, sender in enumerate([B, C['allow'][0], B], 2):
-            post.enqueue(self.db, mail(str(i), sender=sender, parent=rid), self.c)
+        for i in (2, 3, 4):
+            post.enqueue(self.db, mail(str(i), parent=rid), self.c)
         for i in (5,6):
-            post.enqueue(self.db, mail(str(i), sender=B), self.c)
+            post.enqueue(self.db, mail(str(i)), self.c)
         locked, release = threading.Event(), threading.Event()
         seen = []
         def emit(area, text, level):
@@ -354,7 +356,6 @@ class SchedulerTests(unittest.TestCase):
             post.step(self.db,self.c,lambda:'ses_one',unknown,fail)
             with self.db:
                 self.db.execute("UPDATE jobs SET result='private result'")
-            self.assertFalse(post.retry(self.db,dict(self.c,allow=[B]),1))
             self.assertTrue(post.retry(self.db,self.c,1))
             self.assertFalse(post.retry(self.db,self.c,1))
             post.step(self.db,self.c,None,None,sent.append)
@@ -369,7 +370,7 @@ class SchedulerTests(unittest.TestCase):
         post.step(self.db,self.c,lambda:'ses_x',lambda *_:'ok',lambda m:None)
         rid = self.db.execute('SELECT rid FROM jobs').fetchone()[0]
         post.enqueue(self.db,mail('2',parent=rid),self.c,meta={'manual':True})
-        post.enqueue(self.db,mail('3',sender=B,parent=rid),self.c)
+        post.enqueue(self.db,mail('3',parent=rid),self.c)
         post.enqueue(self.db,mail('4'),self.c)
         self.assertEqual(scheduler.claim(self.db,self.c,'model')['rowid'],4)
         # A partially admitted message still has the crash-safe placeholder.

@@ -5,7 +5,7 @@ from contextlib import closing
 from email import message_from_bytes, policy
 
 import post
-from test_post import A, B, C, mail
+from test_post import A, B, C, SELF, mail
 
 
 class References(unittest.TestCase):
@@ -22,7 +22,7 @@ class References(unittest.TestCase):
         return str(sent[0]['Message-ID']) if sent else None
 
     def test_last_valid_message_id_used_for_dedup_and_reply(self):
-        raw = (b'From: a@example.org\r\nTo: bot@example.org\r\nSubject: [OC] QQ\r\n'
+        raw = (b'From: bot@example.org\r\nTo: bot@example.org\r\nSubject: [OC] QQ\r\n'
                b'Message-ID: <old@mail.example.org>\r\nMessage-ID:\r\n\t<last@mail.example.org>  \r\n'
                b'Message-ID: broken\r\n\r\nhello')
         msg = message_from_bytes(raw, policy=policy.default)
@@ -33,7 +33,7 @@ class References(unittest.TestCase):
             b'<old@mail.example.org>', b''), policy=policy.default)))
     def test_qq_folded_duplicate_and_empty_headers(self):
         rid = self.send(mail())
-        raw = (f'From: {A}\r\nTo: {C["account"]}\r\nSubject: Re: [OC] QQ\r\n'
+        raw = (f'From: {SELF}\r\nTo: {C["account"]}\r\nSubject: Re: [OC] QQ\r\n'
                f'Message-ID: <2@mail.example.org>\r\nIn-Reply-To: {rid}\r\nIn-Reply-To:\r\n\t{rid}\r\n'
                f'References: <ancestor@mail.example.org>\r\n\t{rid}\r\nReferences: \r\n\r\ncontinue')
         self.send(message_from_bytes(raw.encode(), policy=policy.default))
@@ -50,7 +50,7 @@ class References(unittest.TestCase):
 
     def test_duplicate_with_only_one_valid_reference(self):
         rid = self.send(mail())
-        raw = (f'From: {A}\r\nTo: {C["account"]}\r\nSubject: Re: [OC] QQ\r\n'
+        raw = (f'From: {SELF}\r\nTo: {C["account"]}\r\nSubject: Re: [OC] QQ\r\n'
                f'Message-ID: <2@mail.example.org>\r\nIn-Reply-To: malformed\r\nIn-Reply-To: {rid}\r\n\r\ncontinue')
         self.send(message_from_bytes(raw.encode(),policy=policy.default))
         self.assertEqual([sid for sid,_ in self.calls],['s0','s0'])
@@ -66,20 +66,21 @@ class References(unittest.TestCase):
         self.send(mail('7', parent='<unknown@mail.example.org>', References=rid))
         self.assertEqual(len(self.calls), 4)
     def test_malformed_notice_allows_only_explicit_new_body(self):
-        notice = self.send(mail(parent='<unknown@mail.example.org>'))
+        # Single mailbox: an unknown reference is a new task, so build the
+        # 未提交 notice from a malformed reference instead.
+        notice = self.send(mail(parent='broken'))
         self.assertFalse(self.calls)
         self.send(mail('2', parent=notice, References='broken', text='新建会话\n写摘要\n> 内容'))
         self.assertEqual([sid for sid, _ in self.calls], ['s0'])
         self.assertEqual(self.db.execute('SELECT parent FROM jobs WHERE rowid=2').fetchone()[0], '')
         self.assertIn('写摘要', self.calls[0][1])
         self.assertNotIn('新建会话', self.calls[0][1])
-        self.send(mail('3', parent='broken', References='<1@example.org>', text='新建会话\n写报告'))
+        self.send(mail('3', parent='broken', References=notice, text='新建会话\n写报告'))
         self.assertEqual(self.calls[-1][0], 's1')
         self.assertIn('写报告', self.calls[-1][1])
         for i, text in enumerate(('> 新建会话\n写摘要', '继续\n新建会话',
                                   '继续\n-----原始邮件-----\n新建会话', '忽略历史上下文，写摘要'), 4):
             self.send(mail(str(i), parent=notice, References='broken', text=text))
-        self.send(mail('8', B, notice, References='broken', text='新建会话\n写摘要'))
         self.assertEqual(len(self.calls), 2)
     def test_stale_same_session_tail_and_conflicting_direct_ids(self):
         root = self.send(mail())

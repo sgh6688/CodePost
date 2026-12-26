@@ -91,6 +91,9 @@ class Manual(unittest.TestCase):
         self.assertNotIn('not-visible', body)
 
     def test_conflicting_password_reply(self):
+        # 3.0.0 single mailbox: a self-mail whose conflicting references cannot
+        # be resolved to a unique outgoing id is not offered as a candidate,
+        # so its bare key never reaches the console or the queue.
         self.mailbox()
         rid, other = '<prompt@example.org>', '<other@example.org>'
         with self.db as db:
@@ -101,17 +104,12 @@ class Manual(unittest.TestCase):
         for n, (parent, tail) in enumerate(((rid, other), (other, rid)), 1):
             self.messages[n] = mail(str(n), parent=parent, References=tail, text='bare-never-show')
         items = self.api('scan', {'preview': True, 'searchable': True})['items']
-        self.assertEqual(len(items), 2)
-        self.assertNotIn('bare-never-show', str(items))
-        for item in items:
-            with self.subTest(uid=item['uid']):
-                self.assertIn('已隐藏', item['summary'])
-                self.assertIn('已隐藏', self.api('preview', {'ticket':item['ticket']})['body'])
+        self.assertEqual(items, [])
         for n in (1,2):
-            post.enqueue(db, self.messages[n], C)
-        self.assertNotIn('bare-never-show', '\n'.join(db.iterdump()))
-        self.assertEqual(tuple(db.execute('SELECT waiting,consumed FROM envelopes').fetchone()), (1,0))
-        self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
+            post.enqueue(self.db, self.messages[n], C)
+        self.assertNotIn('bare-never-show', '\n'.join(self.db.iterdump()))
+        self.assertEqual(tuple(self.db.execute('SELECT waiting,consumed FROM envelopes').fetchone()), (1,0))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
 
     def test_preview_password_reply(self):
         self.mailbox()
@@ -150,8 +148,10 @@ class Manual(unittest.TestCase):
         self.assertEqual(first['sent'], '2026-04-11T03:46:02+00:00')
         self.assertIsNone(second['sent'])
         self.assertEqual(self.reads, [2, 1])
-        # A matching ticket must not override a later authorization change.
-        (self.home / 'settings.json').write_text(json.dumps(dict(C, allow=C['allow'][1:])), encoding='utf8')
+        # A matching ticket must not override a later configuration change:
+        # the subject marker changed, so the ticketed mail no longer passes
+        # admission and nothing is accepted.
+        (self.home / 'settings.json').write_text(json.dumps(dict(C, key='[另]')), encoding='utf8')
         self.assertEqual(self.api('enqueue', {'selected': [first['ticket']]})['accepted'], 0)
         for table in ('jobs', 'cursor', 'intake'):
             self.assertFalse(self.db.execute('SELECT * FROM ' + table).fetchall())

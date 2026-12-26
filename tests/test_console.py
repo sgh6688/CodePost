@@ -32,7 +32,7 @@ class Console(unittest.TestCase):
         from unittest.mock import patch
         from playwright.sync_api import sync_playwright, expect
         settings = dict(account='bot@example.org', guard_words='词例', guard_prompt='自定义模板<svg>',
-                        cross_mail='是', encrypt_reply='仅附件',rate_limit_pm=17, password='never-include')
+                        encrypt_reply='仅附件',rate_limit_pm=17, password='never-include')
         path=self.home/'settings.json'
         path.write_text(json.dumps(settings),encoding='utf8')
         with patch('sealed.default_key',return_value='local-only-key'), audit.KeyViewer(self.home) as viewer, sync_playwright() as pw:
@@ -51,7 +51,7 @@ class Console(unittest.TestCase):
                 self.assertEqual(response.status,403)
             page.click('#t-security')
             view=page.locator('#securityView')
-            for text in ['S5','词例','自定义模板<svg>','17 封','仅附件加密','跨邮箱续接','开启']:
+            for text in ['S5','词例','自定义模板<svg>','17 封','仅附件加密','追问方式']:
                 expect(view).to_contain_text(text)
             expect(view.locator('input,textarea,select,svg')).to_have_count(0)
             self.assertNotIn('never-include',page.content())

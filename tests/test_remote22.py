@@ -21,15 +21,17 @@ class Remote(unittest.TestCase):
         self.db = self.enterContext(closing(post.open_db(self.home / 'queue.db')))
         self.sent = []
 
-    def submit(self, mid, text, sender=A, cfg=C, **headers):
+    def submit(self, mid, text, sender=C['account'], cfg=C, **headers):
         post.enqueue(self.db, mail(mid, sender, text=text, **headers), cfg, send_notice=self.sent.append)
 
     def test_queries(self):
+        # 3.0.0: only the channel mailbox owns tasks, so queries list every
+        # task of this mailbox and never another channel's rows.
         self.submit('a', '业务秘密')
-        self.submit('b', 'other', B)
+        self.submit('b', 'other')
         with self.db:
             self.db.execute("UPDATE jobs SET account='elsewhere' WHERE rowid=2")
-        self.submit('c', 'other', B)
+        self.submit('c', 'other')
         self.submit('d', 'other')
         with self.db:
             self.db.execute("UPDATE jobs SET account='elsewhere' WHERE rowid=4")
@@ -39,8 +41,10 @@ class Remote(unittest.TestCase):
         answers = [m.get_content() for m in self.sent]
         for answer in answers[:3]:
             self.assertIn('#1', answer)
-            self.assertNotRegex(answer, '业务秘密|other|#2|#3|#4|@|文档')
-        self.assertEqual(len(set(answers[3:])), 1)
+            self.assertNotRegex(answer, '业务秘密|other|#2|#4|@|文档')
+        self.assertIn('#3', answers[0])
+        self.assertIn('未找到可查询的任务', answers[4])
+        self.assertEqual(answers[4], answers[5])
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 4)
         self.assertTrue(all(m['Auto-Submitted'] == 'auto-replied' for m in self.sent))
 
@@ -59,29 +63,32 @@ class Remote(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
 
     def test_query_reference_access(self):
+        # A read-only query still needs a usable reference; a broken or
+        # self-referential original is ignored without a reply.
         self.submit('seed', '业务秘密')
         post.step(self.db, C, lambda: 'sid', lambda *_: 'answer', self.sent.append)
         rid = self.sent.pop()['Message-ID']
         unknown = '<missing@example.org>'
-        cross = dict(C, cross_mail='是')
-        for mid, sender, cfg, headers in (
-            ('conflict', A, C, {'parent': rid + ' ' + unknown}),
-            ('foreign', B, C, {'parent': rid}),
-            ('missing', B, C, {'parent': unknown}),
-            ('original', B, cross, {'parent': '<seed@example.org>'}),
-            ('forward', B, cross, {'parent': rid, 'subject': 'Fwd: [OC]'}),
+        for mid, headers in (
+            ('conflict', {'parent': rid + ' ' + unknown}),
+            ('malformed', {'parent': 'broken'}),
         ):
             with self.subTest(mid=mid):
-                self.submit(mid, '飞笺 最近', sender, cfg, **headers)
+                self.submit(mid, '飞笺 最近', **headers)
                 row = self.db.execute('SELECT disposition,job,reply FROM intake ORDER BY id DESC').fetchone()
-                self.assertEqual(tuple(row), ('已忽略', None, None))
+                self.assertEqual(tuple(row)[1:], (None, None))
+                self.assertNotEqual(row['disposition'], '已建任务')
         self.assertFalse(self.sent)
+        # Replying to one's own original mail is refused by the single-mailbox
+        # anti-loop rule with a fixed notice, never as a query.
+        self.submit('original', '飞笺 最近', parent='<seed@example.org>')
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn('#1', self.sent[0].get_content())
+        self.sent.clear()
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 1)
         self.submit('own', '飞笺 状态 1', parent=rid)
-        self.submit('allowed', '飞笺 状态 1', B, cross, parent=rid)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertIn('#1', self.sent[0].get_content())
-        self.assertIn('未找到可查询的任务', self.sent[1].get_content())
 
     def test_query_example_in_password_reply_is_not_a_query(self):
         self.submit('seed', '原任务')

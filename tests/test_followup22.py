@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 
 import post
-from test_post import A, B, C, mail
+from test_post import A, B, C, SELF, mail
 
 
 class FollowupTests(unittest.TestCase):
@@ -13,11 +13,15 @@ class FollowupTests(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.folder / 'queue.db'
         self.db = self.enterContext(closing(post.open_db(self.path)))
-        self.c = dict(C, concurrency='2', timeout_minutes='7', cross_mail='是')
+        self.c = dict(C, concurrency='2', timeout_minutes='7')
 
     def connect(self):
         import scheduler
         return self.enterContext(closing(scheduler.connect(self.folder)))
+
+    @staticmethod
+    def rid(db, n=1):
+        return db.execute('SELECT rid FROM jobs WHERE rowid=?', (n,)).fetchone()[0]
 
     def test_processing_predecessor_waits_without_model_slot(self):
         import scheduler
@@ -45,7 +49,7 @@ class FollowupTests(unittest.TestCase):
         thread = threading.Thread(target=answer)
         thread.start()
         self.assertTrue(entered.wait(5), errors)
-        post.enqueue(self.db, mail('2', parent='<1@example.org>', text=' follow up'), self.c)
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1), text=' follow up'), self.c)
         self.assertIsNone(scheduler.claim(self.db, self.c, 'model'))
         info = scheduler.status(self.folder, self.c)
         self.assertEqual((info['running'], info['queued']), (1, 1))
@@ -87,7 +91,7 @@ class FollowupTests(unittest.TestCase):
         post.enqueue(self.db, mail('1'), self.c)
         with self.db:
             self.db.execute("INSERT INTO claims(job,phase) VALUES(1,'intake')")
-        post.enqueue(self.db, mail('2', parent='<1@example.org>', text=' B'), self.c)
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1), text=' B'), self.c)
         self.assertIsNone(scheduler.claim(self.db, self.c, 'model'))
         info = scheduler.status(self.folder, self.c)
         self.assertEqual((info['running'], info['queued']), (0, 2))
@@ -95,7 +99,7 @@ class FollowupTests(unittest.TestCase):
         self.assertIn('收件检查中', info['items'][1]['reason'])
         scheduler.release(self.db, 1)
         # A, then B, then C replying to B's original message.
-        post.enqueue(self.db, mail('3', parent='<2@example.org>', text=' C'), self.c)
+        post.enqueue(self.db, mail('3', parent=self.rid(self.db, 2), text=' C'), self.c)
         calls = []
         create = lambda: 'ses_a'
         ask = lambda sid, text: (calls.append((sid, text)), 'answer')[1]
@@ -116,8 +120,8 @@ class FollowupTests(unittest.TestCase):
         import scheduler
         post.enqueue(self.db, mail('1'), self.c)
         post.step(self.db, self.c, lambda: 'ses_a', lambda *_: 'ok', lambda m: None)
-        post.enqueue(self.db, mail('2', parent='<1@example.org>', text=' B'), self.c)
-        post.enqueue(self.db, mail('3', parent='<1@example.org>', text=' C'), self.c)
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1), text=' B'), self.c)
+        post.enqueue(self.db, mail('3', parent=self.rid(self.db, 1), text=' C'), self.c)
         entered, release = threading.Event(), threading.Event()
         calls, errors = [], []
 
@@ -160,8 +164,8 @@ class FollowupTests(unittest.TestCase):
                 self.assertEqual(first['rowid'], 1)
                 with db:
                     db.execute("UPDATE jobs SET state='处理中',sid='ses_a' WHERE rowid=1")
-                post.enqueue(db, mail('2', parent='<1@example.org>', text=' follow'), c)
-                post.enqueue(db, mail('3', sender=A, text=' independent short'), c)
+                post.enqueue(db, mail('2', parent=self.rid(db, 1), text=' follow'), c)
+                post.enqueue(db, mail('3', text=' independent short'), c)
                 if limit == 1:
                     self.assertIsNone(scheduler.claim(db, c, 'model'))
                     info = scheduler.status(folder, c)
@@ -193,7 +197,7 @@ class FollowupTests(unittest.TestCase):
             if not post.step(db, c, lambda: self.fail('no create'),
                              lambda *_: self.fail('no ask'), lambda m: None, lane='send'):
                 break
-        post.enqueue(db, mail('2', parent='<1@example.org>', text=' follow'), c)
+        post.enqueue(db, mail('2', parent=self.rid(db, 1), text=' follow'), c)
         post.step(db, c, lambda: calls.append('create'),
                   lambda *args: calls.append('ask'), sent.append,
                   lambda *args: logs.append(args[1]))
@@ -288,26 +292,19 @@ class FollowupTests(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE jobs SET state='等待口令',result='口令提示',delivery='SMTP已接收' WHERE rowid=1")
             self.db.execute('INSERT INTO envelopes(job,encrypted,waiting) VALUES(1,1,1)')
-        import scheduler
-        # A same-sender reply to the original does not release the challenge and must not wait.
-        post.enqueue(self.db, mail('2', parent='<1@example.org>', text='follow'), self.c)
-        self.assertIsNotNone(scheduler.claim(self.db, self.c, 'model'))
-        scheduler.release(self.db, 2)
-        self.follow_notice(self.db, self.c, 'incomplete')
-        # A cross-mail reply to the challenge is refused before consuming the password.
-        c = dict(self.c, allow=[A, B])
-        post.enqueue(self.db, mail('3', sender=B, parent=self.db.execute(
-            'SELECT rid FROM jobs WHERE rowid=1').fetchone()[0], text='口令：secret-new'), c)
+        # A reply to the password prompt is taken by the pending-envelope path,
+        # not queued behind the waiting job as a normal follow-up.
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1), text='口令：wrong-value'), self.c)
         sent, calls = [], []
-        post.step(self.db, c, lambda: calls.append('create'), lambda *_: calls.append('ask'), sent.append)
-        # Job 1 is waiting password and job 2 has state 未提交; job 3 carries the refusal.
+        post.step(self.db, self.c, lambda: calls.append('create'), lambda *_: calls.append('ask'), sent.append)
         self.assertEqual(calls, [])
-        self.assertTrue(any('不允许跨邮箱' in post.body(m) for m in sent))
+        self.assertEqual(len(sent), 1)
         dump = '\n'.join(str(tuple(row)) for row in self.db.execute(
             'SELECT result,question FROM jobs UNION ALL SELECT question,email_text FROM intake'))
-        self.assertNotIn('secret-new', dump)
+        self.assertNotIn('wrong-value', dump)
+        # Any reply to the prompt consumes the challenge; only the correct key unlocks.
         self.assertEqual(self.db.execute(
-            'SELECT waiting,consumed FROM envelopes WHERE job=1').fetchone()[:], (1, 0))
+            'SELECT waiting,consumed FROM envelopes WHERE job=1').fetchone()[:], (1, 1))
 
     def test_fresh_instruction_runs_while_original_is_processing(self):
         import scheduler
@@ -334,7 +331,7 @@ class FollowupTests(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         self.assertTrue(entered.wait(5))
-        post.enqueue(self.db, mail('2', parent='<1@example.org>',
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1),
                                    text='新建会话\n独立任务'), self.c)
         self.assertEqual(self.db.execute('SELECT parent FROM jobs WHERE rowid=2').fetchone()[0], '')
         post.step(self.db, self.c, lambda: 'ses_fresh',
@@ -350,7 +347,7 @@ class FollowupTests(unittest.TestCase):
         post.step(self.db, self.c, lambda: 'ses_a', lambda *_: 'done', lambda m: None)
         with self.db:
             self.db.execute("UPDATE jobs SET delivery='投递失败' WHERE rowid=1")
-        post.enqueue(self.db, mail('2', parent='<1@example.org>', text='follow'), self.c)
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1), text='follow'), self.c)
         calls = []
         post.step(self.db, self.c, lambda: self.fail('no create'),
                   lambda sid, text: (calls.append(sid), 'continued')[1], lambda m: None)
@@ -359,58 +356,8 @@ class FollowupTests(unittest.TestCase):
             'SELECT state,delivery FROM jobs WHERE rowid=2').fetchone()[:],
             ('已有答复', 'SMTP已接收'))
 
-    def test_cross_mail_boundaries_pending_and_authorized(self):
-        import scheduler
-        post.enqueue(self.db, mail('1'), self.c)
-        entered, release = threading.Event(), threading.Event()
-        errors = []
-        calls = []
-        # While A is still processing, an authorized other sender must not wait
-        # on A's session or continue it.
-        def run():
-            try:
-                with closing(scheduler.connect(self.folder)) as db:
-                    post.step(db, self.c, lambda: 'ses_a', lambda sid, text: (
-                        entered.set(), release.wait(5), 'done')[2], lambda m: None, lane='model')
-            except BaseException as exc:
-                errors.append(exc)
-        thread = threading.Thread(target=run)
-        thread.start()
-        self.assertTrue(entered.wait(5))
-        post.enqueue(self.db, mail('2', sender=B, parent='<1@example.org>', text='other'), self.c)
-        # The cross-mail reference is refused immediately, not queued behind A.
-        self.assertIsNone(scheduler.claim(self.db, self.c, 'model'))
-        self.assertEqual(self.db.execute(
-            'SELECT state,delivery FROM jobs WHERE rowid=2').fetchone()[:],
-            ('未提交', '待投递'))
-        self.assertIn(post.CROSS_INVALID, self.db.execute(
-            'SELECT result FROM jobs WHERE rowid=2').fetchone()[0])
-        release.set()
-        thread.join(5)
-        self.assertEqual(errors, [])
-        self.assertEqual(self.db.execute('SELECT sid FROM jobs WHERE rowid=1').fetchone()[0], 'ses_a')
-        # Finish A's delivery, then cross-mail continuation is limited to an
-        # authorized reply to the outgoing answer, not the original mail.
-        post.step(self.db, self.c, lambda: self.fail('no model'), lambda *_: self.fail('no ask'),
-                  lambda m: None, lane='send')
-        post.step(self.db, self.c, lambda: self.fail('no create'), lambda sid, text: (
-            calls.append(sid), 'continued')[1], lambda m: None)
-        self.assertEqual(calls, [])
-        rid = self.db.execute('SELECT rid FROM jobs WHERE rowid=1').fetchone()[0]
-        post.enqueue(self.db, mail('3', sender=B, parent=rid, text='跨邮箱继续'), self.c)
-        post.step(self.db, self.c, lambda: self.fail('no create'), lambda sid, text: (
-            calls.append(sid), 'cross continued')[1], lambda m: None)
-        self.assertEqual(calls, ['ses_a'])
-        # With the switch off, no cross-mail continuation.
-        node = dict(self.c, cross_mail='否')
-        post.enqueue(self.db, mail('4', sender=B, parent='<1@example.org>', text='cross off'), node)
-        calls.clear()
-        post.step(self.db, node, lambda: self.fail('no create'), lambda *_: calls.append('ask'),
-                  lambda m: None)
-        self.assertEqual(calls, [])
-
     def test_self_mail_original_is_still_rejected(self):
-        c = dict(self.c, allow=self.c['allow'] + [self.c['account']])
+        c = self.c
         post.enqueue(self.db, mail('1'), c)
         before = self.db.execute('SELECT count(*) FROM jobs').fetchone()[0]
         logs = []
@@ -425,7 +372,7 @@ class FollowupTests(unittest.TestCase):
         post.enqueue(self.db, mail('1'), self.c)
         with self.db:
             self.db.execute("UPDATE jobs SET state='处理中',sid='ses_a' WHERE rowid=1")
-        post.enqueue(self.db, mail('2', parent='<1@example.org>'), self.c)
+        post.enqueue(self.db, mail('2', parent=self.rid(self.db, 1)), self.c)
         self.assertIsNotNone(scheduler.claim(self.db, self.c, 'model'))
         scheduler.release(self.db, 2)
         logs, sent = [], []
@@ -434,45 +381,13 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn(post.FOLLOWUP_NOTICES['unknown'], post.body(sent[0]))
         self.assertTrue(any(post.FOLLOWUP_REASONS['unknown'] in line for line in logs))
-        # Unknown and ambiguous references do not become waiters and do not hang.
+        # An unknown reference is not a waiter and never hangs.
         folder, db = self.new_queue('unknown')
-        post.enqueue(db, mail('1', sender=A), self.c)
-        post.enqueue(db, mail('1', sender=B), self.c)
-        post.enqueue(db, mail('2', sender=B, parent='<1@example.org>'), self.c)
-        self.assertIsNone(post.reference_state(db, self.c, B, '<1@example.org>'))
-        with db:
-            db.execute("UPDATE jobs SET state='已有答复',sid='ses_root',result='ok',"
-                       "delivery='SMTP已接收' WHERE rowid IN (1,2)")
-        claimed = scheduler.claim(db, self.c, 'model')
-        self.assertIsNotNone(claimed)
-        self.assertEqual(claimed['rowid'], 3)
-        scheduler.release(db, 3)
-        post.enqueue(db, mail('4', sender=A, parent='<missing@example.org>'), self.c)
-        self.assertIsNone(post.reference_state(db, self.c, A, '<missing@example.org>'))
+        self.assertIsNone(post.reference_state(db, self.c, SELF, '<missing@example.org>'))
+        post.enqueue(db, mail('4', parent='<missing@example.org>'), self.c)
         info = scheduler.status(folder, self.c)
         self.assertNotIn('等待同会话前序任务', info['items'][-1]['reason'])
 
-
-
-    def test_self_and_mutual_references_never_deadlock(self):
-        import scheduler
-        post.enqueue(self.db, mail('1', parent='<1@example.org>', text='self'), self.c)
-        claimed = scheduler.claim(self.db, self.c, 'model')
-        self.assertEqual(claimed['rowid'], 1)
-        with self.db:
-            self.db.execute("UPDATE jobs SET state='未提交' WHERE rowid=1")
-        scheduler.release(self.db, 1)
-        folder, db = self.new_queue('mutual')
-        post.enqueue(db, mail('1', parent='<2@example.org>', text='one'), self.c)
-        post.enqueue(db, mail('2', parent='<1@example.org>', text='two'), self.c)
-        first = scheduler.claim(db, self.c, 'model')
-        self.assertEqual(first['rowid'], 1)
-        with db:
-            db.execute("UPDATE jobs SET state='未提交' WHERE rowid=1")
-        scheduler.release(db, 1)
-        second = scheduler.claim(db, self.c, 'model')
-        self.assertEqual(second['rowid'], 2)
-        scheduler.release(db, 2)
 
     def test_consumed_password_prompt_is_not_reported_waiting(self):
         post.enqueue(self.db, mail('1'), self.c)
@@ -480,5 +395,5 @@ class FollowupTests(unittest.TestCase):
             self.db.execute("UPDATE jobs SET state='等待口令',result='口令提示',delivery='SMTP已接收' WHERE rowid=1")
             self.db.execute('INSERT INTO envelopes(job,encrypted,waiting,consumed) VALUES(1,1,1,1)')
         rid = self.db.execute('SELECT rid FROM jobs WHERE rowid=1').fetchone()[0]
-        ref = post.reference_state(self.db, self.c, A, rid, 2)
+        ref = post.reference_state(self.db, self.c, SELF, rid, 2)
         self.assertEqual(ref, ('unusable', 1, '口令请求已响应'))

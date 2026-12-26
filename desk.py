@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '2.10.0'
+VERSION = '3.0.0'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -268,7 +268,7 @@ def record(area, text, level="INFO"):
             pass
 
 
-fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply cross_mail concurrency timeout_minutes progress_notice autostart data_dir autostart_keep".split()
+fields = "account login allow key imap imap_port imap_mode smtp smtp_port smtp_mode workspace opencode_path poll_seconds mail_limit_mb api_port guard_words guard_prompt rate_limit_pm encrypt_reply concurrency timeout_minutes progress_notice autostart data_dir autostart_keep".split()
 
 
 NOTICE_MODES = ('关闭', '5分钟', '5和30分钟')
@@ -287,7 +287,7 @@ def save(path, c):
     tmp.replace(path)
 
 
-def load(path):
+def load(path, on_allow_change=None):
     c=json.loads(path.read_text(encoding="utf8"))
     if not isinstance(c, dict):
         raise ValueError('配置格式无效')
@@ -301,6 +301,14 @@ def load(path):
     c.setdefault("guard_words","")
     c.setdefault("guard_prompt",guard.DEFAULT_PROMPT)
     c.setdefault("rate_limit_pm",p.RATE_PM)
+    # 3.0.0：授权发件人收敛为通道邮箱本人，旧配置中的其他地址静默移除。
+    account = c.get("account", "")
+    allow = c.get("allow")
+    if account and (not isinstance(allow, list) or allow != [account]):
+        old_count = len(allow) if isinstance(allow, list) else 0
+        c["allow"] = [account]
+        if on_allow_change:
+            on_allow_change(old_count)
     return p.validate(c)
 
 
@@ -715,7 +723,7 @@ def worker(preflight=False):
 
         api = db = pool = None
         try:
-            c = load(cfg)
+            c = load(cfg, lambda n: report(f'授权名单已收敛为通道邮箱本人 · 原 {n} 个地址'))
             pw = credential(c["account"])
             api = service(c, record)
             gate = lock_open(home, 'admission.lock')
@@ -862,12 +870,11 @@ def exit_ready(stop, free, busy):
 HELP = {
     'concurrency': ('并发上限','默认 3，范围 1–8。同会话按顺序处理。不同会话共用工程目录，若可能同时修改同一文件，请设为 1。'),
     'timeout_minutes': ('任务超时','默认 60 分钟，范围 1–240。超时或手动终止后，服务端可能仍在执行，请先核对结果。异常通知为明文，不含业务答复。'),
-    'account': ('邮箱账号', '这是CodePost用来收取任务、发送答复的通道邮箱。\n\n例如：codepost@example.org。发送任务时，收件人栏只填这个地址。如需自己发任务，可将它加入允许通信的邮箱。'),
+    'account': ('邮箱账号', '这是CodePost用来收取任务、发送答复的通道邮箱。\n\n例如：codepost@example.org。发送任务时，收件人栏只填这个地址。只有这个通道邮箱本人能通过邮件提交任务、续接会话。'),
     'password': ('邮箱密码', '用于登录 IMAP 和 SMTP。请按邮件服务要求填写邮箱密码或邮件客户端授权码，不是模型密钥。\n\n保存后，凭据由当前 Windows 用户的凭据管理器保管。****** 只表示已保存，不是实际密码。留空沿用，输入新值并保存即可更新。'),
     'login': ('登录名（选填）', '这是连接邮件服务器时使用的用户名。默认留空，程序会使用完整邮箱地址。\n\n只有在邮件服务器要求用工号、短用户名等方式登录时才填写。它不会改变收发邮件的地址。'),
     'key': ('主题标记 Key', ''),
-    'allow': ('允许通信的邮箱', '只有这里列出的发件人才能通过邮件向 OpenCode 提交任务。请只授权可信人员。\n\n每行一个完整邮箱地址，按实际发件地址填写，区分大小写。例如：\ndev@example.org\nreview@example.org\n\n可填写通道邮箱本身，仅限能验证发件身份的可信邮件系统。不要填显示名或通配符。即使在名单中，邮件主题也必须包含 Key。移除地址并保存后，该地址不能通过回复旧邮件继续使用。'),
-    'imap': ('IMAP 收信设置', 'CodePost通过 IMAP 只读检查收件箱，不主动把邮件标记为已读。\n\n填写收信服务器主机名，不要加 https://。TLS 常用 993，STARTTLS 常用 143，以邮件服务提供方提供的参数为准。首次启动建立起点后才处理新信。'),
+    'allow': ('授权发件人', '3.0.0 起只有通道邮箱本人能通过邮件提交任务，不再配置其他授权地址。任何非通道邮箱发来的邮件一律忽略、不逐条入库、不回信。'),    'imap': ('IMAP 收信设置', 'CodePost通过 IMAP 只读检查收件箱，不主动把邮件标记为已读。\n\n填写收信服务器主机名，不要加 https://。TLS 常用 993，STARTTLS 常用 143，以邮件服务提供方提供的参数为准。首次启动建立起点后才处理新信。'),
     'smtp': ('SMTP 发信设置', 'CodePost通过 SMTP 把答复发回获准的原发件人。\n\n填写发信服务器主机名。TLS 常用 465，STARTTLS 常用 587，以邮件服务提供方提供的参数为准。「连接检查」只验证登录，不发信；「诊断中心」内的「自发自收测试」经确认会给通道邮箱自己发信。'),
     'mail_limit_mb': ('附件上限（MB）', '单个附件解码后的大小上限，默认 20 MB，可填 1–200 的整数。\n\n读取整封邮件时会为 Base64 编码和邮件头开销自动放宽约 1/3 加 2 MB；超过上限的来信不会交给模型，会回复失败说明。回信附件也按此上限检查。'),
     'workspace': ('OpenCode 工程目录', '选择希望 OpenCode 处理的项目根目录，相当于先进入该目录再启动 OpenCode。\n\n建议使用独立工作副本，避免与手动开发互相覆盖。不要选择CodePost安装目录及其上、下级。工程目录不是权限沙箱，请在 OpenCode 中另行限制文件和工具权限。'),
@@ -985,68 +992,6 @@ def safety_notice(root, on_continue, on_exit):
     win.focus_set()
     tick()
     return win
-
-
-AUTHORIZATION_LEAD = '授权邮箱可以通过邮件向本机智能体提交任务，并接收任务答复及获准回传的附件。'
-AUTHORIZATION_POINTS = (
-    '新增或保留的邮箱属于可信使用者，并已核对地址，避免误授权。',
-    '使用者具备相关资料的访问、处理和外发权限。',
-    '邮箱白名单与邮件主题标记不能单独证明发件人身份，仍需依赖可信邮件系统的身份认证。',
-    '不得利用本通道传输涉密资料、未经授权的商业资料或身份凭据。',
-)
-AUTHORIZATION_FOOT = '授权邮箱不等于授予无限制的本机访问权限，也不代表所有资料均可外发。'
-AUTHORIZATION_NOTICE = (AUTHORIZATION_LEAD + '\n\n请确认：\n'
-                        + '\n'.join('• ' + item for item in AUTHORIZATION_POINTS)
-                        + '\n\n' + AUTHORIZATION_FOOT)
-
-
-def confirm_authorization_change(root, added, removed, private):
-    import tkinter as tk
-    from tkinter import ttk
-    from tkinter.scrolledtext import ScrolledText
-    win = tk.Toplevel(root)
-    win.withdraw()
-    win.transient(root)
-    win.title('确认授权邮箱变更')
-    frame = ttk.Frame(win, padding=20)
-    frame.pack(fill='both', expand=True)
-    ttk.Label(frame, text='确认授权邮箱变更', font=('', 15, 'bold')).pack(anchor='w')
-    text = ScrolledText(frame, width=72, height=20, wrap='char', padx=16, pady=14,
-                        relief='flat', borderwidth=0)
-    text.pack(fill='both', expand=True, pady=12)
-    write_notice(text, [('body', AUTHORIZATION_LEAD), ('body', '请确认：'),
-                        *[('bullet', point) for point in AUTHORIZATION_POINTS],
-                        ('foot', AUTHORIZATION_FOOT)])
-    for title, addresses in (('新增', added), ('移除', removed)):
-        values = (f'已隐藏（{len(addresses)} 个邮箱）' if private and addresses else '\n'.join(addresses)) or '无'
-        text.insert('end', '\n\n' + title + '：\n' + values)
-    text.configure(state='disabled')
-    accepted = False
-    previous = root.grab_current()
-    def dismiss(value=False):
-        nonlocal accepted
-        accepted = value
-        win.grab_release()
-        win.destroy()
-        if previous and previous.winfo_exists():
-            previous.grab_set()
-    foot = ttk.Frame(frame)
-    foot.pack(fill='x')
-    ttk.Button(foot, text='返回修改', command=dismiss).pack(side='right')
-    ttk.Button(foot, text='确认变更并保存', command=lambda: dismiss(True)).pack(side='right', padx=8)
-    win.protocol('WM_DELETE_WINDOW', dismiss)
-    win.bind('<Escape>', lambda e: dismiss())
-    win.update_idletasks()
-    width, height = min(win.winfo_reqwidth(), root.winfo_screenwidth()-40), min(win.winfo_reqheight(), root.winfo_screenheight()-90)
-    x = max(0, root.winfo_rootx() + (root.winfo_width()-width)//2)
-    y = max(0, root.winfo_rooty() + (root.winfo_height()-height)//2)
-    win.geometry(f'{width}x{height}+{x}+{y}')
-    win.deiconify()
-    win.wait_visibility()
-    win.grab_set()
-    win.focus_set()
-    root.wait_window(win)
-    return accepted
 
 
 def confirm_autostart_copy(root, *, older, newer=False, other_version, other_dir, own_version, own_dir):
@@ -1350,12 +1295,13 @@ def gui():
         guard_prompt=guard.DEFAULT_PROMPT,
         rate_limit_pm=p.RATE_PM,
         encrypt_reply="否",
-        cross_mail="否",
     )
     startup_msg = "先保存设置，再启动。启动会自动检查连接；其他测试请打开诊断中心。"
+    def note_convergence(n):
+        record('设置', f'授权名单已收敛为通道邮箱本人 · 原 {n} 个地址')
     if cfg.exists():
         try:
-            defaults.update(load(cfg))
+            defaults.update(load(cfg, note_convergence))
         except Exception:
             messagebox.showwarning(
                 "配置不可用", "原配置无法读取，通道关闭。请核对 settings.json。"
@@ -1365,14 +1311,14 @@ def gui():
         if shared.exists():
             try:
                 if 'account' in json.loads(shared.read_text(encoding='utf8')):
-                    defaults.update(load(shared))
+                    defaults.update(load(shared, note_convergence))
                     startup_msg = f"已载入上次保存的配置（不含密码），请核对后保存。来源：{shared}"
             except Exception:
                 messagebox.showwarning(
                     "上次配置不可用", "用户配置目录中的 settings.json 无法读取，请检查或从历史版本加载。"
                 )
     v = {}
-    for key in ("guard_words", "guard_prompt", "rate_limit_pm", "encrypt_reply", "cross_mail"):
+    for key in ("guard_words", "guard_prompt", "rate_limit_pm", "encrypt_reply"):
         v[key] = tk.StringVar(value=str(defaults.get(key, "")))
     msg = tk.StringVar(value=startup_msg)
     state = tk.StringVar()
@@ -1689,12 +1635,10 @@ def gui():
             pass
     field(main, 1, 0, "login", "登录名（选填）")
     field(main, 1, 2, "key", "主题标记 Key（必填）")
-    caption(main,2,0,"allow","允许通信的邮箱\n每行一个")
-    users = tk.Text(main,width=55,height=3,font=normal,relief="flat",padx=6,pady=4,highlightthickness=1,highlightbackground=FIELD,background=CARD,foreground=INK)
-    users.grid(row=2, column=1, columnspan=3, sticky="ew", padx=5, pady=4)
-    users.insert("1.0", "\n".join(defaults.get("allow", [])))
-    observe_edit(users,'允许通信的邮箱')
-    inputs.append((users,'normal'))
+    caption(main,2,0,"allow","授权发件人")
+    ttk.Label(main, foreground=MUTED, font=small,
+              text='只有通道邮箱本人能通过邮件提交任务，无需配置授权名单。').grid(
+        row=2, column=1, columnspan=3, sticky='w', padx=5)
     ttk.Label(main, foreground=MUTED, font=small,
               text=r'从历史版本加载：选旧版安装目录（含 CodePost.pyw 和 data\settings.json），或含 settings.json 的用户配置目录。'
               ).grid(row=3, column=0, columnspan=4, sticky='w', padx=5)
@@ -1703,13 +1647,10 @@ def gui():
         nonlocal saved_for
         values = dict(defaults)
         values.update(c)
-        values["cross_mail"] = c.get("cross_mail", "否")
         values["encrypt_reply"] = c.get("encrypt_reply", "否")
         for key, var in v.items():
             if key != "password":
                 var.set(str(values.get(key, "")))
-        users.delete("1.0", "end")
-        users.insert("1.0", "\n".join(values.get("allow", [])))
         saved_for = ""
         v["password"].set("")
         if values.get("account"):
@@ -2102,12 +2043,8 @@ def gui():
             if not c[k].isdecimal():
                 raise ValueError(k + " 请填写数字")
             c[k] = int(c[k])
-        return p.validate(
-            dict(
-                c,
-                allow=[x.strip() for x in users.get("1.0", "end-1c").splitlines() if x.strip()],
-            )
-        )
+        c["allow"] = [c["account"]]
+        return p.validate(c)
 
     results = Queue()
     console_requests = Queue()
@@ -2140,7 +2077,6 @@ def gui():
         '连接检查': 'conn',
         '自发自收测试': 'mail',
         '通信测试': 'mail',
-        '校验回复': 'mail',
         '全链路测试': 'full',
     }
 
@@ -2189,13 +2125,10 @@ def gui():
             emit('设置', '配置校验与凭据读取通过', 'INFO')
             if mode == '自发自收测试':
                 checks.loopback(c, pw, emit)
-            elif mode in ('通信测试', '校验回复', '全链路测试'):
+            elif mode in ('通信测试', '全链路测试'):
                 import diagnostics
-                if mode == '校验回复':
-                    diagnostics.verify(c, pw, targets, emit, cancelled, home / 'diagnostics.db')
-                else:
-                    diagnostics.run(c, pw, targets, mode == '全链路测试', service, emit,
-                                    cancelled, store=home / 'diagnostics.db')
+                diagnostics.run(c, pw, targets, mode == '全链路测试', service, emit,
+                                cancelled, store=home / 'diagnostics.db')
             else:
                 with service(c, emit) as api:
                     checks.run(c, pw, api, emit)
@@ -2208,7 +2141,7 @@ def gui():
                 result = '已请求取消，请核对已发邮件'
             elif pending:
                 result = '请核实 · ' + pending[-1]
-            elif mode in ('通信测试', '校验回复', '全链路测试'):
+            elif mode in ('通信测试', '全链路测试'):
                 result = '诊断结束，请核对各项结果'
             else:
                 result = '检查结束 · 全部通过'
@@ -2272,15 +2205,14 @@ def gui():
         tools.pack(fill='x', pady=(6, 2))
 
         section('② 邮箱通信测试 · 独立进行，只发测试信，不调用模型',
-                '先选中地址，再点「通信测试」；其他邮箱发完即返回，7 天内可点「校验回复」。')
+                '向通道邮箱自身发送测试信，自动等待自收验证。')
         box = ttk.Frame(pane)
         box.pack(fill='x', pady=(6, 0))
         recipients = tk.Listbox(box, selectmode='multiple', exportselection=False,
-            height=min(6, max(2, len(c['allow']))), font=normal,
+            height=min(6, max(2, 1)), font=normal,
             foreground='#14324b', background='white', selectbackground='#086e82',
             selectforeground='white', relief='flat')
-        for address in c['allow']:
-            recipients.insert('end', address + ('   （通道自身，自动验证）' if address == c['account'] else ''))
+        recipients.insert('end', c['account'] + '   （通道自身，自动验证）')
         scroll = ttk.Scrollbar(box, command=recipients.yview)
         scroll.pack(side='right', fill='y')
         recipients.configure(yscrollcommand=scroll.set)
@@ -2289,10 +2221,9 @@ def gui():
         row.pack(fill='x', pady=(6, 2))
 
         section('③ 全链路测试 · 独立进行，向自己发信并调用真实模型',
-                '仅向通道邮箱自己发信，走完整收信、模型问答和回信；需在允许名单中。')
+                '仅向通道邮箱自己发信，走完整收信、模型问答和回信。')
         fullrow = ttk.Frame(pane)
         fullrow.pack(fill='x', pady=(6, 2))
-        allowed = c['account'] in c['allow']
 
         outbar = ttk.Frame(pane)
         outbar.pack(fill='x', pady=(8, 2))
@@ -2363,28 +2294,16 @@ def gui():
             display(message)
             enable()
 
-        pending = set()
-
         def enable():
-            import diagnostics
-            pending.clear()
-            try:
-                pending.update(diagnostics.pending_targets(c, home / 'diagnostics.db'))
-            except Exception as exc:
-                record('诊断','待校验记录读取失败 · '+p.reason(exc),'ERROR')
-                display('无法读取待校验记录，请检查 data 目录权限和数据库。')
             selected = recipients.curselection()
             recipients.configure(state='normal')
             recipients.delete(0, 'end')
-            for address in c['allow']:
-                suffix = '   （通道自身，自动验证）' if address == c['account'] else '   （待校验）' if address in pending else ''
-                recipients.insert('end', address + suffix)
+            suffix = '   （通道自身，自动验证）'
+            recipients.insert('end', c['account'] + suffix)
             for i in selected:
                 recipients.selection_set(i)
             for name, btn in list(commands.items()):
-                disabled = (bool(lane_jobs(lane_of[name]))
-                            or (name == '校验回复' and not pending)
-                            or (name == '全链路测试' and not allowed))
+                disabled = bool(lane_jobs(lane_of[name]))
                 btn.state(['disabled'] if disabled else ['!disabled'])
             recipients.configure(state='disabled' if lane_jobs('mail') else 'normal')
             for lane, btn in aborts.items():
@@ -2398,25 +2317,15 @@ def gui():
             lane = lane_of[mode]
             if closing_app or lane_jobs(lane):
                 return
-            selected = (tuple(c['allow'][i] for i in recipients.curselection())
-                        if mode in ('通信测试', '校验回复') else (c['account'],))
-            if mode == '校验回复':
-                selected = tuple(t for t in selected if t in pending)
-                if not selected:
-                    record('诊断', '未选择待校验邮箱', 'WARN')
-                    display('请选中标有「待校验」的邮箱。')
-                    return
+            selected = (tuple([c['account']][i] for i in recipients.curselection())
+                        if mode == '通信测试' else (c['account'],))
             if not selected:
-                record('诊断','未选择授权地址','WARN')
-                display('请先选中至少一个授权地址。')
+                record('诊断','未选择收件地址','WARN')
+                display('请先选中通道邮箱。')
                 return
-            if mode == '全链路测试' and not allowed:
-                return
-            if mode not in ('检查连接', '校验回复'):
+            if mode != '检查连接':
                 note = ('将发送测试邮件并调用当前工程配置的真实模型，可能消耗模型额度及调用时间。请求发出后不能立即取消；关闭窗口也会等待当前请求结束。仅在已获授权且确认可用时继续。'
-                        if mode == '全链路测试' else '将向以下地址分别发送测试邮件，不调用模型。')
-                if mode == '通信测试' and pending.intersection(selected):
-                    note += '\n同一地址仅校验最近一次成功提交的测试信，重发将替换旧编号。'
+                        if mode == '全链路测试' else '将向通道邮箱自身发送测试邮件，不调用模型。')
                 if not messagebox.askyesno(mode, note + '\n\n' + '\n'.join(selected) + '\n\n确认执行？', default='no', parent=win):
                     record('诊断','取消确认 · '+mode)
                     return
@@ -2441,7 +2350,7 @@ def gui():
         commands['连接检查'] = conn_btn
         status_chip(tools, 'conn')
 
-        for mode in ('通信测试', '校验回复', '自发自收测试'):
+        for mode in ('通信测试', '自发自收测试'):
             btn = ttk.Button(row, text=mode, command=lambda name=mode: launch(name))
             btn.pack(side='left', padx=(0, 6))
             commands[mode] = btn
@@ -2498,7 +2407,7 @@ def gui():
 
     def save_settings(zip_key="", clear_key=False):
         c = form()
-        summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
+        summary = f"{c['account']} · 仅通道邮箱本人可发任务"
         with lock() as free:
             if not free:
                 raise ValueError("请先停止后台，再保存")
@@ -2506,13 +2415,6 @@ def gui():
                 old = load(cfg) if cfg.exists() else {}
             except (ValueError, TypeError, KeyError):
                 old = {}
-            before = {address.strip() for address in old.get('allow', []) if address.strip()}
-            after = set(c['allow'])
-            if before != after:
-                if not confirm_authorization_change(root, sorted(after - before), sorted(before - after), private):
-                    record('设置', '取消授权邮箱变更，未保存')
-                    msg.set('未保存 · 请返回修改授权邮箱名单。')
-                    return False
             if zip_key and clear_key:
                 raise ValueError('请勿同时填写新口令和勾选清除')
             credential(c["account"], v["password"].get())
@@ -2744,22 +2646,6 @@ def gui():
                      '单独写「回信加密：是」可指定全部加密，「回信加密：否」指定明文。「口令：临时口令」仅用于本次。'):
             ttk.Label(crypto, text=hint, wraplength=610, justify='left').pack(anchor='w', pady=(6, 0))
 
-        sharing = ttk.LabelFrame(sections, text='⑤ 跨邮箱续接', padding=12)
-        sections.add(sharing, text='跨邮箱续接')
-        draft_cross = tk.StringVar(win, value=v['cross_mail'].get())
-        ttk.Checkbutton(sharing, text='允许白名单内的邮箱跨邮箱续接同一任务（默认关闭）',
-                        variable=draft_cross, onvalue='是', offvalue='否').pack(anchor='w', pady=6)
-        for title, hint in (
-            ('关闭时', '请用发起任务的邮箱回复自己收到的飞笺答复。换邮箱追问会收到限制说明，任务不执行。'),
-            ('开启时', '例如 A 发起后，直接回复飞笺答复，把发件地址切换为 B。两者都须在白名单内，收件人只填通道邮箱。'),
-            ('另起任务', '在新增正文首行单独写“新建会话”，下一行写完整要求。只使用本轮正文和附件，不继承原会话。'),
-            ('识别会话', '保留主题标记和原邮件回复关系。仅有相同主题不能续接；不要转发或复制标题代替回复。'),
-            ('回信对象', '只回本轮发件邮箱，不抄送其他参与者。补口令仍须用收到口令提示的邮箱回复。'),
-            ('隐私风险', '所有白名单邮箱都可能通过有效回复获取历史上下文。只在这些邮箱彼此可信时开启。关闭不会撤回已发内容。'),
-        ):
-            ttk.Label(sharing, text=title+'　'+hint, justify='left', wraplength=610,
-                      foreground='#944500' if title=='隐私风险' else '#264962').pack(anchor='w', pady=6)
-
         foot = ttk.Frame(frame)
         foot.pack(fill='x', pady=(10, 0))
         status = ttk.Label(foot, text='', foreground='#426079')
@@ -2774,7 +2660,7 @@ def gui():
                     return
                 record('安全中心',f'{label} · 草稿：{variable.get()}')
             variable.trace_add('write',note)
-        for label, variable in [('清除已存口令',clear_key),('普通回信加密',enabled),('加密范围',draft_mode),('跨邮箱续接',draft_cross)]:
+        for label, variable in [('清除已存口令',clear_key),('普通回信加密',enabled),('加密范围',draft_mode)]:
             note_choice(label,variable)
         def do_cancel():
             record('安全中心','关闭只读视图' if readonly else '取消编辑并关闭')
@@ -2784,8 +2670,7 @@ def gui():
             nonlocal saved_key
             if readonly:
                 return
-            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply','cross_mail')}
-            v['cross_mail'].set(draft_cross.get())
+            prior = {k:v[k].get() for k in ('guard_words','guard_prompt','rate_limit_pm','encrypt_reply')}
             v['encrypt_reply'].set(draft_mode.get() if enabled.get() else '否')
             v['rate_limit_pm'].set(draft_rate.get())
             v['guard_words'].set(words.get('1.0', 'end-1c').rstrip('\n'))
@@ -2797,7 +2682,7 @@ def gui():
                 clear = clear_key.get()
                 if not save_settings('' if clear or new_key == saved_key else new_key, clear):
                     for k, value in prior.items(): v[k].set(value)
-                    status.config(text='未保存 · 已取消授权邮箱变更')
+                    status.config(text='未保存')
                     return
                 saved_key = '' if clear else (new_key or saved_key)
                 draft_key.set(saved_key)
@@ -2818,7 +2703,7 @@ def gui():
                 status.config(text='已保存 · ' + time.strftime('%H:%M:%S'))
 
         # Read-only windows have no Save callback to keep Tcl variables alive.
-        win.security_vars = (draft_rate, draft_key, clear_key, enabled, draft_mode, draft_cross)
+        win.security_vars = (draft_rate, draft_key, clear_key, enabled, draft_mode)
         if readonly:
             def freeze(parent):
                 for w in parent.winfo_children():
@@ -2906,7 +2791,7 @@ def gui():
             if child and child.poll() is None:
                 raise ValueError("后台尚未停止，请勿重复操作")
             c = form()
-            summary = f"{c['account']} · 授权 {len(c['allow'])} 个地址"
+            summary = f"{c['account']} · 仅通道邮箱本人可发任务"
             if cmd == "保存":
                 save_settings()
                 return
@@ -2952,8 +2837,6 @@ def gui():
                     if 'textvariable' in widget.keys() and str(widget.cget('textvariable'))==str(v[key]):
                         widget.focus_set()
                         return
-        if '允许通信' in text:
-            users.focus_set()
 
     style.configure('Link.TButton', padding=(5,2), width=0, borderwidth=0, background=BG, foreground=ACCENT, relief='flat')
     style.map('Link.TButton', background=[('active','#e6f2f6'),('pressed','#dcebef')], foreground=[('active',ACCENT_DARK),('disabled',MUTED)])
@@ -2998,7 +2881,7 @@ def gui():
                     sql += ' AND NOT EXISTS (SELECT 1 FROM outbound_blocks WHERE job=j.rowid)'
                 args = (n,config['account'])
                 row = db.execute(sql,args).fetchone()
-                if not row or row[0] not in config['allow'] or config['key'] not in (row[1] or ''):
+                if not row or row[0] != config['account'] or config['key'] not in (row[1] or ''):
                     raise ValueError()
                 owner,subject,stamp,_ = row
                 if not messagebox.askyesno('确认重新投递',
@@ -3316,7 +3199,7 @@ def gui():
         nonlocal starting_auto
         record('面板','登录后自动启动')
         try:
-            if not cfg.exists() or not defaults.get('account') or not defaults.get('allow'):
+            if not cfg.exists() or not defaults.get('account'):
                 raise ValueError('尚未保存可用设置')
             starting_auto = True
             try:

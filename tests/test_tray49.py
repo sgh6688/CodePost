@@ -21,7 +21,6 @@ class TrayConsole(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(desk, 'safety_notice',
                                        side_effect=lambda root, proceed, leave: proceed()))
-        self.enterContext(patch.object(desk, 'confirm_authorization_change', return_value=True))
 
     def test_tray_menu_opens_console_without_restoring_window(self):
         import tkinter as tk

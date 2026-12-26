@@ -92,7 +92,7 @@ class Facts(unittest.TestCase):
         for bad in (dict(confirmed=1), dict(confirmed=False), dict(action='unsafe')):
             with self.assertRaises(ValueError):
                 self.recover(**bad)
-        self.config = dict(C, allow=C['allow'][1:])
+        self.config = dict(C, key='[另]')
         self.assertIn('error', self.recover())
         self.config = C
         self.assertEqual(self.recover(), {'ok':True})
@@ -163,17 +163,6 @@ class Facts(unittest.TestCase):
         self.assertEqual([i['id'] for i in d['intakes'] if i.get('waiting')], [2])
         self.assertIn('已响应', d['intakes'][-1]['status'])
         self.assertIn('error', self.recover())
-
-    def test_cross_channel_resend_rechecks_permission(self):
-        with self.db as db:
-            db.execute("UPDATE jobs SET state='已有答复',sid='s',delivery='SMTP已接收' WHERE rowid=1")
-            db.execute("UPDATE intake SET owner=? WHERE id=2", (C['allow'][1],))
-            db.execute("""UPDATE jobs SET state='已有答复',sid='s',delivery='投递失败',result='existing',
-                        owner=?,parent=(SELECT rid FROM jobs WHERE rowid=1) WHERE rowid=2""", (C['allow'][1],))
-        self.config = C
-        self.assertIn('error', self.recover(intake=2))
-        self.config = dict(C, cross_mail='是')
-        self.assertEqual(self.recover(intake=2), {'ok':True})
 
     def test_poll_is_not_replaced_by_self_check(self):
         audit.log(self.home, 'IMAP', '收信中断 · 阶段：读取 UID · OSError', 'ERROR')

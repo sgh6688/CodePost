@@ -693,7 +693,7 @@ class KeyViewer:
                     # Whitelist the visible fields. Never send the settings object or credentials.
                     policy = dict(outbound=post.outbound.POLICY_TEXT, rules=guard.POLICY_LABELS, words=config.get('guard_words',''),
                                   prompt=post.guard_template(config), rate=post.rate_limit(config),
-                                  cross=config.get('cross_mail')=='是', ticket=key_ticket,
+                                  ticket=key_ticket,
                                   scope={'否':'不加密','仅附件':'仅附件加密','是':'附件和正文均加密'}[config.get('encrypt_reply','否')])
                 except (OSError,ValueError,TypeError,KeyError) as exc:
                     access('安全设置读取失败 · '+reason(exc),'WARN')
@@ -1611,8 +1611,6 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
 def settings(folder, old, new, mail_pw, api_pw):
     import getpass
 
-    before = set(old.get("allow", []))
-    after = set(new["allow"])
     changed = [
         k
         for k in (
@@ -1631,16 +1629,13 @@ def settings(folder, old, new, mail_pw, api_pw):
             "mail_limit_mb",
             "rate_limit_pm",
             "encrypt_reply",
-            "cross_mail",
             "concurrency", "timeout_minutes", "data_dir", "progress_notice", "autostart",
             "guard_words",
             "guard_prompt",
         )
         if old.get(k) != new.get(k)
     ]
-    brief = [
-        f"保存成功 · 授权 {len(after)} · 新增 {len(after - before)} · 移除 {len(before - after)}"
-    ]
+    brief = ["保存成功"]
     if changed:
         brief.append("变更字段：" + ", ".join(changed))
     labels = {
@@ -1648,13 +1643,12 @@ def settings(folder, old, new, mail_pw, api_pw):
         'imap_port': '收信端口', 'poll_seconds': '轮询间隔秒', 'smtp': '发信服务器',
         'smtp_mode': '发信加密', 'smtp_port': '发信端口', 'workspace': '工程目录',
         'opencode_path': 'OpenCode 程序路径', 'key': '主题标记', 'mail_limit_mb': '附件上限MB',
-        'rate_limit_pm': '发件人限流', 'encrypt_reply': '普通来信回信', 'cross_mail': '跨邮箱续接',
+        'rate_limit_pm': '发件人限流', 'encrypt_reply': '普通来信回信',
         'concurrency': '并发上限', 'timeout_minutes': '执行时限分钟', 'data_dir': '数据目录',
         'progress_notice': '进度提醒', 'autostart': '开机自启动',
     }
     wording = {
         'encrypt_reply': {'是': '附件和正文均加密', '否': '不加密', '仅附件': '仅附件加密'},
-        'cross_mail': {'是': '开启', '否': '关闭'},
         'autostart': {'是': '开启', '否': '关闭'},
     }
 
@@ -1687,10 +1681,6 @@ def settings(folder, old, new, mail_pw, api_pw):
             brief.append("移除屏蔽词：" + "、".join(_word(w) for w in removed_w))
     if old.get("guard_prompt") != new.get("guard_prompt"):
         brief.append(f"安全提示词模板已更新（{len(str(new.get('guard_prompt') or ''))} 字）")
-    if after - before:
-        brief.append("新增授权：" + ", ".join(sorted(after - before)))
-    if before - after:
-        brief.append("移除授权：" + ", ".join(sorted(before - after)))
     text = " · ".join(brief)
     info = f"{getpass.getuser()} · {new['account']} · {text}"
     with closing(sqlite3.connect(folder / "queue.db", timeout=10)) as db, db:

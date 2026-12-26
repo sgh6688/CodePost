@@ -1,6 +1,5 @@
 """One-shot diagnostics; never use the job queue or advance its IMAP cursor."""
-import secrets, sqlite3, time, json, re
-from contextlib import closing, contextmanager
+import secrets
 from copy import copy
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -61,54 +60,9 @@ def _matches(c, sent, m, stage):
             and post.body(m) == expected)
 
 
-def _scope(c):
-    return json.dumps([c['account'],c.get('login',''),c['imap'],c['imap_port'],c['imap_mode']])
-
-
-@contextmanager
-def _store(path):
-    with closing(sqlite3.connect(path,timeout=1)) as db, db:
-        db.execute('CREATE TABLE IF NOT EXISTS probes(scope TEXT, target TEXT, subject TEXT, mid TEXT, created REAL, PRIMARY KEY(scope,target))')
-        db.execute('DELETE FROM probes WHERE created < ?', (time.time()-7*86400,))
-        yield db
-
-
-def _records(c,path):
-    if not path.exists():
-        return {}
-    with _store(path) as db:
-        return {t:(s,m) for t,s,m in db.execute('SELECT target,subject,mid FROM probes WHERE scope=?',(_scope(c),)) if t in c['allow'] and t!=c['account']}
-
-
-def pending_targets(c,path):
-    return set(_records(c,path))
-
-
-def verify(c,pw,targets,emit,cancel,store):
-    post.validate(c)
-    if not targets or any(t not in c['allow'] or t==c['account'] for t in targets):
-        raise ValueError('请选择待校验的其他授权邮箱')
-    rows=_records(c,store)
-    pending={}
-    for t in targets:
-        if t not in rows:
-            emit('通信',t+' · 没有待校验的测试信','WARN')
-            continue
-        subject,mid=rows[t]
-        if not re.fullmatch(_PREFIX+'[0-9a-f]{32}',subject):
-            raise post.ChannelError('测试编号异常，请重新发送测试信')
-        sent=EmailMessage()
-        sent['Subject'],sent['Message-ID'],sent['To']=subject,mid,t
-        pending[t]=sent
-    def verified(t):
-        with _store(store) as db:
-            db.execute('DELETE FROM probes WHERE scope=? AND target=? AND subject=?',(_scope(c),t,rows[t][0]))
-    _wait(c,pw,pending,emit,cancel,verified=verified)
-
-
-def _wait(c, pw, pending, emit, cancel, stage='', verified=None):
+def _wait(c, pw, pending, emit, cancel, stage=''):
     area = '全链路' if stage else '通信'
-    for i in range(1 if verified else _ROUNDS):
+    for i in range(_ROUNDS):
         if not pending or cancel.is_set() or (i and cancel.wait(5)):
             return
         emit(area,f'{stage} IMAP 查询 · 第 {i+1} 轮 · 待验 {len(pending)} 封','INFO')
@@ -133,14 +87,11 @@ def _wait(c, pw, pending, emit, cancel, stage='', verified=None):
                     if matched:
                         if stage:
                             return m
-                        if verified:
-                            verified(target)
                         emit(area, target + ' · 收件验证通过', 'INFO')
                         del pending[target]
                         break
     for target in pending:
-        tail = (stage + '待确认') if stage or not verified else '待确认 · 尚未收到合格回复，请对方回复后再点「校验回复」'
-        emit(area, target + ' · ' + tail, 'WARN')
+        emit(area, target + ' · ' + (stage + '待确认' if stage else '待确认'), 'WARN')
 
 
 def _chain(c, pw, service_factory, emit, cancel):
@@ -189,11 +140,9 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
     targets = list(dict.fromkeys(targets))
     if type(full) is not bool or not (targets or full):
         raise ValueError('请选择通信邮箱或明确启用全链路测试')
-    if any(t not in c['allow'] for t in targets):
-        raise ValueError('仅可选择允许通信的邮箱')
-    if full and c['account'] not in c['allow']:
-        raise ValueError('全链路测试需先允许通道自身邮箱')
-
+    # Single mailbox: the channel address is the only allowed target.
+    if any(t != c['account'] for t in targets):
+        raise ValueError('仅可向通道邮箱自身发起测试')
     if full and targets and targets != [c['account']]:
         raise ValueError('全链路测试仅可发送至通道自身邮箱')
     if cancel.is_set():
@@ -207,11 +156,6 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
             emit('全链路', '诊断中断 · '+reason(exc)+' · 执行状态未知，请核对收件箱和会话，不自动重试', 'WARN')
         return
 
-    if any(t!=c['account'] for t in targets):
-        if store is None:
-            raise ValueError('缺少通信测试记录位置')
-        with _store(store):
-            pass
     pending = {}
     for target in targets:
         if cancel.is_set():
@@ -225,18 +169,8 @@ def run(c, pw, targets, full, service_factory, emit, cancel, store=None):
         except Exception as exc:
             emit('通信', target + ' · SMTP 提交状态未知，不自动重发 · '+reason(exc), 'WARN')
         else:
-            if target == c['account']:
-                pending[target]=sent
-                emit('通信',target+' · SMTP 已接收，等待自收','INFO')
-            else:
-                try:
-                    with _store(store) as db:
-                        db.execute('INSERT OR REPLACE INTO probes VALUES(?,?,?,?,?)',
-                                   (_scope(c),target,str(sent['Subject']),str(sent['Message-ID']),time.time()))
-                except sqlite3.Error as exc:
-                    emit('通信',target+' · SMTP 已接收，但无法保存本次编号，请人工核对，不自动重发 · '+reason(exc),'ERROR')
-                else:
-                    emit('通信',target+' · SMTP 已接收，请在对方回复后点击「校验回复」','INFO')
+            pending[target]=sent
+            emit('通信',target+' · SMTP 已接收，等待自收','INFO')
     try:
         _wait(c, pw, pending, emit, cancel)
     except Exception as exc:

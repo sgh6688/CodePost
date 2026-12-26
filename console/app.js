@@ -748,8 +748,8 @@ async function renderSecurity(){
       }catch{auditAction('keyError');status.textContent='无法读取口令，请重新读取设置或从飞笺重新打开控制台。'}
       finally{btn.disabled=false}
     };
-    card('跨邮箱续接 · '+(data.cross?'开启':'关闭'),(data.cross?'白名单邮箱可直接回复飞笺答复并共享该会话。':'仅发起邮箱可继续原会话。')+'只回本轮发件人；补口令仅限收到提示的邮箱。');
     card('另起任务','回复时在新增正文首行单独写“新建会话”，下一行写完整要求。只使用本轮正文和附件，不继承原会话。');
+    card('追问方式','请直接回复飞笺最近的答复；回复自己的原信不会执行，会收到固定处理提示。3.0.0 起只有通道邮箱本人能提交任务。');
   }catch{if(version===securityVersion){auditAction('policyError');status.textContent='无法读取设置。请确认已保存设置，并从本机飞笺面板重新打开控制台。'}}
 }
 window.addEventListener('pagehide',clearPolicy);

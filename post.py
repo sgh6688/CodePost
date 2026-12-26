@@ -155,8 +155,6 @@ def validate(c):
         raise ValueError(f"附件上限：请填写 1–{MAX_MAIL_MB} 之间的整数（MB）")
     if c.get('progress_notice', '关闭') not in ('关闭', '5分钟', '5和30分钟'):
         raise ValueError('进度提醒：请选择关闭、5分钟或5和30分钟')
-    if c.get('cross_mail', '否') not in ('是', '否'):
-        raise ValueError('跨邮箱续接：请选择是或否')
     if c.get('autostart', '否') not in ('是', '否'):
         raise ValueError('开机自启动：请选择是或否')
     keep = c.get('autostart_keep', '')
@@ -178,16 +176,8 @@ def validate(c):
     template = c.get("guard_prompt", guard.DEFAULT_PROMPT)
     if not isinstance(template, str) or len(template) > GUARD_PROMPT_MAX:
         raise ValueError(f"安全提示词模板：不超过 {GUARD_PROMPT_MAX} 个字符")
-    if not isinstance(c.get("allow"), list) or not c["allow"]:
-        raise ValueError("允许通信的邮箱不能为空")
-    for i, a in enumerate(c["allow"], 1):
-        if (
-            not re.fullmatch(ADDRESS, a)
-            or a in c["allow"][: i - 1]
-        ):
-            raise ValueError(
-                f"允许通信的邮箱第 {i} 行：请填写完整且不重复的邮箱地址"
-            )
+    if not isinstance(c.get("allow"), list) or c["allow"] != [c["account"]]:
+        raise ValueError("授权发件人必须且只能是通道邮箱本人")
     if not c.get("key", "").strip() or not c["key"].isprintable():
         raise ValueError("邮件主题标记不能为空或包含控制字符")
     if 'workspace' in c:
@@ -231,7 +221,7 @@ def admit(m, c, emit=lambda *args: None):
                       if len(m.get_all("From", [])) == 1 and len(m["From"].addresses) == 1 else "")
         except Exception:
             sender = ""
-        if sender and sender in c.get("allow", ()):
+        if sender and sender == c["account"]:
             detail += " · " + _who(sender, str(m.get("Subject", "")))
             emit("收件", _detail(detail), "INFO")
         else:
@@ -264,8 +254,8 @@ def admit(m, c, emit=lambda *args: None):
     a = f.addresses[0].addr_spec
     if not re.fullmatch(ADDRESS, a):
         return reject("发件人格式异常")
-    if a not in c["allow"]:
-        return reject("不在白名单")
+    if a != c["account"]:
+        return reject("发件人不是通道邮箱本人")
     if c["key"] not in str(m["Subject"]) or not _message_id(m):
         return reject("主题标记或邮件标识不符合")
     if (
@@ -993,7 +983,7 @@ def _query_text(db, row):
 
 def _query_notice(db, c, row, send, emit):
     status = '未发送'
-    if send and row['owner'] in c['allow'] and c['key'] in row['subject']:
+    if send and row['owner'] == c['account'] and c['key'] in row['subject']:
         try:
             send(reply(dict(row, subject='飞笺只读查询', result=_query_text(db, row))))
         except NotSent:
@@ -1051,8 +1041,8 @@ def _rate_notice(db, c, iid, owner, subject, mid, rid, send_notice, emit):
     )
 
 
-CROSS_OFF = '当前未开启跨邮箱续接，本次任务未执行。请用发起任务的邮箱回复飞笺原答复，或新建带主题标记的邮件并说明上下文。'
-CROSS_INVALID = '无法确认跨邮箱续接权限，本次任务未执行。请直接回复飞笺答复，或新建带主题标记的邮件并说明上下文。'
+# 3.0.0：只有通道邮箱本人能发任务并续接自己的会话，不再有多发件人白名单。
+CROSS_OFF = '只有通道邮箱本人能续接自己的任务，本次任务未执行。请用通道邮箱直接回复飞笺答复，或新建带主题标记的邮件并说明上下文。'
 
 ANTI_LOOP_TEXT = (
     '已收到你的邮件，但本次任务未执行。\n\n'
@@ -1089,12 +1079,7 @@ def resolve_parent(db, c, sender, parent, subject):
     sid = row['sid']
     origin = session_owner(db, c['account'], sid) if sid else row['owner']
     if sender != row['owner'] or sender != origin:
-        if c.get('cross_mail') != '是':
-            return None, False, CROSS_OFF
-        if (re.match(r'^(?:(?:re|回复|答复)\s*[:：]\s*)*(?:转发|fw|fwd)\s*[:：]', subject, re.I)
-                or parent != row['rid'] or row['delivery'] != 'SMTP已接收' or not sid
-                or origin not in c['allow'] or row['owner'] not in c['allow']):
-            return None, False, CROSS_INVALID
+        return None, False, CROSS_OFF
     if row['state'] not in ('已有答复', '安全拦截'):
         return none
     return sid, not sid and row['state'] == '安全拦截', None
@@ -1124,8 +1109,7 @@ def reference_state(db, c, sender, parent, current=None):
     same-sender predecessor is 'waiting'. Terminal outcomes get a controlled
     reason so the follower is not executed blindly or given a migration hint.
     """
-    if (not parent or parent == '?' or sender == c['account']
-            or sender not in c.get('allow', ())):
+    if not parent or parent == '?':
         return None
     rows = db.execute(
         """SELECT j.rowid,j.owner,j.state,j.sid,x.phase FROM jobs j
@@ -1768,8 +1752,8 @@ def _process(db, c, create, ask, send, emit, j, lane, channel=None):
     emit('队列', f"#{j['rowid']} 取出任务 · {j['state']} / {j['delivery']} · 已失败 {j['attempt']} 次", 'INFO')
     envelope = db.execute('SELECT encrypted FROM envelopes WHERE job=? AND waiting=0', (j['rowid'],)).fetchone()
     encrypted = envelope[0] if envelope else 0
-    if j["owner"] not in c["allow"] or c["key"] not in j["subject"]:
-        why = "发件人不在授权名单" if j["owner"] not in c["allow"] else "主题标记已变更"
+    if j["owner"] != c["account"] or c["key"] not in j["subject"]:
+        why = "发件人不是通道邮箱本人" if j["owner"] != c["account"] else "主题标记已变更"
         emit("收件", f"#{j['rowid']} 未回复 · 原因：{why} · 任务已取消", "WARN")
         if encrypted:
             sealed.forget(j["rid"])
@@ -2396,7 +2380,7 @@ def retry(db, c, number):
             db.execute('BEGIN IMMEDIATE')
         row = db.execute("SELECT owner,subject FROM jobs WHERE rowid=? AND account=? "
                          "AND rowid NOT IN (SELECT job FROM claims)", (number, c['account'])).fetchone()
-        if not row or row[0] not in c['allow'] or c['key'] not in (row[1] or ''):
+        if not row or row[0] != c['account'] or c['key'] not in (row[1] or ''):
             return False
         return (
             db.execute(

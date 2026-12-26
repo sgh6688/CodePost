@@ -65,14 +65,14 @@ class DiagPaging(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.diag_page(self.home, bad_data)
 
-    def test_settings_lists_authorized_addresses_and_words(self):
-        old = dict(C, allow=['a@example.org', 'b@example.org'], guard_words='旧词\n密码本')
-        new = dict(C, allow=['a@example.org', 'c@example.org'],
-                   guard_words='新词\n密码本\n另一个')
+    def test_settings_lists_guard_words_only(self):
+        # 3.0.0: only the channel mailbox may send tasks, so there is no
+        # configurable authorization list to report.
+        old = dict(C, guard_words='旧词\n密码本')
+        new = dict(C, guard_words='新词\n密码本\n另一个')
         audit.settings(self.home, old, new, True, False)
         text = audit.log_path(self.home, 'system').read_text(encoding='utf8')
-        self.assertIn('新增授权：c@example.org', text)
-        self.assertIn('移除授权：b@example.org', text)
+        self.assertNotIn('授权', text)
         self.assertIn('新增屏蔽词：', text)
         self.assertIn('新词', text)
         self.assertIn('另一个', text)

@@ -16,7 +16,7 @@ class IntakeDetail(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = self.enterContext(closing(post.open_db(self.tmp / "queue.db")))
-        self.c = dict(C, allow=[A, SELF])
+        self.c = dict(C, allow=[SELF])
 
     def test_forwarded_self_mail_with_foreign_reference_is_new_task(self):
         logs = []

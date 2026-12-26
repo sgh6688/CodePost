@@ -223,7 +223,7 @@ def _rate(db, c, send, emit):
     if row['disposition'] == '只读查询':
         post._query_notice(db, c, row, send, emit)
         return True
-    allowed = row['owner'] in c['allow'] and c['key'] in row['subject']
+    allowed = row['owner'] == c['account'] and c['key'] in row['subject']
     post._rate_notice(db, c, row['id'], row['owner'], row['subject'], row['mid'], row['rid'],
                       send if allowed else None, emit)
     return True
@@ -238,7 +238,7 @@ def _progress(db, c, send, emit, stop):
         FROM claims x JOIN jobs j ON j.rowid=x.job WHERE x.phase='model' AND x.cancelled=0
         AND j.state='处理中' AND j.account=?"""
     for row in db.execute(active, (c['account'],)).fetchall():
-        if row['owner'] not in c['allow'] or c['key'] not in row['subject']:
+        if row['owner'] != c['account'] or c['key'] not in row['subject']:
             continue
         elapsed = int(time.time() - row['started'])
         if elapsed >= row['minutes'] * 60 or elapsed // 60 not in thresholds:

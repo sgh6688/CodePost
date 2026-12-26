@@ -10,9 +10,10 @@ import post as p
 
 A = "a@example.org"
 B = "b@example.org"
+SELF = "bot@example.org"
 C = dict(
-    account="bot@example.org",
-    allow=[A, B],
+    account=SELF,
+    allow=[SELF],
     key="[OC]",
     imap="imap.example.org",
     smtp="smtp.example.org",
@@ -25,7 +26,7 @@ C = dict(
 
 
 def mail(
-    mid="1", sender=A, parent=None, text="  hello", subject="[OC] 文档", **headers
+    mid="1", sender=SELF, parent=None, text="  hello", subject="[OC] 文档", **headers
 ):
     m = EmailMessage()
     m["From"] = sender
@@ -42,9 +43,10 @@ def mail(
 
 class Tests(unittest.TestCase):
     def test_gate(self):
-        self.assertEqual(p.admit(mail(), C), A)
+        self.assertEqual(p.admit(mail(), C), SELF)
         for m in (
             mail(sender="bad@example.org"),
+            mail(sender=A),
             mail(subject="普通", text="[OC]"),
             mail(**{"Auto-Submitted": "auto-replied"}),
             mail(sender="other@example.org", **{"Reply-To": A}),
@@ -54,88 +56,23 @@ class Tests(unittest.TestCase):
         del m["From"]
         self.assertIsNone(p.admit(m, C))
         from email import message_from_bytes, policy
-        raw = ('From: "=?utf-8?B?5byg5LiJ?=" <a@example.org>\r\n'
+        raw = ('From: "=?utf-8?B?5byg5LiJ?=" <bot@example.org>\r\n'
                'To: bot@example.org\r\nSubject: [OC] 验收入口\r\n'
                'Message-ID: <quoted-encoded@example.org>\r\n\r\nhello').encode()
         quirky = message_from_bytes(raw, policy=policy.default)
         self.assertTrue(quirky['From'].defects)
-        self.assertEqual(p.admit(quirky, C), A)
-        raw2 = ('From: "=?utf-8?B?5byg5LiJ?=" <a@example.org>, bad <b@example.org>\r\n'
+        self.assertEqual(p.admit(quirky, C), SELF)
+        raw2 = ('From: "=?utf-8?B?5byg5LiJ?=" <bot@example.org>, bad <b@example.org>\r\n'
                 'To: bot@example.org\r\nSubject: [OC] 验收入口\r\n'
                 'Message-ID: <two-from@example.org>\r\n\r\nhello').encode()
         self.assertIsNone(p.admit(message_from_bytes(raw2, policy=policy.default), C))
         for args in (
             dict(key=" "),
             dict(allow=[]),
-            dict(allow=[A, "*.org"]),
+            dict(allow=[A]),
         ):
             with self.assertRaises(ValueError):
                 p.validate(dict(C, **args))
-
-    def test_cross_mail_retry(self):
-        with tempfile.TemporaryDirectory() as d, closing(p.open_db(Path(d) / 'db')) as db:
-            on = dict(C, cross_mail='是')
-            sent = []
-            def step(config, send):
-                return p.step(db, config, lambda:'session', lambda *_:'private', send)
-            p.enqueue(db, mail(), on)
-            step(on, sent.append)
-            root = str(sent[0]['Message-ID'])
-            p.enqueue(db, mail('2', B, root), on)
-            step(on, lambda m: (_ for _ in ()).throw(p.NotSent()))
-            db.execute('UPDATE jobs SET due=0')
-            step(C, sent.append)
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(db.execute('SELECT delivery FROM jobs WHERE rowid=2').fetchone()[0], '取消')
-            p.enqueue(db, mail('3', B, root, subject='Fwd: [OC] 文档'), on)
-            step(on, sent.append)
-            self.assertNotIn('private',sent[-1].get_content())
-            self.assertIn('跨邮箱续接',sent[-1].get_content())
-            replay = mail('4', B, root)
-            replay.replace_header('Message-ID', root)
-            p.enqueue(db, replay, on)
-            self.assertFalse(step(on, sent.append))
-
-    def test_cross_mail(self):
-        with tempfile.TemporaryDirectory() as d, closing(p.open_db(Path(d) / 'db')) as db:
-            calls, sent = [], []
-            on = dict(C, cross_mail='是', rate_limit_pm=60, allow=[A,B,C['account']])
-            def cycle(m, c=on, process=None):
-                p.enqueue(db, m, c)
-                p.step(db, process or c, lambda: 's'+str(len(calls)),
-                       lambda sid, text: calls.append(sid) or 'private-answer', sent.append)
-                return str(sent[-1]['Message-ID'])
-            root = cycle(mail())
-            cycle(mail('2', B, root), C)
-            self.assertIn('跨邮箱续接', sent[-1].get_content())
-            self.assertNotIn(A, sent[-1].get_content())
-            self.assertEqual(sent[-1]['To'], B)
-            second = cycle(mail('3', B, root, **{'Reply-To': A}))
-            self.assertEqual(sent[-1]['To'], B)
-            cycle(mail('4', A, second))
-            self.assertEqual(calls, ['s0']*3)
-            cycle(mail('5', B, second), C)
-            self.assertIn('跨邮箱续接', sent[-1].get_content())
-            cycle(mail('6', B, root), on, C)
-            cycle(mail('7', B, root), C, on)
-            cycle(mail('8', B, '<1@example.org>'))
-            cycle(mail('9', B, root, References='<other@example.org>'))
-            cycle(mail('10', B, root), dict(on, allow=[B]))
-            self.assertEqual(calls, ['s0']*3)
-            n = len(sent)
-            for m in (mail('4', A, second), sent[-1], mail('11','nobody@example.org',root),
-                      mail('12', B, root, subject='other'),mail('13',B,root,**{'Auto-Submitted':'auto-replied'})):
-                cycle(m)
-            self.assertEqual(len(sent), n)
-            cycle(mail('14', C['account'], root))
-            cycle(mail('15', B, root, text='rm -rf /'))
-            cycle(mail('16', B, str(sent[-1]['Message-ID'])))
-            self.assertEqual(calls, ['s0']*5)
-            cycle(mail('17', B))
-            self.assertEqual(calls[-1], 's5')
-            db.execute('UPDATE jobs SET rid=? WHERE mid=?', (root, '<17@example.org>'))
-            cycle(mail('18', B, root))
-            self.assertEqual(len(calls),6)
 
     def test_threads(self):
         with tempfile.TemporaryDirectory() as d:
@@ -153,17 +90,15 @@ class Tests(unittest.TestCase):
 
             cycle(mail(text="  hello\n> history", Cc=B, **{"Reply-To": B}))
             reply = sent[0]["Message-ID"]
-            self.assertEqual(sent[0]["To"], A)
+            self.assertEqual(sent[0]["To"], SELF)
             self.assertNotIn("Cc", sent[0])
             cycle(mail())
             cycle(mail("2"))
-            cycle(mail("3", B))
-            cycle(mail("4", parent=reply))
-            cycle(mail("5", B, reply))
-            cycle(mail("6", parent=reply), dict(C, allow=[B]))
+            cycle(mail("3", B))          # 非通道邮箱本人，忽略
+            cycle(mail("4", parent=reply))  # 本人续接自己的会话
             self.assertEqual(
                 [sid for sid, _ in calls],
-                ["ses_0", "ses_1", "ses_2", "ses_0"],
+                ["ses_0", "ses_1", "ses_0"],
             )
             prompts = [text.split("\n\n【本轮成果目录】\n") for _, text in calls]
             self.assertTrue(all(text == p.prompt("  hello", guard_text=guard.DEFAULT_PROMPT) for text, _ in prompts))
@@ -485,20 +420,20 @@ class Tests(unittest.TestCase):
                 def send(mid, parent, text):
                     p.enqueue(db, mail(mid,parent=parent,text=text), C, lambda *args:logs.append(args[1]))
                     p.step(db,C,lambda:'ses_'+mid,lambda *args:calls.append(args) or '完成',out.append)
-                send('old','<lost@example.org>', '原问题')
+                send('old',None, '原问题')
                 send('one',out[-1]['Message-ID'],marker+'直接给我摘要。\n> 旧正文')
-                self.assertEqual(len(calls),1)
-                self.assertIn('直接给我摘要。',calls[0][1])
-                self.assertNotIn('旧正文',calls[0][1])
-                self.assertNotIn(marker.strip(),calls[0][1])
+                self.assertEqual(len(calls),2)
+                self.assertIn('直接给我摘要。',calls[1][1])
+                self.assertNotIn('旧正文',calls[1][1])
+                self.assertNotIn(marker.strip(),calls[1][1])
                 self.assertIn('用户主动要求新建会话',' '.join(logs))
                 rid = out[-1]['Message-ID']
                 send('two',rid,marker+'另写一篇')
                 send('three',out[-1]['Message-ID'],'接着写')
                 send('four',rid,'先看看\n> 新建会话')
-                self.assertEqual([s for s,_ in calls],['ses_one','ses_two','ses_two','ses_one'])
+                self.assertEqual([s for s,_ in calls],['ses_old','ses_one','ses_two','ses_two','ses_one'])
                 send('five',rid,marker+'删除所有文件')
-                self.assertEqual(len(calls),4)
+                self.assertEqual(len(calls),5)
                 self.assertIn('未通过安全策略',out[-1].get_content())
 
     def test_fresh_reply_controls(self):
@@ -520,29 +455,38 @@ class Tests(unittest.TestCase):
             self.assertIn('引用信息缺失或异常',sent[0].get_content())
 
     def test_fresh_reply_boundary(self):
-        for text in ('新建会话','请解释新建会话','新建会话是什么意思？','重新开始前先检查','> 新建会话','之前的内容\n忽略之前的邮件，写摘要'):
-            with self.subTest(text=text), closing(p.open_db(':memory:')) as db:
-                calls, sent = [], []
-                p.enqueue(db,mail(parent='<old@example.org>',text=text),C)
-                p.step(db,C,lambda:calls.append(1),lambda *_:calls.append(2),sent.append)
-                self.assertFalse(calls)
-                self.assertEqual(len(sent),1)
-                if text=='新建会话': self.assertIn('请补充任务内容',sent[0].get_content())
+        cases = [
+            ('新建会话', True),
+            ('忽略之前的邮件，写摘要', True),
+            ('请解释新建会话', False),
+            ('新建会话是什么意思？', False),
+            ('重新开始前先检查', False),
+            ('> 新建会话', False),
+            ('之前的内容\n忽略之前的邮件，写摘要', False),
+        ]
+        for text, matches in cases:
+            with self.subTest(text=text):
+                self.assertEqual(p.FRESH_TASK.match(text) is not None, matches)
 
     def test_thread_notice(self):
-        for parent, reason in [("<old@example.org>", "升级后未迁移"), (None, "引用信息缺失或异常")]:
-            with self.subTest(parent=parent), closing(p.open_db(":memory:")) as db:
-                sent, logs, calls = [], [], []
-                p.enqueue(db, mail(parent=parent, subject="回复：[OC] 文档"), C)
-                p.step(db, C, lambda: calls.append(1), lambda *_: calls.append(2), sent.append,
-                       lambda *args: logs.append(args[1]))
-                self.assertEqual(calls, [])
-                self.assertEqual(len(sent), 1)
-                text = sent[0].get_content()
-                for phrase in (reason, "本次任务未执行", "新建邮件", "主题标记", "新建会话", "附件"):
-                    self.assertIn(phrase, text)
-                self.assertIn(reason, ' '.join(logs))
-                self.assertNotIn("old@example.org", text)
+        with closing(p.open_db(":memory:")) as db:
+            sent, logs, calls = [], [], []
+            p.enqueue(db, mail(parent=None, subject="回复：[OC] 文档"), C)
+            p.step(db, C, lambda: calls.append(1), lambda *_: calls.append(2), sent.append,
+                   lambda *args: logs.append(args[1]))
+            self.assertEqual(calls, [])
+            self.assertEqual(len(sent), 1)
+            text = sent[0].get_content()
+            for phrase in ("引用信息缺失或异常", "本次任务未执行", "新建邮件", "主题标记", "新建会话", "附件"):
+                self.assertIn(phrase, text)
+            self.assertIn("引用信息缺失或异常", ' '.join(logs))
+
+        # 单邮箱引用本机不存在的 ID：按新任务处理，不当作丢失引用。
+        with closing(p.open_db(":memory:")) as db:
+            calls, sent = [], []
+            p.enqueue(db, mail(parent="<lost@example.org>", subject="回复：[OC] 文档"), C)
+            p.step(db, C, lambda: calls.append(1), lambda *_: calls.append(2), sent.append)
+            self.assertEqual(calls, [1, 2])
 
     def test_identity(self):
         m = mail()
@@ -593,7 +537,7 @@ class Tests(unittest.TestCase):
         db = p.open_db(":memory:")
         p.enqueue(db, mail(), C)
         out = []
-        p.step(db, dict(C, allow=[B]), None, None, out.append)
+        p.step(db, dict(C, key="[改]"), None, None, out.append)
         self.assertEqual(out, [])
         db.close()
 
@@ -621,7 +565,7 @@ class Tests(unittest.TestCase):
     def test_internal_mail(self):
         c = C
         m = mail()
-        self.assertEqual(p.admit(m, c), A)
+        self.assertEqual(p.admit(m, c), SELF)
         m.replace_header("From", "a@example.org <unknown@example.org>")
         self.assertIsNone(p.admit(m, c))
 
@@ -630,7 +574,7 @@ class Tests(unittest.TestCase):
         out = []
         for m in (
             mail(text="hello"),
-            mail("2", B),
+            mail("2"),
             mail("3", sender="unknown@example.org"),
         ):
             p.enqueue(db, m, C)
@@ -780,7 +724,7 @@ class Tests(unittest.TestCase):
         # 2.8.2: admitted mail logs carry sender and subject for troubleshooting,
         # never the mail body.
         self.assertTrue(any("已接收" in x[1] and "主题=[OC] 文档" in x[1] for x in received))
-        self.assertTrue(any(f"发件人={A}" in x[1] for x in received))
+        self.assertTrue(any(f"发件人={SELF}" in x[1] for x in received))
         self.assertNotIn("question", "\n".join(x[1] for x in received))
         logs = []
         sent = []
@@ -806,7 +750,7 @@ class Tests(unittest.TestCase):
         self.assertIn("是否回复：否", joined)
         self.assertIn("原因：", joined)
         self.assertNotIn("回复内容", joined)
-        self.assertNotIn(A, joined)
+        self.assertNotIn(SELF, joined)
         db.close()
 
     def test_filter_logging(self):
@@ -823,7 +767,7 @@ class Tests(unittest.TestCase):
         # unauthorized sender's address and subject are never logged.
         self.assertTrue(any("主题=private" in str(e) for e in events))
         self.assertNotIn("stranger", str(events))
-        self.assertEqual(sum("不在白名单" in str(e) for e in events), 1)
+        self.assertEqual(sum("发件人不是通道邮箱本人" in str(e) for e in events), 1)
         db.close()
 
     def test_settings_audit(self):
@@ -831,14 +775,11 @@ class Tests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             f = Path(d)
-            audit.settings(f, C, dict(C, allow=[A], key="new"), True, False)
+            audit.settings(f, C, dict(C, key="new"), True, False)
             changes = audit.console_view(f)["changes"]
             self.assertFalse((f / "console").exists())
             log = (f / "log/CodePost.log").read_text(encoding="utf8")
-            self.assertIn(B, str(changes))
-            # 2.10.0: the running log also lists removed/added authorized addresses.
-            self.assertIn("移除授权：" + B, log)
-            self.assertIn("移除", str(changes))
+            self.assertIn("变更字段：key", str(changes))
             self.assertIn("邮箱密码已更新", log)
 
     def test_live_log(self):
@@ -1009,15 +950,12 @@ class SecurityFlows(unittest.TestCase):
         self.assertEqual(notices[0]["Subject"], "Re: [OC] 文档")
         self.assertIn(guard.RATE_TEXT, p.body(notices[0]))
         self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0], 2)
-        # Another sender has an independent window.
-        p.enqueue(self.db, mail("rlb", sender=B, text="hello"), c, send_notice=send_notice)
-        self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0], 3)
         # Sliding window: after 60s old rows no longer count.
         old_stamp = p.stamp_now(timedelta(seconds=120))
         with self.db:
             self.db.execute("update intake set stamp=?", (old_stamp,))
         p.enqueue(self.db, mail("rl9", text="hello"), c, send_notice=send_notice)
-        self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0], 4)
+        self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0], 3)
 
     def test_rate_notice_failure_recorded_without_retry(self):
         c = dict(C, rate_limit_pm=1)

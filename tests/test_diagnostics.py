@@ -23,7 +23,7 @@ class Diagnostics(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0],0)
 
     def setUp(self):
-        self.c = dict(account=ME, allow=[ME, A, B], key='[问]',
+        self.c = dict(account=ME, allow=[ME], key='[问]',
                       imap='mail.example.org', imap_port=993, imap_mode='TLS',
                       smtp='mail.example.org', smtp_port=465, smtp_mode='TLS')
         import tempfile, pathlib
@@ -53,91 +53,12 @@ class Diagnostics(unittest.TestCase):
               lambda *row: self.logs.append(row), self.cancel, store=self.store)
         return str(self.logs)
 
-    def verify(self, *targets):
-        d.verify(self.c, 'private', targets, lambda *row:self.logs.append(row), self.cancel, self.store)
-        return str(self.logs)
-
-    def test_manual_repeat(self):
-        self.check([A])
-        self.box.uid.assert_not_called()
-        self.assertEqual(d.pending_targets(self.c,self.store),{A})
-        for n in (1,2):
-            self.assertIn('待确认',self.verify(A))
-            self.assertEqual(self.box.uid.call_count,n)
-        self.smtp.assert_called_once()
-        self.assertFalse(d.pending_targets(dict(self.c,account=B),self.store))
-        self.c['allow'].remove(A)
-        with self.assertRaises(ValueError):self.verify(A)
-        self.assertEqual(self.box.uid.call_count,2)
-
-    def test_replace_expire(self):
-        self.check([A])
-        self.check([A])
-        self.verify(A)
-        self.assertEqual(self.box.uid.call_args.args[-1],self.sent[-1]['Subject'])
-        import time
-        with patch('diagnostics.time.time',return_value=time.time()+8*86400):
-            self.assertFalse(d.pending_targets(self.c,self.store))
-            self.verify(A)
-        self.box.uid.assert_called_once()
-        self.assertEqual(self.smtp.call_count,2)
-
     def test_self(self):
         self.assertIn('通过', self.check([ME, ME]))
         self.assertEqual([m['To'] for m in self.sent], [ME])
         self.assertTrue(d.is_diagnostic(self.sent[0]))
         self.assertIn(post.SIGNATURE, self.sent[0].get_content().replace('\r\n', '\n'))
         self.factory.assert_not_called()
-
-    @patch.object(d, '_ROUNDS', 1)
-    def test_human(self):
-        def deliver(c, pw, m):
-            self.send(c, pw, m)
-            r = EmailMessage()
-            r['From'], r['To'] = m['To'], ME
-            r['Subject'] = '回复: ' + str(m['Subject'])
-            r['In-Reply-To'] = m['Message-ID']
-            r['Message-ID'] = '<reply@example.org>'
-            r.set_content('收到\n> 原文')
-            self.assertTrue(d.is_diagnostic(r))
-            self.mail.append(r)
-        self.smtp.side_effect = deliver
-        self.check([A, B])
-        self.box.uid.assert_not_called()
-        logs=self.verify(A,B)
-        self.assertFalse(d.pending_targets(self.c,self.store))
-        self.assertEqual([m['To'] for m in self.sent], [A, B])
-        self.assertEqual(len({m['Subject'] for m in self.sent}), 2)
-        for m in self.sent:
-            self.assertIn(post.SIGNATURE, m.get_content().replace('\r\n', '\n'))
-        self.assertEqual(logs.count('通过'), 2)
-        for m in self.sent:
-            self.assertNotIn(m['Subject'], logs)
-            self.assertNotIn(self.c['key'], str(m))
-        self.factory.assert_not_called()
-
-    @patch.object(d, '_ROUNDS', 1)
-    def test_invalid_receipts_pending(self):
-        def deliver(c, pw, m):
-            self.send(c, pw, m)
-            for name, value in [('From', B), ('To', B), ('Auto-Submitted', 'auto-replied'),
-                                ('In-Reply-To', '<other@example.org>'), ('Message-ID', 'bad'),
-                                ('Subject', 'Re: unrelated'), ('body', '未收到'), ('body', '> 收到')]:
-                r = EmailMessage()
-                for h, v in [('From', A), ('To', ME), ('Subject', 'Re: ' + m['Subject']),
-                             ('Message-ID', '<reply@example.org>')]:
-                    r[h] = v
-                if name != 'body':
-                    del r[name]
-                    r[name] = value
-                r.set_content(value if name == 'body' else '收到')
-                self.mail.append(r)
-        self.smtp.side_effect = deliver
-        self.check([A])
-        logs=self.verify(A)
-        self.assertIn('待确认', logs)
-        self.assertNotIn('通过', logs)
-        self.assertNotIn('ERROR', logs)
 
     def test_preflight(self):
         for target in [A.upper(), 'evil@example.org', ME + ', ' + B]:
@@ -237,6 +158,6 @@ class Diagnostics(unittest.TestCase):
 
     def test_cancel_after_smtp(self):
         self.smtp.side_effect = lambda *args: self.cancel.set()
-        self.check([A, B])
+        self.check([ME])
         self.smtp.assert_called_once()
         self.box.uid.assert_not_called()

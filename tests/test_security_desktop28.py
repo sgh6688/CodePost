@@ -55,27 +55,6 @@ class ReadingNotice(unittest.TestCase):
         continued.assert_called_once(); exited.assert_not_called()
         self.assertFalse(win.winfo_exists())
 
-    def test_authorization_dialog_diff_privacy_and_cancel(self):
-        import tkinter as tk
-        root = tk.Tk()
-        self.addCleanup(root.destroy)
-        self.assertTrue(hasattr(desk, 'confirm_authorization_change'), 'authorization confirmation is missing')
-        for private in (False, True):
-            def inspect():
-                win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
-                text = '\n'.join(w.get('1.0', 'end') if isinstance(w, tk.Text) else str(w.cget('text'))
-                                 for w in walk(win) if isinstance(w, tk.Text) or 'text' in w.keys())
-                for phrase in ('确认授权邮箱变更', '新增', '移除', '邮箱白名单与邮件主题标记不能单独证明发件人身份', '授权邮箱不等于授予无限制的本机访问权限'):
-                    self.assertIn(phrase, text)
-                if private:
-                    self.assertNotIn('new@example.org', text); self.assertNotIn('old@example.org', text)
-                else:
-                    self.assertIn('new@example.org', text); self.assertIn('old@example.org', text)
-                next(w for w in walk(win) if w.winfo_class() == 'TButton' and w.cget('text') == '返回修改').invoke()
-            root.after(50, inspect)
-            self.assertFalse(desk.confirm_authorization_change(root, ['new@example.org'], ['old@example.org'], private))
-
-
 @unittest.skipUnless(os.getenv('CODEPOST_GUI_TEST'), 'requires graphical desktop')
 class StartupIntegration(unittest.TestCase):
     def run_gui(self, inspect, *, auto=False, tray_available=True):
@@ -198,44 +177,4 @@ class StartupIntegration(unittest.TestCase):
                     win.destroy()
                 finally:
                     if held: desk.lock_close(held)
-        self.run_gui(inspect)
-
-    def test_authorization_cancel_has_no_settings_credentials_registry_or_audit_mutation(self):
-        import tkinter as tk
-        def inspect(root, notice, popen, folder, tray):
-            notice.call_args.args[1]()
-            users = next(w for w in walk(root) if isinstance(w, tk.Text) and w.get('1.0', 'end-1c') == '\n'.join(C['allow']))
-            users.delete('1.0', 'end'); users.insert('1.0', 'new@example.org\n' + C['allow'][1])
-            password = next(w for w in walk(root) if w.winfo_class() == 'TEntry' and str(w.cget('show')) == '*')
-            password.insert(0, 'new-password')
-            before = (folder / 'settings.json').read_bytes()
-            with patch.object(desk, 'confirm_authorization_change', create=True, return_value=False) as confirm, \
-                 patch.object(desk, 'credential') as credential, \
-                 patch.object(desk, 'save_profile') as profile, \
-                 patch.object(desk, 'set_autostart') as registry, \
-                 patch.object(desk.audit, 'settings') as audited, \
-                 patch.object(desk, 'record') as record:
-                next(w for w in walk(root) if w.winfo_class() == 'TButton' and w.cget('text') == '保存设置').invoke()
-                confirm.assert_called_once_with(root, ['new@example.org'], [C['allow'][0]], False)
-                self.assertEqual((folder / 'settings.json').read_bytes(), before)
-                credential.assert_not_called(); profile.assert_not_called()
-                registry.assert_not_called(); audited.assert_not_called()
-                self.assertEqual(record.call_args_list, [unittest.mock.call('设置', '取消授权邮箱变更，未保存')])
-        self.run_gui(inspect)
-
-    def test_authorization_effective_list_change_confirms_once_and_unchanged_does_not(self):
-        import tkinter as tk
-        def inspect(root, notice, popen, folder, tray):
-            notice.call_args.args[1]()
-            users = next(w for w in walk(root) if isinstance(w, tk.Text) and w.get('1.0', 'end-1c') == '\n'.join(C['allow']))
-            save = next(w for w in walk(root) if w.winfo_class() == 'TButton' and w.cget('text') == '保存设置')
-            users.delete('1.0', 'end'); users.insert('1.0', '  ' + C['allow'][1] + ' \n\n' + C['allow'][0] + '  \n')
-            with patch.object(desk, 'confirm_authorization_change', create=True, return_value=True) as confirm:
-                save.invoke()
-                confirm.assert_not_called()
-                users.delete('1.0', 'end'); users.insert('1.0', 'new@example.org\n' + C['allow'][1])
-                save.invoke()
-                confirm.assert_called_once_with(root, ['new@example.org'], [C['allow'][0]], False)
-                self.assertEqual(desk.load(folder / 'settings.json')['allow'], ['new@example.org', C['allow'][1]])
-                confirm.reset_mock(); save.invoke(); confirm.assert_not_called()
         self.run_gui(inspect)
