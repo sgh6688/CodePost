@@ -37,7 +37,7 @@ def reason(e):
     if isinstance(e, p.UIDError):
         return str(e)
     if isinstance(e, FileNotFoundError) and e.args == ('opencode',):
-        return '未找到 OpenCode CLI，请在「服务器与 OpenCode」选择桌面版 resources 下的 opencode-cli.exe 或独立 opencode.exe、opencode.cmd'
+        return '未找到 OpenCode CLI，请在「运行设置」点「选择程序」，指定可信的命令行程序。'
     if isinstance(e, PermissionError):
         hint = '检查程序、工程目录权限和安全软件限制'
     elif isinstance(e, TimeoutError):

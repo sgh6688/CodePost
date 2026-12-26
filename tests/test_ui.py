@@ -232,24 +232,31 @@ class Desktop(unittest.TestCase):
                 self.assertLess(labels['安全中心'].winfo_rootx(),labels['诊断中心'].winfo_rootx())
                 self.assertFalse({'校验','历史记录','查看原文','重投失败件'} & labels.keys())
                 self.assertNotIn('检查连接',labels)
-                self.assertIn('收信间隔（秒）',labels)
+                self.assertIn('收信间隔',labels)
+                self.assertIn('秒  ·  10–900', labels)
                 self.assertIn('控制台',labels)
                 tabs=next(x for x in items if isinstance(x,ttk.Notebook))
                 positions=[]
-                for title,index in [('服务器与 OpenCode',1),('常规与启动',2),('数据存储',3),('关于',4),('邮箱与授权',0)]:
+                self.assertEqual([tabs.tab(t,'text') for t in tabs.tabs()], ['邮箱设置','运行设置','数据存储','关于'])
+                for title,index in [('运行设置',1),('数据存储',2),('关于',3),('邮箱设置',0)]:
                     nav=next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')==title)
                     nav.invoke();root.update_idletasks()
                     self.assertEqual(tabs.index('current'),index)
                     self.assertEqual(str(nav.cget('style')),'NavActive.TButton')
-                    positions.append(labels['保存设置'].winfo_y())
+                    positions.append(labels['保存设置'].winfo_rooty())
+                    for key in ('account','imap','smtp','key'):
+                        self.assertEqual(bool(buttons[key].winfo_viewable()), index == 0)
+                    for key in ('workspace','opencode_path','concurrency','timeout_minutes'):
+                        self.assertEqual(bool(buttons[key].winfo_viewable()), index == 1)
                 self.assertEqual(len(set(positions)),1)
-                next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')=='常规与启动').invoke()
+                next(w for w in items if isinstance(w,ttk.Button) and w.cget('text')=='运行设置').invoke()
                 root.update_idletasks()
                 auto_check=next(w for w in items if isinstance(w,ttk.Checkbutton) and '自动启动' in str(w.cget('text')))
                 self.assertNotIn('selected',auto_check.state())
                 self.assertIn('disabled' if os.name!='nt' else '!disabled', auto_check.state())
                 self.assertIn('进度提醒',labels)
-                self.assertIn('仅当前 Windows 用户',labels) if os.name=='nt' else None
+                if os.name == 'nt':
+                    self.assertIn('仅当前 Windows 用户', '\n'.join(labels))
                 self.assertIn('诊断中心',labels)
                 labels['保存设置'].invoke()
                 with patch('post.smtp') as smtp, patch('tkinter.messagebox.askyesno',return_value=False) as prompt:
@@ -424,8 +431,8 @@ class Desktop(unittest.TestCase):
                 panel = labels['选择目录'].master
                 tabs = panel.master
                 tabs.select(panel); root.update_idletasks()
-                hints = [w for w in panel.winfo_children() if w.winfo_class() == 'TLabel']
-                self.assertEqual(len(hints), 6)
+                hints = [w for w in panel.winfo_children() if w.winfo_class() == 'TLabel' and w.grid_info()['column']==3]
+                self.assertEqual(len(hints), 2)
                 self.assertEqual(len({w.winfo_x() for w in hints}), 1)
                 self.assertTrue(all(w.winfo_reqwidth() <= w.winfo_width() for w in hints))
                 self.assertEqual(labels['选择程序'].winfo_x(), labels['选择目录'].winfo_x())

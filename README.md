@@ -55,7 +55,7 @@
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/desktop-general.png" alt="桌面主界面" width="100%"><br><sub>桌面主界面 · 常规与启动</sub></td>
+    <td width="50%"><img src="docs/screenshots/desktop-general.png" alt="桌面主界面" width="100%"><br><sub>桌面主界面 · 邮箱设置</sub></td>
     <td width="50%"><img src="docs/screenshots/desktop-console.png" alt="控制台工作台" width="100%"><br><sub>控制台 · 工作台</sub></td>
   </tr>
 </table>

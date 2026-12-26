@@ -1363,7 +1363,7 @@ def gui():
             button.help_key=key
             button.pack(side='right',padx=(5,0))
 
-    inputs = []
+    inputs: list[tuple[ttk.Entry | ttk.Button | ttk.Checkbutton, str]] = []
     def field(box, row, col, key, label):
         caption(box,row,col,key,label)
         var = v[key] = tk.StringVar(value=defaults.get(key, ""))
@@ -1582,7 +1582,7 @@ def gui():
             sync_nav()
     nav_top = ttk.Frame(sidebar,style='Side.TFrame')
     nav_top.pack(side='top',fill='x')
-    for key,label in [('mail','邮箱与授权'),('srv','服务器与 OpenCode'),('general','常规与启动'),('data','数据存储')]:
+    for key,label in [('mail','邮箱设置'),('run','运行设置'),('data','数据存储')]:
         button = nav_buttons[key] = ttk.Button(nav_top,text=label,style='Nav.TButton',command=lambda k=key:show_page(k))
         button.pack(fill='x',pady=(0,2))
     nav_bottom = ttk.Frame(sidebar,style='Side.TFrame')
@@ -1599,11 +1599,26 @@ def gui():
     root.bind_all('<<NotebookTabChanged>>',tab_change_nav,add='+')
     bar = ttk.Frame(base)
     bar.pack(fill='x', pady=(6, 4))
-    main = ttk.Frame(tabs,padding=(16,10))
-    tabs.add(main,text='邮箱与授权')
-    page_frames['mail'] = main
-    main.columnconfigure(1,weight=1);main.columnconfigure(3,weight=1)
-    field(main, 0, 0, "account", "邮箱账号")
+    def settings_page(key, title):
+        page = ttk.Frame(tabs, padding=(12, 6))
+        tabs.add(page, text=title)
+        page_frames[key] = page
+        return page
+
+    def heading(page, row, title, columns=4):
+        line = ttk.Frame(page)
+        line.grid(row=row, column=0, columnspan=columns, sticky='ew', padx=5,
+                  pady=(10 if row else 0, 4))
+        ttk.Label(line, text=title, foreground=ACCENT, font=(face, normal[1]+1, 'bold')).pack(side='left')
+        tk.Frame(line, bg=BORDER, height=1).pack(side='left', fill='x', expand=True, padx=(12, 0))
+
+    mail_page = settings_page('mail', '邮箱设置')
+    mail_page.columnconfigure(0, weight=1)
+    heading(mail_page, 0, '通道账号', 1)
+    main = ttk.Frame(mail_page)
+    main.grid(row=1, column=0, sticky='ew')
+    main.columnconfigure((1, 3), weight=1, uniform='credentials')
+    field(main, 0, 0, 'account', '通道邮箱')
     password = field(main, 0, 2, "password", "邮箱密码")
     # The visual marker is never part of the password variable.
     mask = ttk.Label(password, text='******',font=(face,11),background='white',foreground='#365169')
@@ -1634,14 +1649,27 @@ def gui():
         except (AttributeError,ValueError,OSError):
             pass
     field(main, 1, 0, "login", "登录名（选填）")
-    field(main, 1, 2, "key", "主题标记 Key（必填）")
-    caption(main,2,0,"allow","授权发件人")
+    field(main, 1, 2, 'key', '主题标记（必填）')
+    caption(main, 2, 0, 'allow', '发件规则')
     ttk.Label(main, foreground=MUTED, font=small,
-              text='只有通道邮箱本人能通过邮件提交任务，无需配置授权名单。').grid(
+              text='只处理此邮箱发给自己、且主题含标记的任务邮件。').grid(
         row=2, column=1, columnspan=3, sticky='w', padx=5)
-    ttk.Label(main, foreground=MUTED, font=small,
-              text=r'从历史版本加载：选旧版安装目录（含 CodePost.pyw 和 data\settings.json），或含 settings.json 的用户配置目录。'
-              ).grid(row=3, column=0, columnspan=4, sticky='w', padx=5)
+
+    heading(mail_page, 2, '收发服务器', 1)
+    hosts = ttk.Frame(mail_page)
+    hosts.grid(row=3, column=0, sticky='ew')
+    hosts.columnconfigure(1, weight=1)
+    for row, (key, label) in enumerate((('imap', '收信 IMAP'), ('smtp', '发信 SMTP'))):
+        field(hosts, row, 0, key, label)
+        field(hosts, row, 2, key + '_port', '端口')
+        field(hosts, row, 4, key + '_mode', '加密')
+    limits = ttk.Frame(mail_page)
+    limits.grid(row=4, column=0, sticky='ew', pady=(6, 0))
+    limits.columnconfigure((2, 5), weight=1)
+    for col, key, label, hint in ((0, 'poll_seconds', '收信间隔', '秒  ·  10–900'),
+                                  (3, 'mail_limit_mb', '附件上限', 'MB  ·  1–200')):
+        field(limits, 0, col, key, label).configure(width=7)
+        ttk.Label(limits, text=hint, font=small, foreground=MUTED).grid(row=0, column=col+2, sticky='w')
 
     def fill(c):
         nonlocal saved_for
@@ -1662,58 +1690,47 @@ def gui():
         display_mask()
         refresh_autostart_state()
 
-    srv = ttk.Frame(tabs,padding=(16,8))
-    tabs.add(srv,text='服务器与 OpenCode')
-    page_frames['srv'] = srv
+    srv = settings_page('run', '运行设置')
     srv.columnconfigure(1, weight=1)
+    heading(srv, 0, 'OpenCode')
 
     def server_hint(row, text):
         ttk.Label(srv, text=text, foreground=MUTED, font=small, anchor='w').grid(
             row=row, column=3, columnspan=3, sticky='ew', padx=(10, 5), pady=0)
 
-    for i, k in enumerate(("imap", "smtp")):
-        field(srv, i, 0, k, k.upper() + " 服务器")
-        field(srv, i, 2, k + "_port", "端口")
-        field(srv, i, 4, k + "_mode", "加密")
-    field(srv, 2, 0, "workspace", "OpenCode 工程目录")
+    field(srv, 1, 0, 'workspace', '工程目录')
     from tkinter import filedialog
     def browse():
         folder = filedialog.askdirectory(title="选择 OpenCode 执行邮件任务的工程目录")
         record('面板', '已选择工程目录' if folder else '取消选择工程目录')
         if folder:
             v["workspace"].set(folder)
-    ttk.Button(srv, text="选择目录", command=browse).grid(row=2, column=2, sticky='ew', padx=5)
-    server_hint(2, '执行邮件任务时使用的工作目录。')
-
-    field(srv, 3, 0, "opencode_path", "OpenCode 程序路径")
+    ttk.Button(srv, text='选择目录', command=browse).grid(row=1, column=2, sticky='ew', padx=5)
+    server_hint(1, '任务执行目录')
+    field(srv, 2, 0, 'opencode_path', '程序路径')
     def choose_cli():
         filename = filedialog.askopenfilename(title="选择可信的 OpenCode 命令行程序", filetypes=[("OpenCode CLI", "*.exe *.cmd *.bat")])
         record('面板','已选择程序' if filename else '取消选择程序')
         if filename:
             v["opencode_path"].set(filename)
-    ttk.Button(srv, text="选择程序", command=choose_cli).grid(row=3, column=2, sticky='ew', padx=5)
-    server_hint(3, '留空自动查找，或选择命令行程序。')
-
-    field(srv, 4, 0, 'poll_seconds', '收信间隔（秒）')
-    server_hint(4, '默认 30 秒，范围 10–900 秒。')
-    field(srv, 5, 0, 'mail_limit_mb', '附件上限（MB）')
-    server_hint(5, '默认 20 MB，范围 1–200 MB。')
-    field(srv, 6, 0, 'concurrency', '并发上限')
-    server_hint(6, '默认 3 项，范围 1–8 项。')
-    field(srv, 7, 0, 'timeout_minutes', '任务超时（分钟）')
-    server_hint(7, '默认 60 分钟，范围 1–240 分钟。')
+    ttk.Button(srv, text='选择程序', command=choose_cli).grid(row=2, column=2, sticky='ew', padx=5)
+    server_hint(2, '留空自动查找')
     for btn in srv.winfo_children():
-        if isinstance(btn,ttk.Button):
-            inputs.append((btn,'normal'))
+        if isinstance(btn, ttk.Button):
+            inputs.append((btn, 'normal'))
 
-    general = ttk.Frame(tabs, padding=(20, 8))
-    tabs.add(general, text='常规与启动')
-    page_frames['general'] = general
-    ttk.Label(general, text='常规与启动', font=(face,15,'bold'), foreground=INK).pack(anchor='w')
-    ttk.Label(general, text='应用启动与通知偏好', foreground=MUTED, font=small).pack(anchor='w', pady=(2,10))
-    auto_box = ttk.LabelFrame(general, text='启动', padding=(12,8))
-    auto_box.pack(fill='x', pady=(0,8))
-    v['autostart'] = tk.StringVar(value=defaults.get('autostart','否'))
+    heading(srv, 3, '任务与启动')
+    options = ttk.Frame(srv)
+    options.grid(row=4, column=0, columnspan=4, sticky='ew')
+    options.columnconfigure((2, 5), weight=1)
+    for col, key, label, unit in ((0, 'concurrency', '并发上限', '项  ·  1–8'),
+                                  (3, 'timeout_minutes', '任务超时', '分钟  ·  1–240')):
+        field(options, 0, col, key, label).configure(width=7)
+        ttk.Label(options, text=unit, foreground=MUTED, font=small).grid(row=0, column=col+2, sticky='w')
+
+    auto_box = ttk.Frame(srv)
+    auto_box.grid(row=6, column=0, columnspan=4, sticky='ew', padx=5, pady=(6, 0))
+    v['autostart'] = tk.StringVar(value=str(defaults.get('autostart','否')))
     autostart_state = tk.StringVar()
     def refresh_autostart_state():
         if os.name != 'nt':
@@ -1735,7 +1752,7 @@ def gui():
                                  onvalue='是', offvalue='否',
                                  command=refresh_autostart_state)
     auto_check.pack(anchor='w')
-    ttk.Label(auto_box, text='默认不勾选。勾选并保存后生效；登录后最小化到托盘，并开始后台收发。', foreground=MUTED, font=small).pack(anchor='w', padx=24, pady=(4,0))
+    ttk.Label(auto_box, text='保存后生效。登录时最小化到托盘，自动收发邮件。', foreground=MUTED, font=small).pack(anchor='w', padx=24, pady=(2,0))
     ttk.Label(auto_box, textvariable=autostart_state, foreground='#526d82', wraplength=620, justify='left').pack(anchor='w', padx=24, pady=(3,0))
     if os.name != 'nt':
         auto_check.state(['disabled'])
@@ -1798,10 +1815,11 @@ def gui():
                 remember_autostart_keep(info['pair'])
             record('面板', '保留原来的开机自启动')
 
-    notice_box = ttk.LabelFrame(general, text='提醒', padding=(12,8))
-    notice_box.pack(fill='x')
+    notice_box = ttk.Frame(srv)
+    notice_box.grid(row=5, column=0, columnspan=4, sticky='ew', pady=(3, 0))
     field(notice_box, 0, 0, 'progress_notice', '进度提醒')
-    ttk.Label(notice_box, text='默认关闭。执行满所选时长，仅发编号、阶段、耗时和上限。', foreground=MUTED, font=small).grid(row=0,column=2,sticky='w',padx=(10,0))
+    ttk.Label(notice_box, text='默认关闭。仅发送编号、阶段、耗时和上限。', foreground=MUTED,
+              font=small).grid(row=0, column=2, sticky='w', padx=(8, 0))
 
     data_page = ttk.Frame(tabs, padding=(20, 10))
     tabs.add(data_page, text='数据存储')
@@ -2826,12 +2844,12 @@ def gui():
     launched = None
     failure = ''
     def focus_error(text):
-        server = any(k in text.lower() for k in ('imap','smtp','opencode','目录','路径','端口','服务器','收信间隔','附件上限'))
-        if '自启动' in text or '进度提醒' in text:
-            show_page('general')
-        else:
-            show_page('srv' if server else 'mail')
-        for key, label in [('poll_seconds','收信间隔'),('mail_limit_mb','附件上限'),('account','邮箱账号'),('password','密码'),('key','主题标记'),('workspace','目录'),('opencode_path','程序路径'),('imap_port','imap 端口'),('smtp_port','smtp 端口'),('imap','imap'),('smtp','smtp')]:
+        runtime = ('opencode', '目录', '路径', '自启动', '进度提醒', '并发', '超时')
+        show_page('run' if any(k in text.lower() for k in runtime) else 'mail')
+        for key, label in [('concurrency','并发'), ('timeout_minutes','超时'), ('progress_notice','进度提醒'),
+                           ('poll_seconds','收信间隔'),('mail_limit_mb','附件上限'),('account','邮箱账号'),
+                           ('password','密码'),('key','主题标记'),('workspace','目录'),('opencode_path','程序路径'),
+                           ('imap_port','imap 端口'),('smtp_port','smtp 端口'),('imap','imap'),('smtp','smtp')]:
             if label in text.lower():
                 for widget,_ in inputs:
                     if 'textvariable' in widget.keys() and str(widget.cget('textvariable'))==str(v[key]):
@@ -2843,8 +2861,9 @@ def gui():
     console_button = buttons['控制台']
     for key,label in [('保存','保存设置'), ('历史','从历史版本加载')]:
         button = buttons[key] = ttk.Button(bar, text=label, width=0, command=lambda k=key: action(k),
-                                          style='Link.TButton' if key=='历史' else 'TButton')
+                                          style='Link.TButton' if key=='历史' else 'Start.TButton')
         button.pack(side='right' if key=='保存' else 'left', padx=5)
+    ttk.Label(bar, text='选择旧版安装目录或配置目录', foreground=MUTED, font=small).pack(side='left')
     buttons['停止'] = ttk.Button(controls, text='停止', width=6, command=lambda: action('停止'))
     buttons['停止'].pack(side='right')
     buttons['启动'] = ttk.Button(controls, text='启动', style='Start.TButton', width=6, command=lambda: action('启动'))
