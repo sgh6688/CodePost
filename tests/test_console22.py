@@ -27,8 +27,9 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.api('search', {'q':'不存在'})['items'], [])
         self.assertEqual(self.api('round', {'id':1})['job']['answer'], '特定回答')
         self.assertEqual(self.request(self.base+'search', {'q':'中文'}, Origin='null')[0], 403)
-        self.assertEqual(self.api('search', {'q':'共享','owner':'sender'})['items'][0]['id'], 65)
-        self.assertEqual(self.api('search', {'q':'sender','owner':'other'})['items'], [])
+        self.assertEqual(self.request(self.base+'search', {'q':'共享','owner':'sender'})[0], 403)
+        self.assertEqual(self.request(self.base+'search', {'ownersOnly':True})[0], 403)
+        self.assertEqual(self.api('search', {'q':'sender'})['items'], [])
         self.assertEqual(self.request(self.base+'label', {'id':1,'field':'title','value':'口令：never'})[0],403)
         self.api('label', {'id':1,'field':'favorite','value':True})
         self.assertEqual(len(self.api('search', {'favorite':True})['items']),30)
@@ -110,13 +111,11 @@ class Browser(unittest.TestCase):
         p.goto(self.viewer.url + '#tasks')
         self.expect(p.locator('#sync')).to_contain_text('历史数据')
         self.assertFalse(p.evaluate('complete || jobs.some(j=>j.id===1)'))
-        self.expect(p.locator('#sender')).to_contain_text('older@example.org')
-        for field, value in [('sender','older@example.org'), ('end','2020-01-01'), ('bad',True)]:
+        self.assertEqual(p.locator('#sender').count(), 0)
+        for field, value in [('end','2020-01-01'), ('bad',True)]:
             p.click('#reset')
             if field == 'bad':
                 p.click('#bad')
-            elif field == 'sender':
-                p.select_option('#sender', value)
             else:
                 p.fill('#end', value)
             match = p.locator('#list .item')
@@ -124,6 +123,7 @@ class Browser(unittest.TestCase):
             self.expect(match).to_contain_text('匹配轮次 #1')
             match.click()
             self.expect(p.locator('#detail section[data-ref="1"]')).to_be_visible()
+            self.expect(p.locator('#detail')).to_contain_text('older@example.org')
             p.click('#privacy')
             p.evaluate('refreshFacts()')
             self.assertNotIn('older@example.org', p.inner_text('body'))
@@ -273,8 +273,8 @@ class Browser(unittest.TestCase):
         box.focus()
         box.press('Tab')
         p.keyboard.press('Shift+Tab')
-        p.evaluate('revision="";refreshFacts()')
-        self.wait_until('revision.length>0')
+        p.evaluate('refreshFacts()')
+        self.wait_until('!!factsTimer')
         self.assertEqual(box.input_value(), '限流')
         self.assertTrue(box.evaluate('s=>s===document.activeElement && s.getBoundingClientRect().right<=innerWidth'))
         if os.getenv('CP_FILTER_SHOT'):

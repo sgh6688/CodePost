@@ -532,6 +532,7 @@ class KeyViewer:
         from inbox_console import Console
         commands = Console(folder)
         commands.viewer = self
+        self._console_cache = _ConsoleCache()
         prefix = '/' + secrets.token_urlsafe(32) + '/'
         policy_auth = secrets.token_urlsafe(32)
         event_auth = secrets.token_urlsafe(32)
@@ -713,7 +714,15 @@ class KeyViewer:
                 self.end_headers()
                 self.wfile.write(value)
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        class LoopbackServer(ThreadingHTTPServer):
+            def server_bind(self):
+                # HTTPServer's bind resolves getfqdn, unnecessary for numeric loopback.
+                from socketserver import TCPServer
+                TCPServer.server_bind(self)
+                self.server_name = '127.0.0.1'
+                self.server_port = self.server_address[1]
+
+        self.server = LoopbackServer(('127.0.0.1', 0), Handler)
         # Do not let an in-flight command outlive the active data directory.
         self.server.daemon_threads = False
         self.commands = commands
@@ -732,17 +741,127 @@ class KeyViewer:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        self._console_cache.close()
 
 
 STATIC_ROOT = ROOT / 'console'
 STATIC_TYPES = {'index.html':'text/html', 'style.css':'text/css', 'app.js':'text/javascript'}
 
 
+class _ConsoleCache:
+    """Viewer-owned cache; the monitor never holds a read transaction open."""
+    def __init__(self):
+        from threading import RLock
+        self.lock = RLock()
+        self.db = None
+        self.identity = None
+        self.state = None
+        self.value = None
+        self.computed_at = None
+        self.expires = None
+        self.revision = None
+        self.complete = False
+        self.paged_revision = None
+        self.closed = False
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.db is not None:
+                self.db.close()
+                self.db = None
+            self.value = None
+
+    def signature(self, folder):
+        from datetime import date
+        path = (folder / 'queue.db').resolve()
+        stat = path.stat()
+        identity = (str(path), stat.st_dev, stat.st_ino)
+        if identity != self.identity:
+            if self.db is not None:
+                self.db.close()
+            self.db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True,
+                                      timeout=2, check_same_thread=False, isolation_level=None)
+            self.db.execute('PRAGMA query_only=ON')
+            self.identity = identity
+            self.state = self.value = self.revision = None
+            self.complete = False
+            self.paged_revision = None
+        assert self.db is not None
+        version = self.db.execute('PRAGMA data_version').fetchone()[0]
+        return identity, version, date.today()
+
+    def stats(self, db, now):
+        from copy import deepcopy
+        if self.value is None:
+            self.value = _stats(db, now, _cache=self)
+            self.computed_at = now
+        return deepcopy(self.value)
+
+    def render(self, folder, viewer, *, page=1, live=False, revision=None):
+        import secrets
+        from datetime import datetime
+        with self.lock:
+            if self.closed:
+                raise ValueError('控制台已关闭')
+            before = self.signature(folder)
+            now = datetime.now()
+            timed_out = self.value is not None and (
+                (self.computed_at is not None and now < self.computed_at) or
+                (self.expires is not None and now >= self.expires))
+            if before != self.state or timed_out:
+                self.value = None
+                self.revision = secrets.token_hex(16)
+                self.complete = False
+                self.paged_revision = None
+            if live and self.complete and revision == self.revision:
+                return dict(unchanged=True, revision=self.revision)
+            if live and self.paged_revision is not None and revision == self.paged_revision:
+                return dict(unchanged=True, revision=self.paged_revision)
+            try:
+                payload = _render(folder, viewer=viewer, page=page, live=live, _stats_cache=self)
+                after = self.signature(folder)
+            except BaseException:
+                self.state = self.value = None
+                self.complete = False
+                self.paged_revision = None
+                raise
+            if before == after:
+                self.state = after
+                if live:
+                    assert self.revision is not None
+                    self.complete = 'error' not in payload
+                    self.paged_revision = self.revision + '.paged' if 'error' in payload else None
+            else:
+                # A writer committed while the render held its own snapshot. Never
+                # associate that older snapshot with the writer's newer version.
+                self.state = self.value = None
+                self.complete = False
+                self.paged_revision = None
+                self.revision = secrets.token_hex(16)
+            if 'error' not in payload:
+                assert self.revision is not None
+                # A page token must never acknowledge a full facts response,
+                # including when another browser tab has already fetched it.
+                payload['revision'] = self.revision if live else self.revision + '.page'
+            elif live and self.paged_revision is not None:
+                # Acknowledges only the stable pagination decision, never full data.
+                payload['revision'] = self.paged_revision
+            return payload
+
+
 def console_view(folder, page=1, viewer=None):
     """Return current data without creating a database, files or persistent tickets."""
     if type(page) is not int or not 1 <= page <= 999999999:
         raise ValueError('页码无效')
-    return _render(folder, viewer=viewer, page=page)
+    cache = getattr(viewer, '_console_cache', None)
+    return cache.render(folder, viewer, page=page) if cache else _render(folder, viewer=viewer, page=page)
+
+
+def live_facts(folder, viewer=None, revision=None):
+    """Return full live facts, or a small acknowledgement of a validated revision."""
+    cache = getattr(viewer, '_console_cache', None)
+    return cache.render(folder, viewer, live=True, revision=revision) if cache else _render(folder, viewer=viewer, live=True)
 
 
 def _event_rows(db, jobs, intakes, attachments_root):
@@ -1084,7 +1203,7 @@ def _stages(selected, polls, threshold):
     return groups
 
 
-def _stats(db, now=None):
+def _stats(db, now=None, *, _cache=None):
     import datetime
     now = now or datetime.datetime.now()
     attempts, windows, polls = _timing_sources(db)
@@ -1095,7 +1214,7 @@ def _stats(db, now=None):
             return None
     try:
         rows = db.execute(f"""
-            SELECT i.id,i.stamp,i.owner,i.disposition,i.code,i.reply,i.replied,a.received,
+            SELECT i.id,i.stamp,i.disposition,i.code,i.reply,i.replied,a.received,
                    j.rowid AS job,j.state,j.delivery,j.attempt,j.sid,s.sent,{_NOTICE_SQL} premodel
             FROM intake i
             LEFT JOIN jobs j ON j.rowid=i.job
@@ -1149,7 +1268,7 @@ def _stats(db, now=None):
         prepared.append(dict(
             ref=f'任务 #{job}' if job else f"流水 #{r['id']}", kind=kind, execution=execution,
             queued=_parse_stamp(r['received']), window=windows.get(job,(None,None)), sends=sends, sent=sent,
-            stamp=r['stamp'], start=start, owner=r['owner'] or '', disp=disp,
+            stamp=r['stamp'], start=start, disp=disp,
             code=r['code'] or '', reply_ok=reply_ok, errors=errors, duration=duration,
         ))
 
@@ -1164,11 +1283,11 @@ def _stats(db, now=None):
     def summarize(selected):
         data = dict(total=0, tasks=0, blocked=0, limited=0, replied=0, reply_rate=0.0,
                     blocked_rate=0.0, abnormal=0, avg_ms=None, dur_buckets=[0, 0, 0, 0],
-                    by_disposition=[], by_security=[], by_error=[], top_senders=[])
+                    by_disposition=[], by_security=[], by_error=[])
         disp = {'已建任务': 0, '安全拦截': 0, '限流': 0, '只读查询': 0}
         security = {}
         errors = {}
-        senders = {}
+
         durations = []
         for item in selected:
             data['total'] += 1
@@ -1193,14 +1312,7 @@ def _stats(db, now=None):
                 ms = item['duration']
                 bucket = 0 if ms < 30000 else 1 if ms < 120000 else 2 if ms < 600000 else 3
                 data['dur_buckets'][bucket] += 1
-            sender = senders.setdefault(item['owner'], dict(owner=item['owner'], total=0, replied=0, blocked=0, durs=[]))
-            sender['total'] += 1
-            if item['reply_ok']:
-                sender['replied'] += 1
-            if item['disp'] == '安全拦截':
-                sender['blocked'] += 1
-            if item['duration'] is not None:
-                sender['durs'].append(item['duration'])
+
         expected = sum(disp.values())
         data['reply_rate'] = round(data['replied'] * 100.0 / expected, 1) if expected else 0.0
         data['blocked_rate'] = round(data['blocked'] * 100.0 / data['total'], 1) if data['total'] else 0.0
@@ -1211,11 +1323,7 @@ def _stats(db, now=None):
             for (code, cat), n in sorted(security.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
         ]
         data['by_error'] = [{'name': k, 'n': v} for k, v in sorted(errors.items(), key=lambda kv: -kv[1])]
-        data['top_senders'] = [
-            {'owner': s['owner'], 'total': s['total'], 'replied': s['replied'], 'blocked': s['blocked'],
-             'avg_ms': round(sum(s['durs']) / len(s['durs'])) if s['durs'] else None}
-            for s in sorted(senders.values(), key=lambda s: (-s['total'], s['owner']))[:10]
-        ]
+
         return data
 
     result = {'scopes': {}, 'daily': []}
@@ -1245,6 +1353,23 @@ def _stats(db, now=None):
             bucket['limited'] += 1
     result['outcomes'] = outcomes
     result['daily'] = list(days.values())
+    if _cache is not None:
+        # Rolling windows change without writes as rows/polls age past their
+        # inclusive boundary. Expire at that exact instant, not just at midnight.
+        from itertools import chain
+        stamps = chain((item['start'] for item in prepared), polls)
+        expiry = None
+        for stamp in stamps:
+            if stamp is None:
+                continue
+            for span in (7, 30):
+                try:
+                    end = stamp + datetime.timedelta(days=span, microseconds=1)
+                except OverflowError:
+                    continue
+                if end > now and (expiry is None or end < expiry):
+                    expiry = end
+        _cache.expires = expiry
     return result
 
 
@@ -1337,7 +1462,7 @@ def diag_page(folder, data):
                 items=selected[begin:begin + DIAG_PAGE])
 
 
-def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
+def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_cache=None):
     from datetime import datetime
 
     now = datetime.now()
@@ -1369,7 +1494,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
                 cost += size or 0
                 if cost > LIVE_BODY_LIMIT:
                     return {'error': '流水较多，已切换为分页查看。'}
-        stats = {} if round_id else _stats(db, now)
+        stats = {} if round_id else (_stats_cache.stats(db, now) if _stats_cache else _stats(db, now))
         prefs = labels(db)
         files_root = folder / 'attachments'
         payload = dict(
@@ -1418,7 +1543,8 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1):
                 item['retryable'] = False
 
         if viewer and not live:
-            payload['viewer'] = viewer.info
+            from copy import deepcopy
+            payload['viewer'] = deepcopy(viewer.info)
         has_crypto = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_history'").fetchone()
         def add_crypto(items, field):
             if not has_crypto:

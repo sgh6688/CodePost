@@ -421,7 +421,7 @@ class Ledger(unittest.TestCase):
                     self.assertEqual(len(d['stats']['daily']), 90)
                     self.assertEqual(len(scopes['by_security']), 1)
                     self.assertEqual(scopes['by_security'][0]['code'], 'S1-01')
-                    self.assertEqual(scopes['top_senders'][0]['total'], 3)
+                    self.assertNotIn('top_senders', scopes)
                 self.assertEqual(data['jobs'][0]['id'], data['intakes'][1]['job'])
                 self.assertEqual([j['id'] for j in data['jobs']], [2])
                 self.assertTrue(blocked['replied'])

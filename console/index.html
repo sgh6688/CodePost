@@ -21,7 +21,7 @@
     <span class="sub" id="inboxHint" role="status">每次只读扫描 30 封，含已读邮件；不移动自动收信起点。</span>
   </div>
   <div class="filter-row" id="inboxFilters" hidden>
-    <label class="search-wrap">本批关键词<input id="inboxQuery" type="search" autocomplete="off" spellcheck="false" placeholder="主题、正文或发件人邮箱"></label>
+    <label class="search-wrap">本批关键词<input id="inboxQuery" type="search" autocomplete="off" spellcheck="false" placeholder="主题或正文"></label>
     <label class="filter-field">发件时间从（本地）<input id="inboxStart" type="datetime-local" autocomplete="off"></label>
     <label class="filter-field">至（含该分钟）<input id="inboxEnd" type="datetime-local" autocomplete="off"></label>
     <button class="btn ghost" id="inboxReset">清空筛选</button>
@@ -33,7 +33,7 @@
 <section id="statsView" hidden></section>
 <section id="filters" class="filter-card">
   <div class="filter-row">
-    <div class="search-wrap"><span>搜索</span><input type="search" autocomplete="off" id="q" placeholder="搜索主题、发件人、正文、附件名、规则编号或 #编号"></div>
+    <div class="search-wrap"><span>搜索</span><input type="search" autocomplete="off" id="q" placeholder="搜索主题、正文、附件名、规则编号或 #编号"></div>
     <div class="filter-actions"><button id="bad" class="btn ghost">仅看异常</button><button id="reset" class="btn ghost">重置筛选</button></div>
   </div>
   <div class="filter-row">
@@ -42,7 +42,6 @@
     <label class="filter-field" id="f-disp"><span>处置结果</span><select id="disp"><option value="">全部处置</option><option>已建任务</option><option>安全拦截</option><option>限流</option><option>只读查询</option></select></label>
     <label class="filter-field" id="f-resolution" hidden><span>处理标记</span><select id="resolution"><option value="">全部标记</option><option value="open">待处理</option><option value="resolved">已处理</option><option value="deferred">暂不处理</option></select></label>
     <label class="filter-field" id="f-issue" hidden><span>异常分类</span><select id="issueKind"><option value="">全部分类</option></select></label>
-    <label class="filter-field" id="f-sender"><span>发件人</span><select id="sender"><option value="">全部发件人</option></select></label>
     <label class="filter-field"><span>开始日期</span><input type="date" id="start"></label>
     <label class="filter-field"><span>结束日期</span><input type="date" id="end"></label>
   </div>

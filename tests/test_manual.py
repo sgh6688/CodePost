@@ -221,6 +221,8 @@ class Manual(unittest.TestCase):
             self.assertEqual(rows.count(), 1)
             self.assertTrue(page.is_disabled('#queueSelected'))
             q.fill(C['allow'][0].upper())
+            self.assertEqual(rows.count(), 0)  # sender is no longer a search field
+            q.fill('')
             self.assertEqual(rows.count(), 2)
             self.assertFalse(page.is_checked('#uid-31'))
             page.fill('#inboxStart', '2026-04-11T11:46')

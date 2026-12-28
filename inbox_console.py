@@ -84,12 +84,14 @@ class Console:
                     return self.resolve(db, iid, data)
                 return self.recover(db, iid, data)
         if action == 'facts':
-            if data:
+            revision = data.get('revision')
+            if (set(data) - {'revision'} or ('revision' in data and
+                    (not isinstance(revision, str) or not 1 <= len(revision) <= 256))):
                 raise ValueError()
             if not self.reading.acquire(blocking=False):
                 return {'error': '正在读取流水，请稍后刷新。'}
             try:
-                return audit._render(folder, viewer=self.viewer, live=True)
+                return audit.live_facts(folder, viewer=self.viewer, revision=revision)
             finally:
                 self.reading.release()
         if action in ('scan', 'preview', 'enqueue'):
@@ -149,18 +151,17 @@ class Console:
     @staticmethod
     def search(db, data):
         import time
+        if 'owner' in data or 'ownersOnly' in data:
+            raise ValueError()
         before = data.get('before', 2**63-1)
-        q, owner, start, end = (data.get(k, '') for k in ('q','owner','start','end'))
+        q, start, end = (data.get(k, '') for k in ('q','start','end'))
         if (type(before) is not int or not 0 < before < 2**63 or
-                not all(isinstance(x,str) and len(x)<=512 for x in (q,owner,start,end))):
+                not all(isinstance(x,str) and len(x)<=512 for x in (q,start,end))):
             raise ValueError()
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         deadline = time.monotonic()+10
         db.set_progress_handler(lambda: int(time.monotonic()>deadline), 5000)
-        if data.get('ownersOnly') is True:
-            return dict(owners=[row[0] for row in db.execute("""SELECT DISTINCT owner FROM jobs
-                WHERE state IS NOT '安全拦截' AND owner IS NOT NULL AND owner<>'' ORDER BY owner""")])
         warnings = audit._attachment_warnings(db) if q or data.get('bad') else {}
         prefs = audit.labels(db)
         items = []
@@ -173,16 +174,16 @@ class Console:
                 j.state,j.delivery,j.attempt,{audit._NOTICE_SQL} premodel,j.result IS NOT NULL result_ready,
                 a.received{texts}
                 FROM jobs j CROSS JOIN archive a ON a.job=j.rowid
-                WHERE j.rowid<? AND j.state IS NOT '安全拦截' AND (?='' OR j.owner=?)
+                WHERE j.rowid<? AND j.state IS NOT '安全拦截'
                 AND (?='' OR substr(a.received,1,10)>=?) AND (?='' OR substr(a.received,1,10)<=?)
-                ORDER BY j.rowid DESC""", (before,owner,owner,start,start,end,end)):
+                ORDER BY j.rowid DESC""", (before,start,start,end,end)):
             item = audit._enrich_status(dict(row), warnings.get(row['id']))
             label = prefs.get((row['account'],row['sid']), {})
             if data.get('favorite') and not label.get('favorite') or data.get('bad') and not item['categories']:
                 continue
             if needle and needle != '#'+str(row['id']) and not any(needle in str(x or '').casefold() for x in
                        (label.get('title'), str(row['id']), item['status'], *item['categories'],
-                        *(row[k] for k in ('subject','owner','question','answer','original','files','mid','rid','sid')))):
+                        *(row[k] for k in ('subject','question','answer','original','files','mid','rid','sid')))):
                 continue
             if len(items) == 30:
                 return dict(items=items,before=items[-1]['id'])

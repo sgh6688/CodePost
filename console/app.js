@@ -168,11 +168,6 @@ function renderStats(container){
   bars(panels,'安全拦截排行',(s.by_security||[]).map(x=>({label:x.code+'（'+x.category+'）',n:x.n,color:'#ed8428'})));
   bars(panels,'异常原因分布',(s.by_error||[]).map(x=>({label:x.name,n:x.n,color:'#c8403a'})));
   bars(panels,'响应耗时分布',['<30 秒','30 秒–2 分','2–10 分','>10 分'].map((label,i)=>({label,n:(s.dur_buckets||[])[i]||0,color:'#8a63d2'})));
-  const box=el(panels,'div','','panel');el(box,'h3','发件人 Top 10');
-  const tops=s.top_senders||[];if(!tops.length)el(box,'div','暂无数据','empty-small');else{
-    const table=el(box,'table');const hr=el(table,'tr');for(const h of ['发件人','收件','已回复','拦截','平均耗时'])el(hr,'th',h);
-    for(const r of tops){const tr=el(table,'tr');for(const v of [r.owner,r.total,r.replied,r.blocked,msText(r.avg_ms)])el(tr,'td',String(v))}
-  }
 }
 window.addEventListener('scroll',()=>{
   const shell=document.querySelector('.shell');
@@ -204,7 +199,7 @@ function exceptions(){
 function rememberFilter(){
   if(mode==='flow')try{history.replaceState(null,'',bad?'#failed':'#flow')}catch{}
 }
-const filterFields=['disp','sender','resolution','issueKind','q','start','end'];
+const filterFields=['disp','resolution','issueKind','q','start','end'];
 const groupKey=j=>JSON.stringify([j.account,j.sid||j.id]);
 let back=null;
 function rememberView(){
@@ -259,10 +254,10 @@ function renderHome(){
   tile('pendingIssues','待处理异常 · '+open.length,()=>showFlow('open'));
   const channels=el(box,'div','','tiles');
   for(const [key,label] of [['imap','IMAP · 最近轮询'],['smtp','SMTP'],['opencode','OpenCode']]){
-    const h=health[key],age=Date.now()-Date.parse(h?.stamp?.replace(' ','T'));
+    const h=health[key];
     const card=el(channels,'div','','panel');el(card,'b',label);
     el(card,'div',h?.stamp||'未记录','sub');
-    el(card,'div',!live||!h?.text||!(age>=0)?'未知':age>300000?'已过期（超过 5 分钟）':h.text);
+    const status=el(card,'div',healthText(h));status.dataset.health=key;
   }
   const columns=el(box,'div','','tiles');
   for(const [name,items,action] of [['最近任务',byActivity(),j=>openJob(j.id)],['待处理异常',open,i=>showFlow('open',i.id)]]){
@@ -440,7 +435,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 2.10.0 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 3.0.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -662,6 +657,7 @@ function renderScope(){
     }
   }
   if(complete||roundFilter()||mode!=='tasks'&&mode!=='flow')return;
+  if(factsPaged){const a=el(s,'a','刷新分页','pager-link');a.href='index.html#'+(mode==='flow'&&bad?'failed':mode)}
   for(const [url,label] of [[newer,'← 较新'],[older,'更早 →']])if(url){const a=el(s,'a',label,'pager-link');a.onclick=()=>auditAction(url===newer?'newer':'older');a.href=url+'#'+(mode==='flow'&&bad?'failed':mode)}
 }
 function activeTab(){
@@ -678,9 +674,8 @@ function activeTab(){
   $('f-disp').hidden=mode!=='flow';
   $('f-issue').hidden=$('f-resolution').hidden=mode!=='flow'||!bad;
   $('f-kind').hidden=$('logTools').hidden=mode!=='diag';
-  $('f-sender').hidden=!['flow','tasks'].includes(mode);
   $('bad').hidden=mode==='config';
-  $('q').placeholder=mode==='diag'||mode==='config'?'搜索记录':'搜索主题、发件人、正文、附件名、规则编号或 #编号';
+  $('q').placeholder=mode==='diag'||mode==='config'?'搜索记录':'搜索主题、正文、附件名、规则编号或 #编号';
   $('bad').textContent=bad?'仅看异常 ✓':'仅看异常';
   $('bad').className='btn ghost'+(bad?' active':'');
   $('pageTitle').textContent=TITLES[mode];
@@ -763,7 +758,14 @@ async function consoleRequest(action,data={}){
   return action==='export'?response.text():response.json();
 }
 
-let complete=false,revision='',receivedCount=0,requestId=0,factsTimer;
+function healthText(h){
+  const age=Date.now()-Date.parse(h?.stamp?.replace(' ','T'));
+  return !live||!h?.text||!(age>=0)?'未知':age>300000?'已过期（超过 5 分钟）':h.text;
+}
+function refreshHealth(){
+  for(const node of document.querySelectorAll('[data-health]'))node.textContent=healthText(health[node.dataset.health]);
+}
+let complete=false,revision='',factsToken='',factsPaged=false,receivedCount=0,requestId=0,factsTimer;
 function repaint(){
   if(!['home','flow','tasks','stats'].includes(mode))return;
   const y=scrollY,list=$('list'),top=list.scrollTop,active=document.activeElement;
@@ -788,29 +790,36 @@ async function refreshFacts(){
   clearTimeout(factsTimer);const id=++requestId;
   let paged=false;
   try{
-    const data=await consoleRequest('facts');
+    const data=await consoleRequest('facts',factsToken?{revision:factsToken}:{});
     if(id!==requestId)return;
+    if(data.unchanged===true){
+      if(!factsToken||data.revision!==factsToken)throw Error();
+      const wasLive=live;
+      live=complete&&!factsPaged;
+      if(live&&!wasLive&&!searchActive())repaint();
+      $('sync').textContent=factsPaged?'历史数据分页查看 · 刷新页面获取最新数据':'实时'+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
+      refreshHealth();return;
+    }
     paged=!!data.error;
+    if(paged){
+      if(complete)({intakes,jobs,events=[],intake_events:ievents=[],issues=[]}=DATA);
+      complete=false;factsPaged=true;factsToken=typeof data.revision==='string'?data.revision:'';throw Error();
+    }
     if(!Array.isArray(data.intakes)||!Array.isArray(data.jobs)||!data.stats)throw Error();
-    const next=JSON.stringify([data.intakes,data.jobs,data.events,data.intake_events,data.issues,data.stats,data.health]);
+    const next=typeof data.revision==='string'?data.revision:JSON.stringify([data.intakes,data.jobs,data.events,data.intake_events,data.issues,data.stats,data.health]);
     const changed=next!==revision||!live;
     if(complete&&changed){const ids=new Set(intakes.map(i=>i.id));receivedCount+=data.intakes.filter(i=>!ids.has(i.id)).length}
     ({intakes,jobs,events=[],intake_events:ievents=[],issues=[],stats,health={}}=data);
-    extraOwners=[];live=complete=true;revision=next;
+    factsToken=typeof data.revision==='string'?data.revision:'';factsPaged=false;
+    live=complete=true;revision=next;
     if(changed){bindFilters();if(!searchActive())repaint();drawQueue()}
+    refreshHealth();
     $('sync').textContent='实时'+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
   }catch{
     if(id!==requestId)return;
     live=false;$('sync').textContent=paged?'历史数据分页查看 · 刷新页面获取最新数据':'连接中断 · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。';
     if(!searchActive())repaint();
-    // Oversize facts fall back to one snapshot page. Fetch only the missing
-    // selector data, without replacing an active search or its focused row.
-    try{
-      const {owners}=await consoleRequest('search',{ownersOnly:true});
-      if(id===requestId&&JSON.stringify(owners)!==JSON.stringify(extraOwners)){
-        extraOwners=owners;bindFilters();
-      }
-    }catch{} // Keep snapshot options while disconnected.
+    refreshHealth();
   }finally{if(id===requestId)factsTimer=setTimeout(refreshFacts,3000)}
 }
 function filterQueue(kind){
@@ -917,7 +926,7 @@ function bindInbox(){
     el(meta,'time','发件时间 '+(minute.replace('T',' ')||'未知'));
     el(meta,'span','发件人 '+item.sender);
     el(meta,'span','附件 '+(item.files??'未知'));
-    const fields=[item.subject,item.sender,item.searchText||''].map(s=>s.toLowerCase());
+    const fields=[item.subject,item.searchText||''].map(s=>s.toLowerCase());
     rows.push({row,choice,fields,minute});
     const more=el(row,'button','查看详情','btn small');
     const ticket=item.ticket;
@@ -959,13 +968,13 @@ function bindInbox(){
   older.onclick=()=>request('scan',{before,preview:true,searchable:true});
   send.onclick=()=>request('enqueue',{selected:selected()});
 }
-let searchVersion=0,searchKey='',cursors=[],hit=null,extraOwners=[];
+let searchVersion=0,searchKey='',cursors=[],hit=null;
 function roundParams(){
-  return {q:$('q').value.trim().toLowerCase(),owner:$('sender').value,start:$('start').value,
+  return {q:$('q').value.trim().toLowerCase(),start:$('start').value,
     end:$('end').value,bad,favorite:$('favorites').checked};
 }
 function roundFilter(){
-  return mode==='tasks'&&(bad||$('favorites').checked||['q','sender','start','end'].some(k=>$(k).value.trim()));
+  return mode==='tasks'&&(bad||$('favorites').checked||['q','start','end'].some(k=>$(k).value.trim()));
 }
 // Search is a separate paged snapshot. A facts tick must not cancel its
 // pending request, reset keyboard focus or replace the selected round.
@@ -1013,7 +1022,7 @@ async function searchRounds(list,view,params,restoreId){
 }
 function render(restoreId){
   searchVersion++;
-  const query=$('q').value.trim().toLowerCase(),who=$('sender').value,dispV=$('disp').value;
+  const query=$('q').value.trim().toLowerCase(),dispV=$('disp').value;
   activeTab();
   if(masked){shield();return}
   renderScope();
@@ -1037,7 +1046,7 @@ function render(restoreId){
   const list=$('list'),view=$('detail');list.replaceChildren();
   if(mode==='flow'){
     renderHomeStats();
-    const items=(bad?exceptions():intakes).filter(i=>(!bad||(!$('issueKind').value||i.categories.includes($('issueKind').value))&&(!$('resolution').value||mark(i)===$('resolution').value))&&dateOk(i.stamp)&&(!who||i.owner===who)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.job?`#${i.job}`:null,i.subject,i.owner,i.question,i.task_question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
+    const items=(bad?exceptions():intakes).filter(i=>(!bad||(!$('issueKind').value||i.categories.includes($('issueKind').value))&&(!$('resolution').value||mark(i)===$('resolution').value))&&dateOk(i.stamp)&&(!dispV||i.disposition===dispV)&&(!bad||intakeBad(i))&&(!query||[`#${i.id}`,i.job?`#${i.job}`:null,i.subject,i.question,i.task_question,i.answer,i.code,i.detail,i.mid,i.rid,i.sid,i.status,...(i.categories||[]),...(i.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))));
     if(!items.length){view.replaceChildren();el(view,'div','本页暂无匹配的收件流水。请更换筛选或重置。','empty');return}
     if(!items.some(i=>String(i.id)===focusFlow))focusFlow=String(items[0].id);
     for(const i of items){
@@ -1060,7 +1069,7 @@ function render(restoreId){
       searchRounds(list,view,roundParams(),restoreId);return;
     }
     hit=null;searchKey='';
-    const allowed=jobs.filter(j=>(!favorite||j.label?.favorite)&&dateOk(j.received)&&(!who||j.owner===who)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.owner,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
+    const allowed=jobs.filter(j=>(!favorite||j.label?.favorite)&&dateOk(j.received)&&(!bad||(j.categories||[]).length>0)&&(!query||[j.subject,j.question,j.email_text,j.answer,j.sid,j.mid,j.rid,String(j.id),j.status,...(j.categories||[]),...(j.attachments||[]).map(a=>a.filename)].some(v=>matches(v,query))||(/^#\d+$/.test(query)&&query==='#'+j.id)));
     const keys=new Set(allowed.map(groupKey)),groups=new Map();
     for(const g of groupJobs()){
       const key=groupKey(g[0]);if(keys.has(key))groups.set(key,g);
@@ -1079,17 +1088,15 @@ function render(restoreId){
   }
 }
 function bindFilters(){
-  const sender=$('sender'),kind=$('issueKind'),who=sender.value,cat=kind.value;
-  sender.options.length=kind.options.length=1;
-  const people=[...new Set(intakes.concat(jobs).map(j=>j.owner).concat(extraOwners,who).filter(Boolean))].sort();
-  for(const p of people)sender.add(new Option(p,p));
+  const kind=$('issueKind'),cat=kind.value;
+  kind.options.length=1;
   const counts=new Map();for(const x of issues)for(const c of x.categories||[])counts.set(c,(counts.get(c)||0)+1);
   for(const [c,n] of [...counts].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],'zh'))) $('issueKind').add(new Option(`${c}（${n}）`,c));
-  sender.value=who;kind.value=cat;
+  kind.value=cat;
 }
 for(const tab of TABS)$('t-'+tab).onclick=()=>switchTab(tab);
-let timer;for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>['flow','tasks'].includes(mode)?repaint():render(),150)});
-for(const k of ['disp','sender','issueKind','start','end'])$(k).addEventListener('change',()=>auditAction(k));
+let timer;for(const k of ['disp','resolution','issueKind','q','start','end'])$(k).addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>['flow','tasks'].includes(mode)?repaint():render(),150)});
+for(const k of ['disp','issueKind','start','end'])$(k).addEventListener('change',()=>auditAction(k));
 let searchPending;
 function recordSearch(){if(searchPending){clearTimeout(searchPending);searchPending=null;auditAction('q')}}
 $('q').addEventListener('input',()=>{clearTimeout(searchPending);searchPending=setTimeout(recordSearch,150)});
@@ -1113,7 +1120,7 @@ $('exportLogs').onclick=async()=>{
   }catch{auditAction('exportError');status.textContent='导出失败，请从飞笺重新打开控制台。'}
   finally{$('exportLogs').disabled=false}
 };
-$('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';$('diagCat').value='default';diagPage=1;for(const k of ['disp','sender','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
+$('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';$('diagCat').value='default';diagPage=1;for(const k of ['disp','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
 async function start(){
   const value=new URLSearchParams(location.search).get('page');
   const page=/^[1-9][0-9]{0,8}$/.test(value)?Number(value):1;
