@@ -435,7 +435,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 3.0.3 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 3.0.4 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -758,7 +758,7 @@ class ClientTrace{
     this.stage(this.current,error?'error':'ok');
     const result=error?'error':'ok',now=Date.now();
     const last=diagnosticSamples.get(this.action);
-    if(!error&&last?.result==='ok'&&now-last.at<60000)return;
+    // Every completed request is retained; bounded server rotations cap disk use.
     diagnosticSamples.set(this.action,{at:now,result});
     const report={action:this.action,request_id:this.id,steps:this.steps.slice(-12),result};
     // Never log Error.message/stack, URLs, response bodies or field values.

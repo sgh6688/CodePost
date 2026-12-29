@@ -34,7 +34,7 @@ class Diagnostics302(unittest.TestCase):
         rid = payload['diagnostic']['request_id']
         self.assertEqual(failed.exception.headers['X-CodePost-Request-ID'], rid)
         rows = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()]
-        row = next(r for r in rows if r['request_id'] == rid)
+        row = next(r for r in rows if r['request_id'] == rid and r['result'] == 'error')
         self.assertEqual(row['stage'], 'statistics')
         self.assertEqual(row['sqlite_errorcode'], 5)
         self.assertTrue(row['steps'])
@@ -46,7 +46,7 @@ class Diagnostics302(unittest.TestCase):
         cases = [('connect', PermissionError(13, 'private'), 'db_monitor', 'file_permission'),
                  ('_stats', TimeoutError('private'), 'statistics', 'timeout'),
                  ('diag_page', RuntimeError('private'), 'logs', 'unknown'),
-                 ('_recovery_links', OSError(5, 'private'), 'query_assembly', 'file_io')]
+                 ('_recovery_links', OSError(5, 'private'), 'recovery_links', 'file_io')]
         for name, exc, stage, category in cases:
             with self.subTest(name=name):
                 self.viewer._console_cache.value = None
@@ -61,14 +61,15 @@ class Diagnostics302(unittest.TestCase):
                 self.http.open(self.url)
             self.assertEqual(json.load(failed.exception)['diagnostic']['category'], 'serialization')
 
-    def test_diagnostics_do_not_change_revision_and_successes_are_sampled(self):
+    def test_diagnostics_do_not_change_revision_and_successes_are_retained(self):
         first = audit.live_facts(self.home, self.viewer)['revision']
         for _ in range(8):
             json.load(self.http.open(self.url))
         self.assertEqual(audit.live_facts(self.home, self.viewer, first), {'unchanged': True, 'revision': first})
         rows = (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()
-        self.assertEqual(len(rows), 1)
-        phases = {s['stage'] for s in json.loads(rows[0])['steps']}
+        completed = [json.loads(s) for s in rows if 'steps' in json.loads(s)]
+        self.assertGreaterEqual(len(completed), 8)
+        phases = {s['stage'] for s in completed[0]['steps']}
         self.assertTrue({'validation','cache_wait','db_monitor','db_connect','snapshot','statistics','logs','query_assembly','json','response'} <= phases)
 
     def test_log_failure_does_not_mask_original_error(self):
@@ -148,7 +149,8 @@ class Diagnostics302(unittest.TestCase):
         for file in (path, path.with_suffix('.jsonl.1')):
             self.assertLess(file.stat().st_size, 2048)
             for line in file.read_text().splitlines():
-                self.assertEqual(json.loads(line)['result'], 'error')
+                self.assertIn(json.loads(line)['result'], ('start','ok','error'))
+        self.assertIn('error', [json.loads(s)['result'] for s in path.read_text().splitlines()])
 
     def test_error_classification_uses_extended_codes_and_fixed_types(self):
         for code, category in [(5,'sqlite_busy'), (6,'sqlite_locked'), (9,'query_timeout'), (17,'schema'), (10,'file_io'), (11,'sqlite_corrupt'), (14,'file_open'), (26,'sqlite_format'), (261,'sqlite_busy')]:

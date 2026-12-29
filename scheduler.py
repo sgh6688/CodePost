@@ -21,6 +21,20 @@ def _sid(db, c, j):
     return post.resolve_parent(db, c, j['owner'], j['parent'], j['subject'])[0]
 
 
+def _wait(db, j, phase):
+    import audit
+    audit.console_stage(phase)
+    trace = audit._console_trace.get()
+    if trace:
+        try:
+            row = db.execute("SELECT max(0,(julianday('now')-julianday(received))*86400000) FROM archive WHERE job=?", (j['rowid'],)).fetchone()
+            wait_ms = round(row[0], 3) if row and row[0] is not None else 0
+        except sqlite3.Error:
+            wait_ms = None  # Diagnostic enrichment must not change claim behavior.
+        audit._write_diagnostic(trace.folder, dict(action='execution', request_id=trace.request_id,
+            job=j['rowid'], stage=phase, result='ok', ms=0, wait_ms=wait_ms, stamp=audit._diagnostic_stamp()))
+
+
 def claim(db, c, lane=None, through=None):
     """Reserve under a short write transaction; never hold it across I/O."""
     with db:
@@ -29,6 +43,8 @@ def claim(db, c, lane=None, through=None):
         active = db.execute("SELECT sid FROM claims WHERE phase IN ('model','finishing')").fetchall()
         room = lane != 'send' and len(active) < int(c.get('concurrency', 3))
         if not room and lane == 'model':
+            import audit
+            audit.console_stage('capacity_wait')
             return None
         busy = {r[0] for r in active if r[0]}
         # An earlier manual intake can still be unpacking files on the GUI connection.
@@ -43,17 +59,28 @@ def claim(db, c, lane=None, through=None):
             AND ((? AND state='已收到') OR (? AND delivery='待投递' AND due<=?)) ORDER BY rowid""",
             (c['account'], through if through is not None else 2**63-1, room, lane != 'model', time.time()))
         for j in rows:
+            import audit
+            trace = audit._console_trace.get()
+            if trace:
+                trace.job = j['rowid']
+            audit.console_stage('claim')
             model = j['state'] == '已收到'
             if not model and j['sid'] and db.execute("""SELECT 1 FROM jobs
                     WHERE account=? AND sid=? AND rowid<? AND delivery IN ('待投递','发送中') LIMIT 1""",
                     (j['account'], j['sid'], j['rowid'])).fetchone():
+                import audit
+                _wait(db, j, 'delivery_wait')
                 continue
             sid = _sid(db, c, j) if model else None
             if sid and (sid in busy or reserved.get(sid, j['rowid']) < j['rowid']):
+                import audit
+                _wait(db, j, 'session_wait')
                 continue
             if model:
                 reference = post.reference_state(db, c, j['owner'], j['parent'], j['rowid'])
                 if reference and reference[0] == 'waiting':
+                    import audit
+                    _wait(db, j, 'reference_wait')
                     continue
             db.execute('INSERT INTO claims(job,phase,sid,started,minutes) VALUES(?,?,?,?,?)',
                        (j['rowid'], 'model' if model else 'send', sid, time.time(), int(c.get('timeout_minutes', 60))))
@@ -371,6 +398,12 @@ class Pool:
             thread.join()
 
     def _run(self, lane):
+        import audit
+        with audit.Diagnostic(self.folder, 'worker') as trace:
+            trace.stage('pool')
+            return self._run_observed(lane)
+
+    def _run_observed(self, lane):
         try:
             with closing(connect(self.folder)) as db:
                 while not self.stop.is_set():
@@ -396,6 +429,8 @@ class Pool:
                     if not worked:
                         self.stop.wait(.25)
         except Exception as exc:
+            import audit
+            audit.console_failure(exc)
             if lane == 'progress':
                 self.emit('投递', f'进度提醒中断 · {type(exc).__name__}', 'WARN')
                 return

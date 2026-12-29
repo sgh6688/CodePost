@@ -72,7 +72,7 @@ class Logs(unittest.TestCase):
                 txt=console.dispatch('export',dict(kind='system',q=action))
                 for stage in stages:
                     self.assertIn(stage,txt)
-                self.assertTrue(all(action in line for line in txt.splitlines()))
+                self.assertTrue(all(action in line for line in txt.splitlines()[3:]))
                 self.assertNotIn(str(root),txt)
             with self.assertRaises(ValueError):
                 desk.move_data(target,origin)
@@ -97,9 +97,9 @@ class Logs(unittest.TestCase):
         line, = [audit.log_line(r) for r in audit.export_logs(self.home,selection)]
         self.assertIn('迁移数据失败',line)
         self.assertIn('目标目录不是空目录',line)
-        self.assertEqual(len(audit.export_logs(self.home, dict(kind='system',q='迁移数据'))),254)
+        self.assertEqual(len(audit.export_logs(self.home, dict(kind='system',q='迁移数据'))),257)  # DB stamps were edited above; file originals are also retained.
         for label in ['清理主库完成','开始迁移数据','取消迁移数据','所选日志下载已请求']:
-            item, = audit.export_logs(self.home,dict(kind='system',q=label))
+            item = audit.export_logs(self.home,dict(kind='system',q=label))[0]
             self.assertIn(label,audit.log_line(item))
 
     def test_selected_logs(self):
@@ -159,7 +159,9 @@ class Logs(unittest.TestCase):
         rows = audit.export_logs(self.home, dict(start='2026-01-02', end='2026-01-02', job='#4', level='WARN'))
         self.assertEqual(['OpenCode'], [r['stage'] for r in rows])
         self.assertEqual(2, len(audit.export_logs(self.home, {'job':4,'level':'WARN'})))
-        self.assertEqual(4, len(audit.export_logs(self.home, {})))
+        exported = audit.export_logs(self.home, {})
+        self.assertEqual(5, len(exported))  # Legacy task_ops absent: explicit partial-source notice.
+        self.assertTrue(any('主库部分不可用' in r['detail'] for r in exported))
         for invalid in ({'job':'bad'}, {'job':True}, {'level':[]}, {'start':'2026-02-31'},
                         {'end':'2026-01-01','start':'2026-01-03'}):
             with self.assertRaises(ValueError):
@@ -179,6 +181,7 @@ class Logs(unittest.TestCase):
             page = browser.new_page()
             page.set_default_timeout(2500)
             page.goto(viewer.url+'#diag')
+            page.wait_for_selector('#logs:has-text("入队")', timeout=10000)
             self.assertIn('入队', page.inner_text('#logs'))
             self.assertNotIn('轮询完成', page.inner_text('#logs'))
             page.select_option('#logKind','system')
@@ -205,7 +208,7 @@ class Logs(unittest.TestCase):
             with page.expect_download() as download:
                 page.click('#exportLogs')
             self.assertTrue(download.value.suggested_filename.endswith('.txt'))
-            line, = download.value.path().read_text(encoding='utf-8-sig').splitlines()
+            line, = download.value.path().read_text(encoding='utf-8-sig').splitlines()[3:]
             self.assertIn('#7',line)
             self.assertIn('入队',line)
             self.assertIn('明细',line)
@@ -227,7 +230,7 @@ class Logs(unittest.TestCase):
                 page.click('#exportLogs')
             self.assertIn('text/plain',response.value.headers['content-type'])
             self.assertEqual(response.value.headers['cross-origin-resource-policy'],'same-origin')
-            line, = download.value.path().read_text(encoding='utf8').splitlines()
+            line, = download.value.path().read_text(encoding='utf8').splitlines()[3:]
             self.assertIn('清理主库 · 检查当前目录',line)
             self.assertIn('errno=13',line)
             self.assertNotIn('SECRET',line)

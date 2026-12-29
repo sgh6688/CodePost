@@ -20,7 +20,7 @@ import post as p
 
 KEY_VISIBLE_MS = 30_000
 DETAIL_MS = 600_000
-VERSION = '3.0.3'
+VERSION = '3.0.4'
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 AUTOSTART_VALUE = 'CodePost'
 
@@ -449,6 +449,7 @@ def startup_dialog(root):
                 messagebox.showinfo('迁移完成', migration_notice(source, active), parent=win)
                 return active
             ttk.Button(win, text='从程序旁旧 data 目录导入', command=lambda: attempt(legacy)).pack(padx=16, pady=6, fill='x')
+    ttk.Button(win, text='导出排障日志', command=lambda: choose_diagnostic_export(win, diagnostic_folder())).pack(padx=16, pady=6, fill='x')
     ttk.Button(win, text='取消启动', command=win.destroy).pack(padx=16, pady=12)
     win.update_idletasks()
     width, height = win.winfo_reqwidth(), win.winfo_reqheight()
@@ -699,6 +700,12 @@ def start_label(active, starting, stopping, status):
 
 
 def worker(preflight=False):
+    with audit.Diagnostic(home, 'worker') as trace:
+        trace.stage('startup')
+        return _worker(preflight)
+
+
+def _worker(preflight=False):
     import scheduler
     with lock() as acquired:
         if not acquired:
@@ -723,13 +730,18 @@ def worker(preflight=False):
 
         api = db = pool = None
         try:
+            audit.console_stage('config')
             c = load(cfg, lambda n: report(f'授权名单已收敛为通道邮箱本人 · 原 {n} 个地址'))
+            audit.console_stage('credential')
             pw = credential(c["account"])
+            audit.console_stage('service')
             api = service(c, record)
+            audit.console_stage('admission_lock')
             gate = lock_open(home, 'admission.lock')
             if gate is None:
                 raise ValueError('手动收信正在入库，请待完成后重新启动')
             try:
+                audit.console_stage('database')
                 db = p.open_db(home / "queue.db", record)
             finally:
                 lock_close(gate)
@@ -745,9 +757,11 @@ def worker(preflight=False):
                     # Failures still pass through the safe summary (no raw detail).
                     record(area, audit.Detail(safe if level == 'ERROR' else text), level)
                     if level == 'ERROR':
+                        audit.console_failure(RuntimeError())
                         errors.append(area + ' · ' + safe)
                     if level == 'INFO' and text.startswith('通过'):
                         passed.add(area)
+                audit.console_stage('preflight')
                 checks.run(c, pw, api, observe)
                 if stop.exists():
                     report('已停止')
@@ -762,6 +776,7 @@ def worker(preflight=False):
             interrupted = False
             woke = False
             pool = scheduler.Pool(home, c, api, lambda m: p.smtp(c, pw, m, lambda step: record('SMTP', step)), record)
+            audit.console_stage('pool')
             pool.start(db)
 
             def poll_log(area, text, level='INFO'):
@@ -811,11 +826,20 @@ def worker(preflight=False):
                 if woke:
                     due = 0
                     pool.recheck()
+            audit.console_stage('shutdown')
             pool.close()
             pool = None
             api.close()
             report("已停止")
         except Exception as e:
+            audit.console_failure(e)
+            trace = audit._console_trace.get()
+            if trace:
+                # The worker handles errors locally; persist the failure before
+                # its outer normal return so it cannot look like a successful start.
+                audit._write_diagnostic(home, dict(request_id=trace.request_id, action='worker',
+                    stage=trace.current, result='error', ms=round((time.monotonic()-trace.tick)*1000,3),
+                    stamp=audit._diagnostic_stamp(), **audit.console_error(e, trace.current)))
             report('后台失败 · ' + p.reason(e))
         finally:
             if pool:
@@ -824,6 +848,38 @@ def worker(preflight=False):
                 db.close()
             if api:
                 api.close()
+
+
+def diagnostic_folder():
+    # Read the selected path only; no startup recovery, migration or DB access.
+    try:
+        value = json.loads(profile_path().read_text(encoding='utf8')).get('data_dir')
+        if isinstance(value, str) and Path(value).is_absolute():
+            return Path(value)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return home
+
+
+def export_diagnostics(folder, target):
+    """Same collector as the console, available without a browser or healthy DB."""
+    text = audit.export_text(Path(folder), {'kind': ''})
+    Path(target).write_text(text or 'CodePost · 暂无留存日志。\n', encoding='utf8')
+    return Path(target)
+
+
+def choose_diagnostic_export(parent, folder):
+    from tkinter import filedialog, messagebox
+    target = filedialog.asksaveasfilename(parent=parent, title='导出排障日志',
+        defaultextension='.txt', initialfile='CodePost-排障日志.txt', filetypes=[('文本日志', '*.txt')])
+    if not target:
+        return
+    try:
+        export_diagnostics(folder, target)
+    except (OSError, ValueError):
+        messagebox.showerror('导出排障日志', '无法写入所选位置，请选择其他可写位置。', parent=parent)
+        return
+    messagebox.showinfo('导出排障日志', '日志已导出。可能含地址、截断主题和配置路径，对外发送前请复核。', parent=parent)
 
 
 def log_text(folder, kind='task'):
@@ -2034,6 +2090,7 @@ def gui():
     ttk.Label(log_footer, text='显示当前版本更新内容', foreground=MUTED, font=small).pack(side='left')
     more_logs = ttk.Button(log_footer, text='更多往期版本', style='Link.TButton', command=changelog)
     more_logs.pack(side='right')
+    ttk.Button(log_footer, text='导出排障日志', command=lambda: choose_diagnostic_export(root, home)).pack(side='right', padx=8)
     if len(releases) <= 1:
         more_logs.state(['disabled'])
 
@@ -2073,9 +2130,12 @@ def gui():
             viewer = None
             while console_requests.get() == 'open':
                 try:
-                    if viewer is None:
-                        viewer = resources.enter_context(audit.KeyViewer(home))
-                    open_console(viewer)
+                    with audit.Diagnostic(home, 'console_open') as trace:
+                        trace.stage('server')
+                        if viewer is None:
+                            viewer = resources.enter_context(audit.KeyViewer(home))
+                        trace.stage('browser')
+                        open_console(viewer)
                     record('控制台','已请求浏览器打开本机控制台')
                     results.put('控制台已打开 · 按 F5 查看最新数据。')
                 except Exception as exc:
@@ -2112,6 +2172,11 @@ def gui():
     detail_until = 0.0
 
     def check(job_id, c, pw, mode, targets, cancelled):
+        with audit.Diagnostic(home, 'desktop') as trace:
+            trace.stage('preflight')
+            return run_check(job_id, c, pw, mode, targets, cancelled)
+
+    def run_check(job_id, c, pw, mode, targets, cancelled):
         started = previous = time.monotonic()
         step_number = 0
         errors = []
@@ -2121,19 +2186,20 @@ def gui():
             nonlocal previous, step_number
             now = time.monotonic()
             step_number += 1
-            if level != 'INFO' or now < detail_until:
-                if level == 'INFO' and area in ('IMAP', 'SMTP', 'OpenCode', '回环', '设置', '全链路'):
-                    # Controlled step names and results (no addresses or mail bodies).
-                    safe_text, marked = text, True
-                else:
-                    safe_text, marked = diagnostic_summary(area, text, level), False
-                if now < detail_until:
-                    safe_text += (f' · 步骤 {step_number} · 间隔 {round((now-previous)*1000)} ms'
-                                  f' · 累计 {round((now-started)*1000)} ms · 目标数 {len(targets)}')
-                detail_text = f'诊断 #{job_id} · {mode} · {safe_text}'
-                record(area, audit.Detail(detail_text) if marked else detail_text, level)
+            # Default steps must not depend on the temporary detailed-mode switch.
+            if level == 'INFO' and area in ('IMAP', 'SMTP', 'OpenCode', '回环', '设置', '全链路'):
+                safe_text, marked = text, True
+            else:
+                safe_text, marked = diagnostic_summary(area, text, level), False
+            safe_text += (f' · 步骤 {step_number} · 间隔 {round((now-previous)*1000)} ms'
+                          f' · 累计 {round((now-started)*1000)} ms · 目标数 {len(targets)}')
+            if now < detail_until:
+                safe_text += ' · 临时详细标记'
+            detail_text = f'诊断 #{job_id} · {mode} · {safe_text}'
+            record(area, audit.Detail(detail_text) if marked else detail_text, level)
             previous = now
             if level == 'ERROR':
+                audit.console_failure(RuntimeError())
                 errors.append(area + '：' + text)
             elif level == 'WARN':
                 pending.append(area + '：' + text)
@@ -2779,6 +2845,14 @@ def gui():
         console_requests.put('open')
 
     def action(cmd):
+        phase = {'启动':'startup', '停止':'shutdown', '保存':'config', '历史':'settings_read', '管理平台':'browser'}.get(cmd)
+        if phase:
+            with audit.Diagnostic(home, 'stop' if cmd == '停止' else 'desktop') as trace:
+                trace.stage(phase)
+                return perform_action(cmd)
+        return perform_action(cmd)
+
+    def perform_action(cmd):
         if not notice_accepted and not starting_auto:
             show_notice()
             return
@@ -2828,6 +2902,7 @@ def gui():
             start_worker()
             msg.set("正在检查连接，首次收信成功后显示运行中。")
         except ValueError as e:
+            audit.console_failure(e)
             record(
                 "设置",
                 cmd

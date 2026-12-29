@@ -421,37 +421,87 @@ def export_logs(folder, data):
         if not re.fullmatch(r'#?[1-9][0-9]{0,17}', str(job)):
             raise ValueError('Invalid job')
         job = int(str(job).lstrip('#'))
-    rows = []
-    with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db:
-        init(db)
-        db.execute('BEGIN')
-        for kind, table in LOG_TABLES.items():
-            if selected and kind != selected:
-                continue
-            records = db.execute(f'SELECT stamp,area,detail,level FROM {table} ORDER BY id')
-            if kind == 'system':
-                from itertools import chain
-                records = chain(records, storage_records(folder))
-            for record in records:
-                if isinstance(record[0], str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?', record[0]):
-                    day = record[0][:10]
-                    if (start and day < start) or (end and day > end) or (level and record[3] != level):
-                        continue
-                    # Match the panel's 512-character preview, not redacted labels or hidden metadata.
-                    _, area, detail, severity = record
-                    if bad and severity == 'INFO':
-                        continue
-                    if query and query not in f'{area} · {str(detail)[:512]}'.lower():
-                        continue
-                    if job and not re.match(rf'^(?:任务 )?#{job}(?: |$)', detail or ''):
-                        continue
-                    row = diagnostic_row(kind, *record)
-                    # Keep the same line the local log panel shows; the detail
-                    # was already sanitized when written (bodies, replies and
-                    # credentials never reach the log tables).
-                    row['detail'] = str(detail)[:1024]
-                    rows.append(row)
+    from collections import Counter
+    rows, records = [], []
+    try:
+        # Export is a reader, even for missing/legacy/broken databases. Never init.
+        uri = (folder / 'queue.db').resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=.15)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if any(table not in tables for kind, table in LOG_TABLES.items() if not selected or kind == selected):
+                records.append(('system', _diagnostic_stamp(), '诊断', '主库部分不可用 · 缺少日志表 · category=schema；独立日志仍已收集', 'ERROR'))
+            for kind, table in LOG_TABLES.items():
+                if (not selected or selected == kind) and table in tables:
+                    records.extend((kind, *r) for r in db.execute(f'SELECT stamp,area,detail,level FROM {table} ORDER BY id'))
+    except (sqlite3.Error, OSError) as exc:
+        fields = console_error(exc, 'export_db')
+        detail = '主库部分不可用 · 独立日志仍已收集 · ' + ' · '.join(f'{k}={v}' for k,v in fields.items())
+        records.append(('system', _diagnostic_stamp(), '诊断', detail, 'ERROR'))
+    mirrors = Counter(records)
+    def add_file(record):
+        if mirrors[record]:
+            mirrors[record] -= 1
+        else:
+            records.append(record)
+    # Already sanitized local logs survive unavailable DBs and include rotations.
+    for kind in LOG_TABLES:
+        if selected and selected != kind:
+            continue
+        path = log_path(folder, kind)
+        for suffix in ('.2', '.1', ''):
+            for line in _bounded_lines(path.with_name(path.name + suffix)):
+                match = re.fullmatch(r'([0-9-]{10} [0-9:]{8}(?:\.[0-9]{1,6})?) +(?:)(INFO|WARN|ERROR) +([^|]{1,40}) \| (.{0,2048})', line)
+                if match and match[3] in LOG_STAGES and match[3] != '数据存储':
+                    stamp, severity, area, detail = match.groups()
+                    add_file((kind, stamp, area, detail, severity))
+        if kind == 'system':
+            for stamp, area, detail, severity in storage_records(folder):
+                add_file((kind, stamp, area, detail, severity))
+    if selected != 'task':
+        for suffix in ('.1', ''):
+            path = folder / 'log' / ('CodePost.console.jsonl' + suffix)
+            for line in _bounded_lines(path):
+                try:
+                    item = _diagnostic_export(json.loads(line))
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    continue
+                if item:
+                    records.append(('system', item['stamp'], '诊断', item['detail'], item['level']))
+        mirrors.update(r for r in records if r[2] == '诊断')
+        for suffix in ('.1', ''):
+            for line in _bounded_lines(folder / 'log' / ('CodePost.diagnostic.log' + suffix)):
+                item = _diagnostic_text(line)
+                if item:
+                    add_file(('system', item['stamp'], '诊断', item['detail'], item['level']))
+    for kind, stamp, area, detail, severity in records:
+        if selected and kind != selected:
+            continue
+        if not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?', stamp):
+            continue
+        day = stamp[:10]
+        if ((start and day < start) or (end and day > end) or (level and severity != level)
+                or (bad and severity == 'INFO')
+                or (query and query not in f'{area} · {str(detail)[:512]}'.lower())
+                or (job and not re.match(rf'^(?:任务 )?#{job}(?: |$)', detail or ''))):
+            continue
+        row = diagnostic_row(kind, stamp, area, detail, severity)
+        row['detail'] = str(detail)
+        rows.append(row)
     return sorted(rows, key=lambda row: row['time'])
+
+
+def export_text(folder, data):
+    import platform
+    from desk import VERSION
+    rows = export_logs(folder, data)
+    if not rows:
+        return ''
+    header = (f'CodePost {VERSION} · 平台 {platform.system()} {platform.release()} · Python {platform.python_version()}\r\n'
+              '诊断归属：system（系统日志）；默认全部含前后端及后台诊断。记录按时间排序；request_id 关联前后端。\r\n'
+              '隐私复核：可能含地址、截断主题及配置路径；发送前请复核。不含正文、凭据或临时网址。\r\n')
+    return header + ''.join(log_line(row) + '\r\n' for row in rows)
 
 
 def log_line(row):
@@ -524,19 +574,35 @@ _console_log_lock = Lock()
 
 def console_error(exc, stage):
     """Classify locally, emitting only fixed labels and integer OS/SQLite codes."""
+    import imaplib
+    import smtplib
+    import socket
+    import ssl
     code = getattr(exc, 'sqlite_errorcode', None)
     base = code & 255 if type(code) is int else None
     if isinstance(exc, sqlite3.Error):
         category = {5: 'sqlite_busy', 6: 'sqlite_locked', 9: 'query_timeout',
                     8: 'file_permission', 10: 'file_io', 11: 'sqlite_corrupt',
                     14: 'file_open', 26: 'sqlite_format', 17: 'schema'}.get(base, 'sqlite_other')
-        if base == 1 and str(exc).startswith(('no such table:', 'no such column:')):
+        if base == 1:
             category = 'schema'
         kind = 'SQLiteError'
+    elif isinstance(exc, smtplib.SMTPException):
+        category, kind = 'smtp', 'SMTPError'
+    elif isinstance(exc, imaplib.IMAP4.error):
+        category, kind = 'imap', 'IMAPError'
     elif isinstance(exc, TimeoutError):
         category, kind = 'timeout', 'TimeoutError'
     elif isinstance(exc, PermissionError):
         category, kind = 'file_permission', 'PermissionError'
+    elif isinstance(exc, socket.gaierror):
+        category, kind = 'dns', 'NetworkError'
+    elif isinstance(exc, ssl.SSLCertVerificationError):
+        category, kind = 'tls_certificate', 'TLSCertificateError'
+    elif isinstance(exc, ssl.SSLError):
+        category, kind = 'tls', 'TLSError'
+    elif isinstance(exc, ConnectionError) and stage != 'response':
+        category, kind = 'network', 'NetworkError'
     elif isinstance(exc, OSError):
         category, kind = ('response_io' if stage == 'response' else 'file_io'), 'OSError'
     elif stage == 'json':
@@ -546,11 +612,18 @@ def console_error(exc, stage):
     else:
         category, kind = 'unknown', 'Exception'
     fields = dict(category=category, error_type=kind)
-    for key in ('errno', 'winerror', 'sqlite_errorcode'):
+    for key in ('errno', 'winerror', 'sqlite_errorcode', 'smtp_code', 'verify_code'):
         value = getattr(exc, key, None)
         if type(value) is int:
             fields[key] = value
     return fields
+
+
+def console_failure(exc):
+    trace = _console_trace.get()
+    if trace:
+        trace.failure = console_error(exc, trace.current)
+        trace.failure_stage = trace.current
 
 
 def console_stage(name):
@@ -559,52 +632,232 @@ def console_stage(name):
         trace.stage(name)
 
 
+def _diagnostic_stamp():
+    from datetime import datetime
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+
+def _bounded_lines(path):
+    # Never follow redirected log paths; tolerate partial final writes/rotations.
+    if path.parent.is_symlink() or path.is_symlink():
+        return
+    try:
+        with path.open('rb') as stream:
+            raw = stream.read(LOG_LIMIT + 65536)
+        for line in raw.splitlines():
+            if len(line) <= 32768:
+                yield line.decode('utf8', errors='replace')
+    except OSError:
+        return
+
+
+DIAGNOSTIC_ACTIONS = set(('view facts status diag search round label recover resolution export scan preview enqueue folder log other '
+                          'client_view client_facts client_status client_other worker console_open imap admission execution smtp stop desktop').split())
+DIAGNOSTIC_STAGES = set(('validation cache_wait db_monitor db_connect snapshot query statistics assembly logs query_assembly '
+                         'stats_timings stats_rows stats_status stats_prepare stats_scopes stats_daily stats_cache_hit facts_unchanged facts_paged '
+                         'json response dispatch settings_read queue_read fetch http parse validate render '
+                         'client_fetch client_http client_parse client_validate client_render '
+                         'budget_intake budget_archive budget_timeline budget_intake_events budget_attachments '
+                         'labels changes health recovery_links exceptions challenges resolutions outbound_blocks '
+                         'crypto attachment_warnings issues page_sizes task_rows intake_rows event_rows enrichment '
+                         'identity diagnostic_ignored admission_denied dedup body reservation reference rate guard attachments queued '
+                         'config credential service admission_lock database preflight pool poll publish close '
+                         'browser server connect tls login submit done capacity_wait claim_wait session_wait reference_wait delivery_wait '
+                         'claim model send select cursor search headers intake commit startup shutdown').split())
+DIAGNOSTIC_CATEGORIES = set(('sqlite_busy sqlite_locked query_timeout file_permission file_io sqlite_corrupt file_open sqlite_format schema sqlite_other '
+                             'timeout response_io serialization invalid_request unknown smtp imap dns network tls tls_certificate').split()) | {'client_'+s for s in ('fetch','http','parse','validate','render')}
+
+
+def _diagnostic_export(row):
+    if not isinstance(row, dict) or row.get('action') not in DIAGNOSTIC_ACTIONS:
+        return None
+    rid = row.get('request_id')
+    if not isinstance(rid, str) or not re.fullmatch('[a-f0-9]{32}', rid):
+        return None
+    stage = row.get('stage')
+    if stage not in DIAGNOSTIC_STAGES or row.get('result') not in ('start','ok','error'):
+        return None
+    def duration(value):
+        return f'{value:.3f}'.rstrip('0').rstrip('.') if type(value) in (int, float) and 0 <= value <= 1e12 else '0'
+    prefix = f"#{row['job']} " if type(row.get('job')) is int and row['job'] > 0 else ''
+    parts = [prefix + f"action={row['action']}", f'request_id={rid}', f'stage={stage}',
+             f"result={row['result']}", f"ms={duration(row.get('ms'))}"]
+    if isinstance(row.get('parent_id'), str) and re.fullmatch('[a-f0-9]{32}', row['parent_id']):
+        parts.append('parent_id=' + row['parent_id'])
+    if type(row.get('intake')) is int and row['intake'] > 0:
+        parts.append(f"流水#{row['intake']}")
+    if 'wait_ms' in row:
+        parts.append('wait_ms=' + (duration(row['wait_ms']) if type(row['wait_ms']) in (int, float) else 'unavailable'))
+    if row.get('recovered') is True:
+        parts.append('恢复')
+    if row.get('category') in DIAGNOSTIC_CATEGORIES:
+        parts.append('category=' + row['category'])
+    if row.get('error_type') in ('SQLiteError','TimeoutError','PermissionError','OSError','SerializationError','ValidationError','Exception','ClientError','SMTPError','IMAPError','NetworkError','TLSError','TLSCertificateError'):
+        parts.append('error_type=' + row['error_type'])
+    for key in ('errno','winerror','sqlite_errorcode','smtp_code','verify_code'):
+        if type(row.get(key)) is int:
+            parts.append(f'{key}={row[key]}')
+    for step in row.get('steps', [])[:96]:
+        if isinstance(step, dict) and step.get('stage') in DIAGNOSTIC_STAGES and step.get('result') in ('start','ok','error'):
+            parts.append(f"{step['stage']}:{step['result']}:{duration(step.get('ms'))}ms")
+    return dict(stamp=row['stamp'], detail=' · '.join(parts), level='ERROR' if row['result'] == 'error' else 'INFO')
+
+
+def _diagnostic_text(line):
+    match = re.fullmatch(r'([0-9-]{10} [0-9:.]{8,15}) +(INFO|ERROR) +诊断 \| (.{1,24000})', line)
+    if not match:
+        return None
+    row = dict(stamp=match[1], steps=[])
+    for part in match[3].split(' · '):
+        job = re.match(r'^#([1-9][0-9]{0,17}) (.*)', part)
+        if job:
+            row['job'], part = int(job[1]), job[2]
+        if part == '恢复':
+            row['recovered'] = True
+        elif part.startswith('流水#') and re.fullmatch(r'[1-9][0-9]{0,17}', part[3:]):
+            row['intake'] = int(part[3:])
+        elif '=' in part:
+            key, value = part.split('=', 1)
+            if key in ('action','request_id','parent_id','stage','result','category','error_type'):
+                row[key] = value
+            elif key == 'wait_ms' and value == 'unavailable':
+                row[key] = None
+            elif key in ('ms','wait_ms') and re.fullmatch(r'[0-9.]{1,24}', value):
+                try:
+                    row[key] = float(value)
+                except ValueError:
+                    pass
+            elif key in ('errno','winerror','sqlite_errorcode','smtp_code','verify_code') and re.fullmatch(r'-?[0-9]{1,12}', value):
+                row[key] = int(value)
+        else:
+            step = re.fullmatch(r'([a-z_]+):(ok|error|start):([0-9.]+)ms', part)
+            if step and step[1] in DIAGNOSTIC_STAGES:
+                try:
+                    row['steps'].append(dict(stage=step[1], result=step[2], ms=float(step[3])))
+                except ValueError:
+                    pass
+    return _diagnostic_export(row)
+
+
+def _write_diagnostic(folder, row):
+    # One cross-process rotator for desktop + worker; no database dependency.
+    # Critical section contains only bounded local file I/O, never network/SQL.
+    import os
+    try:
+        with _console_log_lock:
+            root = folder / 'log'
+            if root.is_symlink():
+                return
+            root.mkdir(exist_ok=True)
+            lockfile = root / '.diagnostic.lock'
+            if lockfile.is_symlink():
+                return
+            with lockfile.open('a+b') as gate:
+                if os.name == 'nt':
+                    import msvcrt
+                    # Windows mandatory byte locks forbid even reading byte 0
+                    # before ownership. Size metadata is safe while another
+                    # process owns the gate; append initialization needs no read.
+                    if os.fstat(gate.fileno()).st_size == 0:
+                        gate.write(b'\n'); gate.flush()
+                    gate.seek(0)
+                    msvcrt.locking(gate.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                try:
+                    item = _diagnostic_export(row)
+                    if not item:
+                        return
+                    for name, line in (
+                            ('CodePost.console.jsonl', json.dumps(row, ensure_ascii=True) + '\n'),
+                            ('CodePost.diagnostic.log', f"{item['stamp']}  {item['level']:<5} 诊断 | {item['detail']}\n")):
+                        path = root / name
+                        previous = path.with_name(name + '.1')
+                        if path.is_symlink() or previous.is_symlink():
+                            continue
+                        try:
+                            if path.exists() and path.stat().st_size + len(line.encode('utf8')) > LOG_LIMIT:
+                                path.replace(previous)
+                            with path.open('a', encoding='utf8') as stream:
+                                stream.write(line)
+                        except OSError:
+                            continue
+                finally:
+                    if os.name == 'nt':
+                        gate.seek(0)
+                        msvcrt.locking(gate.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(gate, fcntl.LOCK_UN)
+    except Exception:
+        # Logging failure must never mask the operation's original exception.
+        pass
+
+
 class _RequestTrace:
-    def __init__(self, folder, action, request_id, samples):
+    def __init__(self, folder, action, request_id, samples, *, job=None):
         self.folder, self.action, self.request_id, self.samples = folder, action, request_id, samples
+        self.job = job
+        self.intake = None
         self.started = self.tick = time.monotonic()
         self.current = 'validation'
         self.steps = []
+        self.failure = None
+        self.failure_stage = None
+        parent = _console_trace.get()
+        self.parent_id = parent.request_id if parent else None
         self.token = _console_trace.set(self)
+        self._start()
+
+    def _start(self):
+        _write_diagnostic(self.folder, dict(request_id=self.request_id, parent_id=self.parent_id, action=self.action,
+                          job=self.job, intake=self.intake, stage=self.current, ms=0, result='start', stamp=_diagnostic_stamp()))
 
     def stage(self, name):
         now = time.monotonic()
         self.steps.append(dict(stage=self.current, ms=round((now-self.tick)*1000, 3), result='ok'))
+        self.steps = self.steps[-96:]
+        # Checkpoint completed stage as well as entry to the next (a blocked stage
+        # is visible even if the process never reaches finish).
+        _write_diagnostic(self.folder, dict(request_id=self.request_id, parent_id=self.parent_id, action=self.action, job=self.job,
+                          stage=self.current, ms=self.steps[-1]['ms'], result='ok', stamp=_diagnostic_stamp()))
         self.tick, self.current = now, name
+        self._start()
 
     def finish(self, exc=None, *, client=False):
         now = time.monotonic()
-        self.steps.append(dict(stage=self.current, ms=round((now-self.tick)*1000, 3), result='error' if exc else 'ok'))
-        row = dict(request_id=self.request_id, action=self.action, stage=self.current,
-                   ms=round((now-self.started)*1000, 3), result='error' if exc else 'ok',
-                   steps=self.steps, stamp=time.strftime('%Y-%m-%d %H:%M:%S'))
-        if exc:
-            row.update(console_error(exc, self.current))
+        failed = bool(exc) or self.failure is not None
+        self.steps.append(dict(stage=self.current, ms=round((now-self.tick)*1000, 3), result='error' if failed else 'ok'))
+        row = dict(request_id=self.request_id, parent_id=self.parent_id, action=self.action, stage=self.failure_stage or self.current, job=self.job, intake=self.intake,
+                   ms=round((now-self.started)*1000, 3), result='error' if failed else 'ok',
+                   steps=self.steps[-96:], stamp=_diagnostic_stamp())
+        if failed:
+            row.update(self.failure or console_error(exc, self.current))
             if client:
                 row.update(category=self.current, error_type='ClientError')
         _console_trace.reset(self.token)
-        # One successful trace per action/minute; every failure, bounded rotations.
-        try:
-            with _console_log_lock:
-                last, failed = self.samples.get(self.action, (float('-inf'), False))
-                if not exc and not failed and now-last < 60:
-                    return row
-                self.samples[self.action] = (now, bool(exc))
-                path = self.folder / 'log' / 'CodePost.console.jsonl'
-                if path.parent.is_symlink() or path.is_symlink():
-                    return row
-                path.parent.mkdir(exist_ok=True)
-                if path.exists() and path.stat().st_size > LOG_LIMIT:
-                    previous = path.with_suffix('.jsonl.1')
-                    if previous.is_symlink():
-                        return row
-                    path.replace(previous)
-                with path.open('a', encoding='utf8') as stream:
-                    stream.write(json.dumps(row, ensure_ascii=True) + '\n')
-        except Exception:
-            # Logging must never replace the original failure (or break a success).
-            pass
+        with _console_log_lock:
+            _, previous_failed = self.samples.get(self.action, (0, False))
+            row['recovered'] = previous_failed and not failed
+            self.samples[self.action] = (now, failed)
+        # No normal-request sampling: every trace, error, slow phase and recovery
+        # survives until the bounded rotations expire, without facts writes.
+        _write_diagnostic(self.folder, row)
         return row
+
+
+class Diagnostic:
+    """Code-owned phases only; no business fields or exception strings accepted."""
+    def __init__(self, folder, action, *, job=None):
+        import secrets
+        self.trace = _RequestTrace(folder, action, secrets.token_hex(16), {}, job=job)
+
+    def __enter__(self):
+        return self.trace
+
+    def __exit__(self, kind, exc, tb):
+        self.trace.finish(exc)
+        return False
 
 
 class KeyViewer:
@@ -721,7 +974,16 @@ class KeyViewer:
                         trace.steps = report['steps']
                         trace.current = 'client_' + report['steps'][-1]['stage']
                         trace.finish(RuntimeError() if report['result'] == 'error' else None, client=True)
-                        return self.respond(b'{}', 'application/json')
+                        try:
+                            return self.respond(b'{}', 'application/json')
+                        except (OSError, TimeoutError) as exc:
+                            # Navigation can abort the telemetry acknowledgement;
+                            # keep a fixed response error, never socketserver's raw traceback.
+                            _write_diagnostic(folder, dict(action='client_' + report['action'],
+                                request_id=report['request_id'], stage='response', result='error',
+                                ms=round((time.monotonic()-trace.started)*1000, 3),
+                                stamp=_diagnostic_stamp(), **console_error(exc, 'response')))
+                            return
                     def operation():
                         size = int(self.headers.get('Content-Length', '0'))
                         if not 1 <= size <= 16384 or 'Transfer-Encoding' in self.headers:
@@ -931,6 +1193,8 @@ class _ConsoleCache:
         if self.value is None:
             self.value = _stats(db, now, _cache=self)
             self.computed_at = now
+        else:
+            console_stage('stats_cache_hit')
         return deepcopy(self.value)
 
     def render(self, folder, viewer, *, page=1, live=False, revision=None):
@@ -952,8 +1216,10 @@ class _ConsoleCache:
                 self.complete = False
                 self.paged_revision = None
             if live and self.complete and revision == self.revision:
+                console_stage('facts_unchanged')
                 return dict(unchanged=True, revision=self.revision)
             if live and self.paged_revision is not None and revision == self.paged_revision:
+                console_stage('facts_paged')
                 return dict(unchanged=True, revision=self.paged_revision)
             try:
                 payload = _render(folder, viewer=viewer, page=page, live=live, _stats_cache=self)
@@ -1343,7 +1609,9 @@ def _stages(selected, polls, threshold):
 def _stats(db, now=None, *, _cache=None):
     import datetime
     now = now or datetime.datetime.now()
+    console_stage('stats_timings')
     attempts, windows, polls = _timing_sources(db)
+    console_stage('stats_rows')
     def local_time(seconds):
         try:
             return datetime.datetime.fromtimestamp(seconds)
@@ -1358,9 +1626,11 @@ def _stats(db, now=None, *, _cache=None):
             LEFT JOIN archive a ON a.job=j.rowid
             LEFT JOIN (SELECT job,MIN(stamp) sent FROM timeline WHERE stage LIKE '%SMTP已接收%' GROUP BY job) s ON s.job=j.rowid
             ORDER BY i.id""").fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        console_failure(exc)
         rows = []
 
+    console_stage('stats_status')
     outcomes = dict(tasks=0, success=0, business=0, sent=0, notices=0, notified=0)
     exceptions = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exceptions'").fetchone():
@@ -1368,6 +1638,7 @@ def _stats(db, now=None, *, _cache=None):
     warnings = _attachment_warnings(db)
     blocks = set(r[0] for r in db.execute('SELECT job FROM outbound_blocks')) if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_blocks'").fetchone() else set()
+    console_stage('stats_prepare')
     prepared = []
     for r in rows:
         start = _parse_stamp(r['stamp'])
@@ -1463,12 +1734,14 @@ def _stats(db, now=None, *, _cache=None):
 
         return data
 
+    console_stage('stats_scopes')
     result = {'scopes': {}, 'daily': []}
     for name, threshold in scopes:
         selected = [x for x in prepared if threshold is None or (x['start'] and x['start'] >= threshold)]
         result['scopes'][name] = summarize(selected)
         result['scopes'][name]['stages'] = _stages(selected, polls, threshold)
 
+    console_stage('stats_daily')
     days = {}
     start_day = (now - datetime.timedelta(days=89)).date()
     for offset in range(90):
@@ -1633,6 +1906,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
                     ('timeline', (), 120), ('intake_events', (), 500), ('attachments', (), 1000)):
                 if table not in tables:
                     continue
+                console_stage('budget_' + table)
                 sizes = ''.join(f' + 2*coalesce(length(cast({name} as blob)),0)' for name in fields)
                 count, size = db.execute(f'SELECT count(*),sum({allowance}{sizes}) FROM {table}').fetchone()
                 if table in ('intake', 'archive'):
@@ -1643,7 +1917,9 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         console_stage('statistics')
         stats = {} if round_id else (_stats_cache.stats(db, now) if _stats_cache else _stats(db, now))
         console_stage('assembly')
+        console_stage('labels')
         prefs = labels(db)
+        console_stage('changes')
         files_root = folder / 'attachments'
         payload = dict(
             full=True, page_kind='records',
@@ -1661,15 +1937,20 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
             # cycle: the writer needs us to finish, the new reader needs it.
             payload['diag'] = {kind: diag_page(folder, dict(kind=kind, page=1), _db=db) for kind in LOG_TABLES}
             payload['ops'] = {kind: payload['diag'][kind]['items'] for kind in LOG_TABLES}
+        console_stage('health')
         payload['health'], diagnostics = _observations(db, tables)
         console_stage('query_assembly')
         exceptions = {e['job']: e for e in rows('SELECT job,code,elapsed,minutes FROM exceptions')} if 'exceptions' in tables else {}
 
+        console_stage('challenges')
         challenges = dict(db.execute('SELECT job,consumed FROM envelopes WHERE waiting=1')) if 'envelopes' in tables else {}
+        console_stage('resolutions')
         resolutions = {i: dict(status=s, note=n) for i, s, n in db.execute(
             'SELECT intake,status,note FROM resolutions')} if 'resolutions' in tables else {}
 
+        console_stage('recovery_links')
         recoveries = _recovery_links(db, tables)
+        console_stage('outbound_blocks')
         outbound_blocks = {r['job']: r for r in rows('SELECT * FROM outbound_blocks')} if 'outbound_blocks' in tables else {}
 
         def describe(item, job, iid=None):
@@ -1700,6 +1981,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
             payload['viewer'] = deepcopy(viewer.info)
         has_crypto = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='crypto_history'").fetchone()
         def add_crypto(items, field):
+            console_stage('crypto')
             if not has_crypto:
                 return
             ids = [i[field] for i in items if i.get(field)]
@@ -1717,10 +1999,12 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
                 item['crypto'] = records.get(item.get(field))
         has_jobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone())
         has_intake = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake'").fetchone())
+        console_stage('attachment_warnings')
         warnings = _attachment_warnings(db)
         rejected = 'OR j.rowid IN (SELECT job FROM attachment_issues)' if warnings else ''
         if outbound_blocks:
             rejected += ' OR j.rowid IN (SELECT job FROM outbound_blocks)'
+        console_stage('issues')
         if not round_id:
             issues = []
             if has_jobs:
@@ -1765,6 +2049,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
             WHERE j.rowid<=? AND j.state IS NOT '安全拦截' ORDER BY j.rowid DESC LIMIT ? OFFSET ?"""
 
         def page_events(jids, iids):
+            console_stage('event_rows')
             if live:
                 return _event_rows(db, jids, iids, files_root)
             # _event_rows uses BETWEEN. Split gaps so a late link to an old
@@ -1785,6 +2070,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         def task_page(limit, offset, where_end=None):
             if not has_jobs:
                 return [], []
+            console_stage('task_rows')
             items = rows(task_sql, (where_end if where_end is not None else 9223372036854775807, limit, offset))
             jids = [j['id'] for j in items]
             timeline, _, files = page_events(jids, [])
@@ -1812,6 +2098,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         def intake_page(limit, offset):
             if not has_intake:
                 return [], [], []
+            console_stage('intake_rows')
             items = [_intake_dict(r) for r in rows(intake_sql, (limit, offset))]
             iids = [x['id'] for x in items]
             jids = [x['job'] for x in items if x.get('job')]
@@ -1853,6 +2140,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         # switches stay in-page (no reload, no scroll jump).
         # Size both columns before loading full bodies. Never split one row.
         from itertools import zip_longest
+        console_stage('page_sizes')
         intake_sizes = db.execute("""SELECT length(coalesce(a.question,i.question,'')) +
             length(coalesce(a.answer,'')) + length(coalesce(i.email_text,'')) FROM intake i LEFT JOIN archive a ON a.job=i.job
             ORDER BY i.id DESC""") if has_intake else ()

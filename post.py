@@ -1288,13 +1288,25 @@ def _blocked_notice(db, c, iid, owner, subject, mid, rid, text, send_notice, emi
 
 
 def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
+    import audit
+    with audit.Diagnostic(getattr(attachment_root(db), 'parent', None), 'admission') as trace:
+        trace.stage('intake')
+        return _enqueue(db, m, c, emit, problem, meta, send_notice)
+
+
+def _enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_notice=None):
     from diagnostics import is_diagnostic
+    import audit
+    audit.console_stage('identity')
     if is_diagnostic(m):
+        audit.console_stage('diagnostic_ignored')
         emit('收件','未回复 · 忽略诊断邮件，不交给业务队列','INFO')
         return
     a = admit(m, c, emit)
     if not a:
+        audit.console_stage('admission_denied')
         return
+    audit.console_stage('dedup')
     subject = str(m["Subject"])
     who = _who(a, subject)
     mid = _message_id(m)
@@ -1316,6 +1328,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     ).fetchone():
         emit("收件", _detail("未回复 · 忽略重复 Message-ID · " + who), "INFO")
         return
+    audit.console_stage('body')
     raw = None
     if not problem and not blocked_note:
         try:
@@ -1357,6 +1370,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
     if not supplied and raw and sealed.unparsed_key(raw):
         q = sealed.strip_key_lines(q)
     meta = meta or {}
+    audit.console_stage('reservation')
     with db:
         cur = db.execute(
             "INSERT OR IGNORE INTO intake(stamp,uid,box,account,owner,mid,subject,question,email_text) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -1377,6 +1391,10 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         emit("收件", _detail("未回复 · 忽略重复 Message-ID · " + who), "INFO")
         return
     meta["intake"] = iid
+    trace = audit._console_trace.get()
+    if trace:
+        trace.intake = iid
+    audit.console_stage('reference')
     intake_note(db, iid, "已收件", brief(subject, 100))
     if detached_note:
         intake_note(db, iid, "会话", detached_note)
@@ -1394,6 +1412,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
         _blocked_notice(db, c, iid, a, subject, mid, rid, notice_text, send_notice, emit, kind)
         return
 
+    audit.console_stage('rate')
     since = stamp_now(timedelta(seconds=60))
     count = db.execute(
         # Earlier committed reservations count even if the other process is
@@ -1471,6 +1490,9 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             (c["account"], a, mid, parent, subject, q, problem or "收件处理曾中断，未执行，请重发。", rid),
         )
         jid = cur.lastrowid
+        trace = audit._console_trace.get()
+        if trace:
+            trace.job = jid
         if cur.rowcount and meta.get('manual'):
             # Manual intake runs outside the worker poll/publish barrier. Reserve
             # the new job in the same commit until guard, ZIP and files finish.
@@ -1501,6 +1523,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             emit('加密', f'流水 #{iid} 补口令请求已处理，忽略重复回复', 'WARN')
             return
     def blocked(question):
+        audit.console_stage('guard')
         hit = guard.check(question, guard_words(c)) if question else None
         if not hit:
             return False
@@ -1641,6 +1664,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             return
         with db:
             db.execute('INSERT INTO envelopes(job,encrypted) VALUES(?,?)', (jid, encrypt))
+    audit.console_stage('attachments')
     if mail_files:
         saved = save_attachments(db, jid, "received", mail_files, emit)
         if len(saved) != len(mail_files):
@@ -1651,6 +1675,7 @@ def enqueue(db, m, c, emit=lambda *args: None, problem=None, meta=None, send_not
             return
     with db:
         db.execute('UPDATE jobs SET result=NULL WHERE rowid=?', (jid,))
+    audit.console_stage('queued')
     emit('队列', f'#{jid} 入队 · {incoming} · {scope} · 口令来源：{source} · 附件 {len(mail_files)} 个', 'INFO')
     if not q:
         emit("解析", f"#{jid} 正文无法可靠提取 · 将回复处理提示", "WARN")
@@ -1712,11 +1737,34 @@ def reason(exc):
 
 
 def step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None, channel=None):
+    import audit
+    with audit.Diagnostic(getattr(attachment_root(db), 'parent', None), 'execution') as trace:
+        trace.stage('claim')
+        def measured(stage, fn):
+            def call(*args, **kwargs):
+                trace.stage(stage)
+                try:
+                    result = fn(*args, **kwargs)
+                except Exception as exc:
+                    audit.console_failure(exc)
+                    raise
+                trace.stage('enrichment')
+                return result
+            return call
+        return _step(db, c, measured('service', create), measured('model', ask), measured('send', send),
+                     emit, lane=lane, through=through, channel=channel)
+
+
+def _step(db, c, create, ask, send, emit=lambda *args: None, *, lane=None, through=None, channel=None):
     import scheduler
     validate(c)
     j = scheduler.claim(db, c, lane, through)
     if j is None:
         return False
+    import audit
+    trace = audit._console_trace.get()
+    if trace:
+        trace.job = j['rowid']
     try:
         return _process(db, c, create, ask, send, emit, j, lane, channel)
     finally:
@@ -2150,6 +2198,22 @@ class ProgressMessage(EmailMessage):
 
 
 def smtp(c, pw, msg=None, mark=lambda step: None):
+    import audit
+    import desk
+    parent = audit._console_trace.get()
+    if parent is None:
+        return _smtp(c, pw, msg, mark)
+    folder = parent.folder
+    with audit.Diagnostic(folder, 'smtp', job=parent.job) as trace:
+        def observed(label):
+            trace.stage('login' if label.startswith('TLS') else 'submit' if label.startswith('登录') else 'connect')
+            mark(label)
+        result = _smtp(c, pw, msg, observed)
+        trace.stage('done')
+        return result
+
+
+def _smtp(c, pw, msg=None, mark=lambda step: None):
     mark("连接及证书验证 " + c["smtp_mode"])
     server = None
     try:
@@ -2162,7 +2226,9 @@ def smtp(c, pw, msg=None, mark=lambda step: None):
             server.starttls(context=ctx)
         mark("TLS 通过，验证登录")
         server.login(c.get("login") or c["account"], pw)
-    except Exception:
+    except Exception as exc:
+        import audit
+        audit.console_failure(exc)
         if server:
             server.close()
         raise NotSent() from None
@@ -2172,7 +2238,9 @@ def smtp(c, pw, msg=None, mark=lambda step: None):
             if isinstance(msg, ProgressMessage) and not msg.still_due():
                 raise NotSent()
             server.send_message(msg, from_addr=c["account"], to_addrs=[str(msg["To"])])
-    except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+    except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused) as exc:
+        import audit
+        audit.console_failure(exc)
         raise NotSent() from None
     finally:
         server.close()
@@ -2263,11 +2331,22 @@ def search_start(box, mark):
 
 
 def poll(db, c, pw, emit=lambda *args: None):
+    import audit
+    with audit.Diagnostic(getattr(attachment_root(db), 'parent', None), 'imap'):
+        return _poll_observed(db, c, pw, emit)
+
+
+def _poll_observed(db, c, pw, emit=lambda *args: None):
     started = time.monotonic()
     stage = '开始轮询'
     def mark(label):
         nonlocal stage
         stage = label
+        import audit
+        phase = next((name for prefix, name in (('连接','connect'),('TLS','login'),('登录','select'),('读取邮箱','cursor'),
+                     ('建立起点','cursor'),('搜索','search'),('发现','headers'),('读取 UID','fetch'),
+                     ('解析和准入','intake'),('进度已提交','commit')) if label.startswith(prefix)), 'poll')
+        audit.console_stage(phase)
         emit('IMAP', label, 'INFO')
     mark(stage)
     try:

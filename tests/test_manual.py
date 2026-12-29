@@ -48,7 +48,7 @@ class Manual(unittest.TestCase):
         with patch.dict('sys.modules', scheduler=scheduler), patch.object(audit, 'export_logs', create=True,
                                                                          side_effect=lambda folder, d: [audit.diagnostic_row(d['kind'], '2026-01-01 09:00:00', '队列', '#7 入队', 'INFO')]):
             self.assertEqual(self.api('status'), [C['key']])
-            self.assertEqual(self.api('export', {'kind': 'task'}), '2026-01-01 09:00:00 INFO 队列 #7 入队\r\n')
+            self.assertTrue(self.api('export', {'kind': 'task'}).endswith('2026-01-01 09:00:00 INFO 队列 #7 入队\r\n'))
             self.assertEqual(self.request(self.base+'export', {})[0], 403)
             for value in (False, 'true', 1):
                 self.assertEqual(self.request(self.base + 'cancel', {'confirmed': value, 'id': 7})[0], 403)

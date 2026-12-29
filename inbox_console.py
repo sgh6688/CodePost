@@ -116,7 +116,7 @@ class Console:
         if action == 'export':
             if data.get('kind') not in ('', 'task','system'):
                 raise ValueError('Invalid log category')
-            return ''.join(audit.log_line(row) + '\r\n' for row in audit.export_logs(folder, data))
+            return audit.export_text(folder, data)
         if action == 'cancel':
             import scheduler
             if data.get('confirmed') is not True or not str(data.get('id')).isdecimal():
