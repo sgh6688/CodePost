@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from threading import Lock
 from functools import lru_cache
@@ -1530,8 +1530,12 @@ def labels(db):
             db.execute('SELECT account,sid,title,pinned,favorite FROM session_labels')}
 
 
-def diag_page(folder, data):
-    """One page of running/diagnostic records, filtered and ordered newest first."""
+def diag_page(folder, data, *, _db=None):
+    """Read one log page; an internal caller may lend its read snapshot.
+
+    Never commit, close or reconfigure a borrowed connection. Standalone pages
+    open an existing database read-only, not a writer or a schema initializer.
+    """
     from datetime import date
     if not isinstance(data, dict):
         raise ValueError('Invalid diag selection')
@@ -1553,7 +1557,9 @@ def diag_page(folder, data):
     if job != '' and not re.fullmatch(r'#?[1-9][0-9]{0,17}', str(job)):
         raise ValueError('Invalid job')
     rows = []
-    with closing(sqlite3.connect(folder / 'queue.db', timeout=2)) as db:
+    uri = (folder / 'queue.db').resolve().as_uri() + '?mode=ro'
+    with (nullcontext(_db) if _db is not None else
+          closing(sqlite3.connect(uri, uri=True, timeout=2))) as db:
         table = LOG_TABLES[kind]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             rows = [dict(id=i, stamp=s, area=a, detail=d, level=l) for i, s, a, d, l in db.execute(
@@ -1650,7 +1656,10 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         )
         console_stage('logs')
         if not live:
-            payload['diag'] = {kind: diag_page(folder, dict(kind=kind, page=1)) for kind in LOG_TABLES}
+            # A rollback-journal writer waiting to commit blocks NEW readers.
+            # Reopening here while this snapshot holds SHARED creates a lock
+            # cycle: the writer needs us to finish, the new reader needs it.
+            payload['diag'] = {kind: diag_page(folder, dict(kind=kind, page=1), _db=db) for kind in LOG_TABLES}
             payload['ops'] = {kind: payload['diag'][kind]['items'] for kind in LOG_TABLES}
         payload['health'], diagnostics = _observations(db, tables)
         console_stage('query_assembly')
