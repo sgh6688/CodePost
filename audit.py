@@ -5,6 +5,8 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from contextvars import ContextVar
+from threading import Lock
 from functools import lru_cache
 from pathlib import Path
 
@@ -515,6 +517,96 @@ def console_event(folder, event):
     log(folder, '控制台', text, level, event_id=uid)
 
 
+# Request diagnostics are independent of queue.db: never invalidate facts revisions.
+_console_trace: ContextVar['_RequestTrace | None'] = ContextVar('console_trace', default=None)
+_console_log_lock = Lock()
+
+
+def console_error(exc, stage):
+    """Classify locally, emitting only fixed labels and integer OS/SQLite codes."""
+    code = getattr(exc, 'sqlite_errorcode', None)
+    base = code & 255 if type(code) is int else None
+    if isinstance(exc, sqlite3.Error):
+        category = {5: 'sqlite_busy', 6: 'sqlite_locked', 9: 'query_timeout',
+                    8: 'file_permission', 10: 'file_io', 11: 'sqlite_corrupt',
+                    14: 'file_open', 26: 'sqlite_format', 17: 'schema'}.get(base, 'sqlite_other')
+        if base == 1 and str(exc).startswith(('no such table:', 'no such column:')):
+            category = 'schema'
+        kind = 'SQLiteError'
+    elif isinstance(exc, TimeoutError):
+        category, kind = 'timeout', 'TimeoutError'
+    elif isinstance(exc, PermissionError):
+        category, kind = 'file_permission', 'PermissionError'
+    elif isinstance(exc, OSError):
+        category, kind = ('response_io' if stage == 'response' else 'file_io'), 'OSError'
+    elif stage == 'json':
+        category, kind = 'serialization', 'SerializationError'
+    elif stage in ('validation', 'dispatch') and isinstance(exc, (ValueError, OverflowError, RecursionError)):
+        category, kind = 'invalid_request', 'ValidationError'
+    else:
+        category, kind = 'unknown', 'Exception'
+    fields = dict(category=category, error_type=kind)
+    for key in ('errno', 'winerror', 'sqlite_errorcode'):
+        value = getattr(exc, key, None)
+        if type(value) is int:
+            fields[key] = value
+    return fields
+
+
+def console_stage(name):
+    trace = _console_trace.get()
+    if trace:
+        trace.stage(name)
+
+
+class _RequestTrace:
+    def __init__(self, folder, action, request_id, samples):
+        self.folder, self.action, self.request_id, self.samples = folder, action, request_id, samples
+        self.started = self.tick = time.monotonic()
+        self.current = 'validation'
+        self.steps = []
+        self.token = _console_trace.set(self)
+
+    def stage(self, name):
+        now = time.monotonic()
+        self.steps.append(dict(stage=self.current, ms=round((now-self.tick)*1000, 3), result='ok'))
+        self.tick, self.current = now, name
+
+    def finish(self, exc=None, *, client=False):
+        now = time.monotonic()
+        self.steps.append(dict(stage=self.current, ms=round((now-self.tick)*1000, 3), result='error' if exc else 'ok'))
+        row = dict(request_id=self.request_id, action=self.action, stage=self.current,
+                   ms=round((now-self.started)*1000, 3), result='error' if exc else 'ok',
+                   steps=self.steps, stamp=time.strftime('%Y-%m-%d %H:%M:%S'))
+        if exc:
+            row.update(console_error(exc, self.current))
+            if client:
+                row.update(category=self.current, error_type='ClientError')
+        _console_trace.reset(self.token)
+        # One successful trace per action/minute; every failure, bounded rotations.
+        try:
+            with _console_log_lock:
+                last, failed = self.samples.get(self.action, (float('-inf'), False))
+                if not exc and not failed and now-last < 60:
+                    return row
+                self.samples[self.action] = (now, bool(exc))
+                path = self.folder / 'log' / 'CodePost.console.jsonl'
+                if path.parent.is_symlink() or path.is_symlink():
+                    return row
+                path.parent.mkdir(exist_ok=True)
+                if path.exists() and path.stat().st_size > LOG_LIMIT:
+                    previous = path.with_suffix('.jsonl.1')
+                    if previous.is_symlink():
+                        return row
+                    path.replace(previous)
+                with path.open('a', encoding='utf8') as stream:
+                    stream.write(json.dumps(row, ensure_ascii=True) + '\n')
+        except Exception:
+            # Logging must never replace the original failure (or break a success).
+            pass
+        return row
+
+
 class KeyViewer:
     """Local-only, per-process viewer. No password in URLs, HTML or access logs."""
     def __init__(self, folder):
@@ -536,6 +628,7 @@ class KeyViewer:
         prefix = '/' + secrets.token_urlsafe(32) + '/'
         policy_auth = secrets.token_urlsafe(32)
         event_auth = secrets.token_urlsafe(32)
+        samples = {}
         def access(text, level):
             try:
                 log(folder, '控制台', text, level)
@@ -583,14 +676,7 @@ class KeyViewer:
                 if match and match[1] == 'view':
                     if commands.closed.is_set():
                         return self.send_error(410)
-                    try:
-                        data = console_view(folder, int(match[2] or 1), commands.viewer)
-                        content = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf8')
-                    except (ValueError, OverflowError):
-                        return self.send_error(400)
-                    except (OSError, sqlite3.Error, TimeoutError, TypeError):
-                        return self.send_error(503)
-                    return self.respond(content, 'application/json')
+                    return self.traced('view', lambda: console_view(folder, int(match[2] or 1), commands.viewer))
                 asset = match[1] if match else name
                 if asset not in STATIC_TYPES:
                     return self.send_error(403)
@@ -610,23 +696,46 @@ class KeyViewer:
                     if (self.headers.get_all('Origin') != ['http://' + authority] or
                             self.headers.get_content_type() != 'application/json'):
                         return self.send_error(403)
-                    try:
+                    action = self.path[len(prefix):]
+                    if action == 'client-diagnostic':
+                        try:
+                            size = int(self.headers.get('Content-Length', '0'))
+                            if not 1 <= size <= 4096 or 'Transfer-Encoding' in self.headers:
+                                raise ValueError()
+                            report = json.loads(self.rfile.read(size).decode('utf8'))
+                            if (not isinstance(report, dict) or set(report) != {'action','request_id','steps','result'} or
+                                    report['action'] not in ('view','facts','status','other') or
+                                    report['result'] not in ('ok','error') or
+                                    not isinstance(report['request_id'], str) or not re.fullmatch('[a-f0-9]{32}', report['request_id']) or
+                                    not isinstance(report['steps'], list) or not 1 <= len(report['steps']) <= 12):
+                                raise ValueError()
+                            for step in report['steps']:
+                                if (not isinstance(step, dict) or set(step) != {'stage','ms','result'} or
+                                        step['stage'] not in ('fetch','http','parse','validate','render') or
+                                        step['result'] not in ('ok','error') or type(step['ms']) not in (int,float) or
+                                        not 0 <= step['ms'] <= 3600000):
+                                    raise ValueError()
+                        except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
+                            return self.send_error(403)
+                        trace = _RequestTrace(folder, 'client_' + report['action'], report['request_id'], samples)
+                        trace.steps = report['steps']
+                        trace.current = 'client_' + report['steps'][-1]['stage']
+                        trace.finish(RuntimeError() if report['result'] == 'error' else None, client=True)
+                        return self.respond(b'{}', 'application/json')
+                    def operation():
                         size = int(self.headers.get('Content-Length', '0'))
                         if not 1 <= size <= 16384 or 'Transfer-Encoding' in self.headers:
                             raise ValueError()
                         data = json.loads(self.rfile.read(size).decode('utf8'))
                         if not isinstance(data, dict):
                             raise ValueError()
-                        action = self.path[len(prefix):]
-                        value = commands.dispatch(action, data)
-                        plain = action == 'export'
-                        content = (value if plain else json.dumps(value, ensure_ascii=False)).encode('utf8')
-                    except (ValueError, OverflowError, RecursionError):
-                        return self.send_error(403)
-                    except Exception as exc:
-                        access('本机操作失败 · ' + type(exc).__name__, 'ERROR')
-                        return self.send_error(503)
-                    return self.respond(content, 'text/plain' if plain else 'application/json')
+                        if commands.closed.is_set():
+                            raise ValueError()
+                        console_stage('dispatch')
+                        return commands.dispatch(action, data)
+                    # Do not record untrusted endpoint strings.
+                    safe_action = action if action in ('facts','status','diag','search','round','label','recover','resolution','export','scan','preview','enqueue','folder','log') else 'other'
+                    return self.traced(safe_action, operation, plain=action == 'export', post=True)
                 if (self.path not in ('/','/events','/security','/default-key') or
                         self.headers.get_all('Origin') != ['http://' + authority] or
                         self.headers.get_content_type() != 'text/plain'):
@@ -702,8 +811,34 @@ class KeyViewer:
                 access('读取安全中心 · 只读','INFO')
                 self.respond(json.dumps(policy,ensure_ascii=False).encode('utf8'))
 
-            def respond(self, value, mime='text/plain'):
-                self.send_response(200)
+            def traced(self, action, operation, *, plain=False, post=False):
+                supplied = self.headers.get('X-CodePost-Request-ID', '')
+                self.diagnostic_id = supplied if re.fullmatch('[a-f0-9]{32}', supplied) else secrets.token_hex(16)
+                trace = _RequestTrace(folder, action, self.diagnostic_id, samples)
+                try:
+                    value = operation()
+                    console_stage('json')
+                    content = (value if plain else json.dumps(value, ensure_ascii=False, separators=(',', ':'))).encode('utf8')
+                except Exception as exc:
+                    row = trace.finish(exc)
+                    status = (403 if post else 400) if row['category'] == 'invalid_request' else 503
+                    payload = dict(error='console_request_failed', diagnostic={k: row[k] for k in ('request_id','stage','category','error_type','ms','errno','winerror','sqlite_errorcode') if k in row})
+                    try:
+                        return self.respond(json.dumps(payload).encode('utf8'), 'application/json', status)
+                    except (OSError, TimeoutError):
+                        return
+                console_stage('response')
+                try:
+                    self.respond(content, 'text/plain' if plain else 'application/json')
+                except Exception as exc:
+                    trace.finish(exc)
+                    return
+                trace.finish()
+
+            def respond(self, value, mime='text/plain', status=200):
+                self.send_response(status)
+                if getattr(self, 'diagnostic_id', None):
+                    self.send_header('X-CodePost-Request-ID', self.diagnostic_id)
                 self.send_header('Content-Type',mime+'; charset=utf-8')
                 self.send_header('Referrer-Policy','no-referrer')
                 self.send_header('X-Frame-Options','DENY')
@@ -801,7 +936,9 @@ class _ConsoleCache:
     def render(self, folder, viewer, *, page=1, live=False, revision=None):
         import secrets
         from datetime import datetime
+        console_stage('cache_wait')
         with self.lock:
+            console_stage('db_monitor')
             if self.closed:
                 raise ValueError('控制台已关闭')
             before = self.signature(folder)
@@ -1466,12 +1603,14 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
     from datetime import datetime
 
     now = datetime.now()
+    console_stage('db_connect')
     uri = (folder / 'queue.db').resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db, db:
         db.execute('PRAGMA query_only=ON')
         if live:
             deadline = time.monotonic() + 10
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        console_stage('snapshot')
         db.execute('BEGIN')
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         db.row_factory = sqlite3.Row
@@ -1479,6 +1618,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
         def rows(sql, args=()):
             return [dict(row) for row in db.execute(sql, args)]
 
+        console_stage('query')
         if live and round_id is None:
             cost = total = 0
             for table, fields, allowance in (
@@ -1494,7 +1634,9 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
                 cost += size or 0
                 if cost > LIVE_BODY_LIMIT:
                     return {'error': '流水较多，已切换为分页查看。'}
+        console_stage('statistics')
         stats = {} if round_id else (_stats_cache.stats(db, now) if _stats_cache else _stats(db, now))
+        console_stage('assembly')
         prefs = labels(db)
         files_root = folder / 'attachments'
         payload = dict(
@@ -1506,10 +1648,12 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
             stats=stats,
             issues=[],
         )
+        console_stage('logs')
         if not live:
             payload['diag'] = {kind: diag_page(folder, dict(kind=kind, page=1)) for kind in LOG_TABLES}
             payload['ops'] = {kind: payload['diag'][kind]['items'] for kind in LOG_TABLES}
         payload['health'], diagnostics = _observations(db, tables)
+        console_stage('query_assembly')
         exceptions = {e['job']: e for e in rows('SELECT job,code,elapsed,minutes FROM exceptions')} if 'exceptions' in tables else {}
 
         challenges = dict(db.execute('SELECT job,consumed FROM envelopes WHERE waiting=1')) if 'envelopes' in tables else {}
@@ -1723,6 +1867,7 @@ def _render(folder, *, viewer=None, live=False, round_id=None, page=1, _stats_ca
             count += 1
             chars += size
         if number != page:
+            console_stage('validation')
             raise ValueError('页码超出范围')
         intakes, intake_timeline, intake_events = intake_page(count, offset)
         items, job_timeline = task_page(count, offset)

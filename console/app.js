@@ -435,7 +435,7 @@ function guidance(i){
 function diagnostic(i){
   // Structured allowlisted fields from audit.diagnostic_row only. Never copy why(), note or mail.
   const x=i.exception||{}, rows=i.diagnostics||[], result=[
-    `CodePost 3.0.1 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
+    `CodePost 3.0.2 · 流水 #${i.id||'—'} · 任务 #${i.job||'—'} · ${i.stamp||i.received||'—'}`,
     `收件：${i.disposition||'—'} · 执行：${i.execution||'未记录'} · ${i.reply_kind||'回信'}：${i.delivery||i.reply||'—'}`,
     `阶段 / 现象：${(i.categories||[]).join('、')||i.status} · 本轮投递失败次数 ${i.attempt||0}`,
     `错误类型：${x.code||rows.find(r=>r.error_type)?.error_type||'未记录'} · 耗时：${x.elapsed??'—'} 秒 · 时限：${x.minutes??'—'} 分钟`];
@@ -749,13 +749,51 @@ async function renderSecurity(){
 }
 window.addEventListener('pagehide',clearPolicy);
 document.addEventListener('visibilitychange',()=>{if(mode==='security'){if(document.hidden)clearPolicy();else renderSecurity()}});
-async function consoleRequest(action,data={}){
-  if(location.protocol!=='http:'||location.host!==`127.0.0.1:${DATA.viewer?.port}`)throw Error();
-  const response=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json'},
-    cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data),signal:AbortSignal.timeout(action==='facts'?30000:120000)});
-  if([403,404,410].includes(response.status)&&action==='facts')expired();
-  if(!response.ok)throw Error();
-  return action==='export'?response.text():response.json();
+let clientDiagnosticPending=0;
+const diagnosticSamples=new Map();
+class ClientTrace{
+  constructor(action){this.action=['view','facts','status'].includes(action)?action:'other';this.id=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');this.steps=[];this.current='fetch';this.tick=performance.now()}
+  stage(next,result='ok'){const now=performance.now();this.steps.push({stage:this.current,ms:Math.max(0,Math.min(3600000,Math.round(now-this.tick))),result});this.current=next;this.tick=now}
+  finish(error){
+    this.stage(this.current,error?'error':'ok');
+    const result=error?'error':'ok',now=Date.now();
+    const last=diagnosticSamples.get(this.action);
+    if(!error&&last?.result==='ok'&&now-last.at<60000)return;
+    diagnosticSamples.set(this.action,{at:now,result});
+    const report={action:this.action,request_id:this.id,steps:this.steps.slice(-12),result};
+    // Never log Error.message/stack, URLs, response bodies or field values.
+    console.info('CodePost console diagnostic',report);
+    clientDiagnosticPending++;
+    fetch('client-diagnostic',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',body:JSON.stringify(report),signal:AbortSignal.timeout(5000)}).catch(()=>{}).finally(()=>clientDiagnosticPending--);
+  }
+}
+function diagnosticError(trace,category){const e=Error();e.diagnostic={request_id:trace.id,stage:trace.current,category};return e}
+function diagnosticText(error){
+  const d=error?.diagnostic;
+  if(!d)return '';
+  return ` · 阶段 ${d.stage} · 分类 ${d.category} · 请求编号 ${d.request_id}`;
+}
+async function readConsoleResponse(response,trace,plain=false){
+  trace.stage('http');
+  if(!response.ok){
+    let d;try{d=(await response.json()).diagnostic}catch{}
+    const e=diagnosticError(trace,'http_'+response.status);
+    if(d&&/^[a-f0-9]{32}$/.test(d.request_id)&&/^[a-z_]{1,40}$/.test(d.stage)&&/^[a-z_]{1,40}$/.test(d.category))e.diagnostic={request_id:d.request_id,stage:d.stage,category:d.category};
+    throw e;
+  }
+  trace.stage('parse');
+  try{return plain?await response.text():await response.json()}catch{throw diagnosticError(trace,'parse')}
+}
+async function consoleRequest(action,data={},trace=null){
+  const own=!trace;trace=trace||new ClientTrace(action);
+  try{
+    if(location.protocol!=='http:'||location.host!==`127.0.0.1:${DATA.viewer?.port}`)throw diagnosticError(trace,'origin');
+    const response=await fetch(action,{method:'POST',headers:{'Content-Type':'application/json','X-CodePost-Request-ID':trace.id},
+      cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(data),signal:AbortSignal.timeout(action==='facts'?30000:120000)});
+    if([403,404,410].includes(response.status)&&action==='facts')expired();
+    const value=await readConsoleResponse(response,trace,action==='export');
+    if(own)trace.finish();return value;
+  }catch(error){const e=error.diagnostic?error:diagnosticError(trace,error.name==='TimeoutError'?'timeout':'network');if(own)trace.finish(e);throw e}
 }
 
 function healthText(h){
@@ -788,17 +826,19 @@ function repaint(){
 async function refreshFacts(){
   if(sessionExpired)return;
   clearTimeout(factsTimer);const id=++requestId;
-  let paged=false;
+  let paged=false;const trace=new ClientTrace('facts');
   try{
-    const data=await consoleRequest('facts',factsToken?{revision:factsToken}:{});
+    const data=await consoleRequest('facts',factsToken?{revision:factsToken}:{},trace);
+    trace.stage('validate');
     if(id!==requestId)return;
     if(data.unchanged===true){
       if(!factsToken||data.revision!==factsToken)throw Error();
       const wasLive=live;
       live=complete&&!factsPaged;
+      trace.stage('render');
       if(live&&!wasLive&&!searchActive())repaint();
       $('sync').textContent=factsPaged?'历史数据分页查看 · 刷新页面获取最新数据':'实时'+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
-      refreshHealth();return;
+      refreshHealth();trace.finish();return;
     }
     paged=!!data.error;
     if(paged){
@@ -812,13 +852,16 @@ async function refreshFacts(){
     ({intakes,jobs,events=[],intake_events:ievents=[],issues=[],stats,health={}}=data);
     factsToken=typeof data.revision==='string'?data.revision:'';factsPaged=false;
     live=complete=true;revision=next;
+    trace.stage('render');
     if(changed){bindFilters();if(!searchActive())repaint();drawQueue()}
     refreshHealth();
     $('sync').textContent='实时'+(receivedCount?` · 新增 ${receivedCount} 条收件`:'');
-  }catch{
+    trace.finish();
+  }catch(error){
     if(id!==requestId)return;
-    live=false;$('sync').textContent=paged?'历史数据分页查看 · 刷新页面获取最新数据':'连接中断 · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。';
-    if(!searchActive())repaint();
+    const e=error.diagnostic?error:diagnosticError(trace,trace.current);if(!paged)trace.finish(e);
+    live=false;$('sync').textContent=paged?'历史数据分页查看 · 刷新页面获取最新数据':'连接中断 · 正在重连，当前为历史数据。如已迁移数据目录，请从飞笺重新打开控制台。'+diagnosticText(e);
+    try{if(!searchActive())repaint()}catch{}
     refreshHealth();
   }finally{if(id===requestId)factsTimer=setTimeout(refreshFacts,3000)}
 }
@@ -868,14 +911,17 @@ function drawQueue(){
 }
 async function refreshQueue(){
   if(sessionExpired)return;
-  $('liveQueue').hidden=false;
+  $('liveQueue').hidden=false;const trace=new ClientTrace('status');
   try{
-    const s=await consoleRequest('status');
+    const s=await consoleRequest('status',{},trace);
+    trace.stage('validate');
     if(!Array.isArray(s.items))throw Error();
+    trace.stage('render');
     queue=s;$('queueCount').textContent=`运行 ${s.running}/${s.limit} · 排队 ${s.queued}`;
-    drawQueue();
-  }catch{
-    queue=null;$('queueCount').textContent='无法读取实时队列，请从飞笺重新打开控制台。';$('queueItems').replaceChildren();$('waitingCount').textContent='';
+    drawQueue();trace.finish();
+  }catch(error){
+    const e=error.diagnostic?error:diagnosticError(trace,trace.current);trace.finish(e);
+    queue=null;$('queueCount').textContent='无法读取实时队列，请从飞笺重新打开控制台。'+diagnosticText(e);$('queueItems').replaceChildren();$('waitingCount').textContent='';
   }
   if(mode==='home')for(const [id,label] of [['running','运行中'],['queued','排队中']]){
     if(!$(id))continue;$(id).disabled=!queue;
@@ -1122,23 +1168,27 @@ $('exportLogs').onclick=async()=>{
 };
 $('reset').onclick=()=>{auditAction('reset');$('favorites').checked=false;$('logLevel').value=$('logJob').value='';$('diagCat').value='default';diagPage=1;for(const k of ['disp','resolution','issueKind','q','start','end'])$(k).value='';bad=false;rememberFilter();render()};
 async function start(){
+  const trace=new ClientTrace('view');
+  try{
   const value=new URLSearchParams(location.search).get('page');
   const page=/^[1-9][0-9]{0,8}$/.test(value)?Number(value):1;
-  const response=await fetch(`view?page=${page}`,{mode:'same-origin',credentials:'omit',
+  const response=await fetch(`view?page=${page}`,{mode:'same-origin',credentials:'omit',headers:{'X-CodePost-Request-ID':trace.id},
     redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(120000)});
   if(!response.ok){
     if([403,404,410].includes(response.status))return expired();
-    throw Error();
   }
-  const data=await response.json();
+  const data=await readConsoleResponse(response,trace);
+  trace.stage('validate');
   if(!data.full||!Array.isArray(data.intakes)||!Array.isArray(data.jobs)||!data.stats||
      location.protocol!=='http:'||location.host!==`127.0.0.1:${data.viewer?.port}`)throw Error();
   DATA=data;
   ({stats,ops,changes,stamp,older,newer,intakes,jobs,events=[],intake_events:ievents=[],issues=[],health={}}=DATA);
+  trace.stage('render');
   bindAudit();shield();bindInbox();bindFilters();
   $('startup').hidden=true;document.body.classList.remove('loading');
   render();if(mode!=='home')auditAction(mode);
-  refreshFacts();refreshQueue();
+  trace.finish();refreshFacts();refreshQueue();
+  }catch(error){const e=error.diagnostic?error:diagnosticError(trace,trace.current==='fetch'?(error.name==='TimeoutError'?'timeout':'network'):trace.current);trace.finish(e);throw e}
 }
 function showError(message){
   document.body.classList.add('loading');
@@ -1148,4 +1198,4 @@ function expired(){
   sessionExpired=true;requestId++;clearTimeout(factsTimer);
   showError('控制台页面已过期，请从飞笺重新打开控制台。');
 }
-start().catch(()=>showError('控制台数据加载失败，请刷新页面或从飞笺重新打开控制台。'));
+start().catch(error=>{if(!sessionExpired)showError('控制台数据加载失败，请刷新页面或从飞笺重新打开控制台。'+diagnosticText(error))});

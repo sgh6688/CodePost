@@ -124,7 +124,9 @@ class Console:
             return {'ok': bool(scheduler.cancel(folder, int(data['id'])))}
         if action == 'status':
             import scheduler
+            audit.console_stage('settings_read')
             c = desk.load(folder / 'settings.json') if (folder / 'settings.json').exists() else {}
+            audit.console_stage('queue_read')
             return scheduler.status(folder, c)
         raise ValueError()
 
