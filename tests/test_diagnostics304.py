@@ -62,7 +62,7 @@ class Export304(unittest.TestCase):
                     desk.export_diagnostics(self.home, target)
                     if writer:
                         writer.rollback()
-                text = target.read_text()
+                text = target.read_text(encoding='utf8')
                 self.assertIn('主库部分不可用', text)
                 self.assertIn('file_permission', text)
                 self.assertIn('errno=13', text)
@@ -128,7 +128,7 @@ class Export304(unittest.TestCase):
             trace.stage('statistics')
         textfile = self.home/'log'/'CodePost.diagnostic.log'
         self.assertTrue(textfile.is_file())
-        self.assertIn('stage=statistics', textfile.read_text())
+        self.assertIn('stage=statistics', textfile.read_text(encoding='utf8'))
         self.assertIn('stage=statistics', audit.export_text(self.home, {}))
 
     def test_real_slow_query_groups_remain_visible_in_export(self):
@@ -138,14 +138,14 @@ class Export304(unittest.TestCase):
                             ('_attachment_warnings','attachment_warnings')):
             original = getattr(audit, name)
             def delayed(*args, **kwargs):
-                time.sleep(.025)
+                time.sleep(.08)
                 return original(*args, **kwargs)
             with self.subTest(stage=stage), audit.KeyViewer(self.home) as viewer, patch.object(audit, name, side_effect=delayed):
                 json.load(self.http.open(viewer.url.replace('index.html','view?page=1')))
                 rows = audit.export_logs(self.home, {'kind':'system'})
                 import re
                 timings = [float(m[1]) for row in rows for m in re.finditer(rf'stage={stage} · result=ok · ms=([0-9.]+)', row['detail'])]
-                self.assertTrue(any(ms >= 20 for ms in timings), stage)
+                self.assertTrue(any(ms >= 40 for ms in timings), stage)
 
     def test_cross_process_writes_are_complete_and_mirrors_not_duplicated(self):
         import subprocess
@@ -157,7 +157,7 @@ class Export304(unittest.TestCase):
         for child in children:
             out, err = child.communicate(timeout=15)
             self.assertEqual(child.returncode, 0, err.decode())
-        raw = [json.loads(line) for line in (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()]
+        raw = [json.loads(line) for line in (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()]
         completed = [r for r in raw if 'steps' in r]
         self.assertEqual(len(completed), 24)
         self.assertEqual(len({r['request_id'] for r in completed}), 24)
@@ -169,7 +169,7 @@ class Export304(unittest.TestCase):
             t = audit._RequestTrace(self.home, 'facts', 'd'*32, samples)
             t.stage('statistics')
             t.finish(PermissionError(13, 'private credential body'))
-        raw = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()]
+        raw = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()]
         self.assertEqual(len([r for r in raw if r['result']=='error']), 4)
         # Unrecognized diagnostic fields cannot smuggle content into the TXT.
         raw[-1]['business'] = 'private credential body'
@@ -301,7 +301,7 @@ class Desktop304(unittest.TestCase):
                     writer.execute('BEGIN EXCLUSIVE')
                     button.invoke()
                     writer.rollback()
-                self.assertIn('主库部分不可用', target.read_text())
+                self.assertIn('主库部分不可用', target.read_text(encoding='utf8'))
             except Exception as exc:
                 failures.append(exc)
             finally:
@@ -340,8 +340,8 @@ class Desktop304(unittest.TestCase):
                 self.assertIsNone(desk.startup_dialog(root))
                 writer.rollback()
             self.assertFalse(errors)
-            self.assertIn('主库部分不可用', target.read_text())
-            self.assertIn('action=view', target.read_text())
+            self.assertIn('主库部分不可用', target.read_text(encoding='utf8'))
+            self.assertIn('action=view', target.read_text(encoding='utf8'))
         finally:
             root.destroy()
 

@@ -33,7 +33,7 @@ class Diagnostics302(unittest.TestCase):
         self.assertEqual(payload['diagnostic']['category'], 'sqlite_busy')
         rid = payload['diagnostic']['request_id']
         self.assertEqual(failed.exception.headers['X-CodePost-Request-ID'], rid)
-        rows = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()]
+        rows = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()]
         row = next(r for r in rows if r['request_id'] == rid and r['result'] == 'error')
         self.assertEqual(row['stage'], 'statistics')
         self.assertEqual(row['sqlite_errorcode'], 5)
@@ -66,8 +66,15 @@ class Diagnostics302(unittest.TestCase):
         for _ in range(8):
             json.load(self.http.open(self.url))
         self.assertEqual(audit.live_facts(self.home, self.viewer, first), {'unchanged': True, 'revision': first})
-        rows = (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()
-        completed = [json.loads(s) for s in rows if 'steps' in json.loads(s)]
+        rows = (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()
+        # The success trace is persisted just after the HTTP response is written.
+        import time
+        for _ in range(100):
+            rows = (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()
+            completed = [json.loads(s) for s in rows if 'steps' in json.loads(s)]
+            if len(completed) >= 8:
+                break
+            time.sleep(.02)
         self.assertGreaterEqual(len(completed), 8)
         phases = {s['stage'] for s in completed[0]['steps']}
         self.assertTrue({'validation','cache_wait','db_monitor','db_connect','snapshot','statistics','logs','query_assembly','json','response'} <= phases)
@@ -125,19 +132,19 @@ class Diagnostics302(unittest.TestCase):
         with self.assertRaises(HTTPError) as denied:
             send('client-diagnostic', report)
         self.assertEqual(denied.exception.code, 403)
-        self.assertNotIn('private', (self.home/'log'/'CodePost.console.jsonl').read_text())
+        self.assertNotIn('private', (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8'))
 
     def test_response_failure_and_request_id_sanitization(self):
         handler = self.viewer.server.RequestHandlerClass
         with patch.object(handler, 'respond', side_effect=BrokenPipeError(32, 'private')):
             with self.assertRaises(Exception):
                 self.http.open(self.url)
-        row = json.loads((self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()[-1])
+        row = json.loads((self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()[-1])
         self.assertEqual((row['stage'], row['category']), ('response', 'response_io'))
         from urllib.request import Request
         response = self.http.open(Request(self.url, headers={'X-CodePost-Request-ID':'private-ticket'}))
         self.assertRegex(response.headers['X-CodePost-Request-ID'], '^[a-f0-9]{32}$')
-        self.assertNotIn('private', (self.home/'log'/'CodePost.console.jsonl').read_text())
+        self.assertNotIn('private', (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8'))
 
     def test_rotation_bounds_failure_logs(self):
         path = self.home/'log'/'CodePost.console.jsonl'
@@ -148,9 +155,9 @@ class Diagnostics302(unittest.TestCase):
         self.assertTrue(path.with_suffix('.jsonl.1').exists())
         for file in (path, path.with_suffix('.jsonl.1')):
             self.assertLess(file.stat().st_size, 2048)
-            for line in file.read_text().splitlines():
+            for line in file.read_text(encoding='utf8').splitlines():
                 self.assertIn(json.loads(line)['result'], ('start','ok','error'))
-        self.assertIn('error', [json.loads(s)['result'] for s in path.read_text().splitlines()])
+        self.assertIn('error', [json.loads(s)['result'] for s in path.read_text(encoding='utf8').splitlines()])
 
     def test_error_classification_uses_extended_codes_and_fixed_types(self):
         for code, category in [(5,'sqlite_busy'), (6,'sqlite_locked'), (9,'query_timeout'), (17,'schema'), (10,'file_io'), (11,'sqlite_corrupt'), (14,'file_open'), (26,'sqlite_format'), (261,'sqlite_busy')]:
@@ -207,7 +214,7 @@ class Browser302(unittest.TestCase):
         p.evaluate('refreshFacts();refreshQueue()')
         self.wait_until('live && queue!==null')
         self.wait_until('!clientDiagnosticPending')
-        rows = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text().splitlines()]
+        rows = [json.loads(s) for s in (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8').splitlines()]
         for action in ('facts','status'):
             matches = [r for r in rows if r['action'] == action]
             self.assertIn('error', [r['result'] for r in matches])
@@ -237,6 +244,6 @@ class Browser302(unittest.TestCase):
         self.expect(self.page.locator('#sync')).to_contain_text('render')
         self.assertNotIn('private business', self.page.inner_text('body'))
         self.wait_until('!clientDiagnosticPending')
-        raw = (self.home/'log'/'CodePost.console.jsonl').read_text()
+        raw = (self.home/'log'/'CodePost.console.jsonl').read_text(encoding='utf8')
         self.assertIn('client_render', raw)
         self.assertNotIn('private business', raw)
